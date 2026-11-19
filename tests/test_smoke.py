@@ -165,6 +165,30 @@ def test_classical_controller_balances_and_cpp_matches():
 
 
 
+def test_roller_model_balances_on_50cm_ball():
+    """The contact-roller omniwheel model used to chatter and fall within ~1 s at R = 0.25 m (2 ms step)."""
+    from classical_controller import controller_from_config
+    for seed in (1, 2):
+        c = default_config()
+        c.robot.omniwheel_model = "roller"
+        c.disturbance.enabled = False
+        c.episode.max_episode_s = 6
+        assert c.robot.ball_radius_m == 0.25 and c.robot.sim_timestep_s <= 0.0005 and c.robot.frame_skip == 20
+        env = BB8BalanceEnv(c, training=False)
+        env.set_difficulty(1.0)
+        env.reset(seed=seed)
+        obs, ctrl = env._observe(), controller_from_config(c)
+        for _ in range(env.max_steps):
+            _, _, term, trunc, info = env.step(ctrl(obs))
+            obs = info["obs_full"]
+            assert not term and not env.fallen, f"roller model fell at t={info['time']:.2f}s (seed {seed})"
+            if info["time"] > 1.0:
+                assert info["tilt_deg"] < 6.0, info["tilt_deg"]
+            if trunc:
+                break
+        assert abs(env.dt_ctrl - 0.01) < 1e-9
+
+
 def test_warm_start_and_curriculum():
     import torch.nn as nn
     from stable_baselines3 import PPO
@@ -218,15 +242,23 @@ def test_jetson_package():
     c.robot.zenith_angle_deg = 38.0
     snap = build_cold_start_snapshot(c)
     onnx_p = export_onnx(snap, os.path.join(tmp, "p.onnx"))
-    z = build_jetson_package(c, tmp, onnx_p)
+    z = build_jetson_package(c, tmp, onnx_p, agent_token="key123")
     names = zipfile.ZipFile(z).namelist()
-    for need in ("bb8_jetson/robot_hw_config.json", "bb8_jetson/policy/best_policy.onnx",
+    assert zipfile.ZipFile(z).read("bb8_jetson/agent_token.txt").decode().strip() == "key123"
+    for need in ("bb8_jetson/jetson_agent.py", "bb8_jetson/bb8-agent.service", "bb8_jetson/robot_hw_config.json",
+                 "bb8_jetson/policy/best_policy.onnx",
                  "bb8_jetson/policy/cpp/bb8_policy_inference.cpp", "bb8_jetson/classical/cpp/bb8_policy_inference.cpp",
                  "bb8_jetson/classical_controller.py", "bb8_jetson/jetson_control_loop.py", "bb8_jetson/DEPLOY.md"):
         assert need in names, need
     hw = json.loads(zipfile.ZipFile(z).read("bb8_jetson/robot_hw_config.json"))
     assert hw["zenith_angle_deg"] == 38.0 and hw["ball_radius_m"] == c.robot.ball_radius_m
     assert hw["tmc_uart_ports"]            # wiring fields preserved
+    # the robot-side scripts must stay importable on JetPack 4 (Python 3.6): no postponed annotations etc.
+    import ast
+    for fn in ("jetson_agent.py", "jetson_control_loop.py"):
+        src = zipfile.ZipFile(z).read("bb8_jetson/" + fn).decode()
+        assert "from __future__ import annotations" not in src, fn
+        assert not any(isinstance(n, ast.NamedExpr) for n in ast.walk(ast.parse(src))), fn
 
 
 def test_verification_examples():
@@ -310,6 +342,126 @@ def test_bench_serial_with_fake_arduino():
         link.close()
     finally:
         proc.terminate()
+
+
+def test_friendly_errors():
+    import errno
+    import friendly_errors as F
+    cases = [(PermissionError(13, "could not open port 'COM3': PermissionError(13, 'Access is denied.')"),
+              "Serial port is busy"),
+             (Exception("could not open port /dev/ttyUSB0: [Errno 2] No such file or directory"), "Serial port not found"),
+             (TimeoutError("COM5: no answer from the bench sketch"), "Arduino is not answering"),
+             (ConnectionRefusedError(111, "Connection refused"), "The robot agent is not running"),
+             (OSError(errno.EHOSTUNREACH, "No route to host"), "Cannot reach the robot"),
+             (ValueError("XML Error: unrecognized attribute 'sizee'\nElement 'geom', line 12"),
+              "Robot model file is invalid"),
+             (MemoryError(), "Out of memory"), (OSError(errno.ENOSPC, "No space left on device"), "Disk is full"),
+             (ModuleNotFoundError("No module named 'serial'"), "A Python package is missing"),
+             ("Traceback (most recent call last):\n  x\nRuntimeError: INVALID_ARGUMENT : Got invalid dimensions",
+              "Policy does not fit this robot"),
+             (RuntimeError("something odd"), "Something went wrong")]
+    for err, title in cases:
+        f = F.explain(err, "testing")
+        assert f.title == title, (err, f.title)
+        assert f.message and f.details
+    assert F.explain(MemoryError()).hints
+
+
+def test_arduino_tools():
+    import json as _json
+    import arduino_tools as AT
+    AT.list_serial_ports()                                  # must not raise without hardware
+    cmds = AT.upload_commands("cli", "COM3", "arduino:avr:nano:cpu=atmega328old", "sk")
+    assert cmds[1] == ["cli", "core", "install", "arduino:avr"] and cmds[2][:2] == ["cli", "compile"]
+    assert "--upload" in cmds[2] and cmds[2][-1] == "sk"
+    assert AT.cli_download_url().startswith("https://downloads.arduino.cc/arduino-cli/")
+    # fake arduino-cli: board detection from its JSON (1.x format)
+    d = tempfile.mkdtemp()
+    cli = os.path.join(d, "fake_cli.py")
+    with open(cli, "w") as f:
+        f.write("import json,sys\nprint(json.dumps({'detected_ports':[{'matching_boards':[{'name':'Arduino Uno',"
+                "'fqbn':'arduino:avr:uno'}],'port':{'address':'/dev/ttyACM7','label':'/dev/ttyACM7'}}]}))\n")
+    sh = os.path.join(d, "arduino-cli")
+    with open(sh, "w") as f:
+        f.write(f"#!/bin/sh\nexec {sys.executable} {cli} \"$@\"\n")
+    os.chmod(sh, 0o755)
+    if os.name != "nt":
+        assert AT.detect_board(sh, "/dev/ttyACM7") == {"name": "Arduino Uno", "fqbn": "arduino:avr:uno"}
+        assert AT.detect_board(sh, "/dev/ttyACM9") == {}
+    tried = []
+
+    def conn(dev):
+        tried.append(dev)
+        if dev != "B":
+            raise TimeoutError("no answer")
+        return "link"
+    assert AT.auto_connect(conn, ports=["A", "B", "C"], log=lambda *_: None) == ("B", "link") and tried == ["A", "B"]
+
+
+def test_robot_agent_with_simulated_robot():
+    """jetson_agent.py + jetson_control_loop.py --sil, driven through robot_link like the GUI does."""
+    import base64
+    import json as _json
+    import robot_link as RL
+    c = default_config()
+    sim = RL.start_simulated_robot(c)
+    try:
+        try:
+            RL.RobotLink.connect(sim["host"], sim["port"], "wrong-key")
+            raise AssertionError("bad token accepted")
+        except RL.AgentError as e:
+            assert "bad token" in str(e)
+        link = RL.RobotLink.connect(sim["host"], sim["port"], sim["token"])
+        try:
+            RL.RobotLink.connect(sim["host"], sim["port"], sim["token"])
+            raise AssertionError("second client accepted")
+        except RL.AgentError as e:
+            assert "busy" in str(e)
+        assert link.hello["sim_only"] and not link.hello["running"]
+        assert "zenith_angle_deg" in link.update_config({"zenith_angle_deg": 33.0, "i2c_bus": 7})["changed"]
+        assert link.upload_bytes("policy/x.json", b"{}")["size"] == 2
+        for bad in ("../evil.json", "/etc/x.json", "policy/run.sh"):
+            try:
+                link.upload_bytes(bad, b"x")
+                raise AssertionError(bad)
+            except RL.AgentError:
+                pass
+        link.start(controller="classical", seconds=2)
+        tel, ex = [], None
+        t0 = time.time()
+        while ex is None and time.time() - t0 < 30:
+            for e in link.drain():
+                tel += [e] if e["type"] == "tel" else []
+                ex = e if e["type"] == "exit" else ex
+            time.sleep(0.02)
+        assert ex and ex["code"] == 0 and len(tel) > 20, (ex, len(tel))
+        assert max(t["tilt_deg"] for t in tel) < 6 and "odo" in tel[-1] and "truth" in tel[-1]
+        link.start(test="fall-time", seconds=1.5)              # interactive prompt answered by the "app"
+        prompts, ex = 0, None
+        t0 = time.time()
+        while ex is None and time.time() - t0 < 30:
+            for e in link.drain():
+                if e["type"] == "prompt":
+                    prompts += 1
+                    link.answer("")
+                ex = e if e["type"] == "exit" else ex
+            time.sleep(0.02)
+        assert prompts == 1 and ex["code"] == 0 and ex["results"]
+        res = _json.loads(base64.b64decode(ex["results"][0]["data"]))
+        assert res["test"] == "fall-time" and "time_5_to_25deg_s" in res["measured"]
+        link.start(controller="classical")                     # E-STOP during an endless run
+        time.sleep(1.0)
+        link.estop()
+        assert not link.status()["running"]
+        link.start(controller="classical")                     # app disconnects -> agent stops the run
+        time.sleep(0.5)
+        link.close()
+        time.sleep(3.0)
+        link2 = RL.RobotLink.connect(sim["host"], sim["port"], sim["token"])
+        assert not link2.status()["running"]
+        link2.close()
+    finally:
+        RL.stop_simulated_robot(sim)
 
 
 if __name__ == "__main__":

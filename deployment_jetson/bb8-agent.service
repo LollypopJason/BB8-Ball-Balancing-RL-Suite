@@ -1,0 +1,21 @@
+# systemd unit: start the BB-8 agent at boot so the desktop app can always connect.
+#   sudo cp bb8-agent.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now bb8-agent
+#   journalctl -u bb8-agent -f        # shows the access key and the robot's address
+# Edit User= and the paths if the package is not in /home/jetson/bb8_jetson.
+[Unit]
+Description=BB-8 robot agent (desktop app connection)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=jetson
+WorkingDirectory=/home/jetson/bb8_jetson
+ExecStart=/usr/bin/python3 /home/jetson/bb8_jetson/jetson_agent.py
+Restart=on-failure
+# real-time priority for the control loop it starts
+LimitRTPRIO=99
+LimitMEMLOCK=infinity
+
+[Install]
+WantedBy=multi-user.target

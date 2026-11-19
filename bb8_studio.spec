@@ -33,9 +33,19 @@ hiddenimports += collect_submodules("onnx", filter=lambda m: not m.startswith(("
 hiddenimports += ["config_and_distributions", "mjcf_generator", "bb8_gym_env", "rl_onnx_cpp_engine",
                   "classical_controller", "deployment_package", "gui_addons", "plugins", "verification_examples",
                   "stepper_bench", "bench_panel", "serial", "serial.tools.list_ports",
+                  "friendly_errors", "render_setup", "arduino_tools", "hardware_widgets", "robot_link",
+                  "robot_panel", "bringup_wizard",
                   "imageio", "imageio.v2", "imageio.plugins.ffmpeg", "imageio.plugins.pillow", "PIL",
                   "psutil", "stable_baselines3.ppo", "stable_baselines3.sac",
                   "stable_baselines3.common.vec_env.subproc_vec_env"]
+# Mesa software OpenGL for View -> "Use software rendering" (render_setup.py looks next to PySide6)
+try:
+    import PySide6
+    _sw = os.path.join(os.path.dirname(PySide6.__file__), "opengl32sw.dll")
+    if os.path.isfile(_sw):
+        binaries += [(_sw, "PySide6")]
+except ImportError:
+    pass
 datas += [("deployment_jetson", "deployment_jetson"), ("plugins", "plugins"), ("classical_controller.py", "."),
           ("README.md", "."), ("VERIFICATION.md", "."), ("requirements.txt", ".")]
 

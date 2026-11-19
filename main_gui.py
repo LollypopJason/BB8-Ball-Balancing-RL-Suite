@@ -46,13 +46,17 @@ import numpy as np
 from PySide6 import QtCore, QtGui, QtWidgets
 from PySide6.QtCore import Qt, QTimer, Signal
 
+import render_setup
+if __name__ == "__main__":
+    render_setup.apply()          # software OpenGL must be chosen before mujoco picks its GL backend
+
 import mujoco
 import pyqtgraph as pg
 
 from config_and_distributions import (APP_NAME, APP_VERSION, DIST_MODES, OBS_GROUPS, PLOT_PENS, THEMES, AppConfig,
                                       DistributionParameter, apply_ideal_preset, create_experiment_bundle,
                                       default_config, ensure_workspace, make_stylesheet, timestamp)
-from bb8_gym_env import BB8BalanceEnv, ValidationRigSim, quat_to_rpy, wrap_pi
+from bb8_gym_env import BB8BalanceEnv, ValidationRigSim, quat_to_rpy, rpy_to_quat, wrap_pi
 from mjcf_generator import import_custom_model, list_model_tree
 from classical_controller import controller_from_config
 from deployment_package import build_jetson_package
@@ -61,6 +65,9 @@ from gui_addons import (CAMERA_PRESETS, QUICK_START, ROW_TOOLTIPS, SHORTCUTS, Ov
                         tooltip_for)
 from plugins import load_plugins
 from bench_panel import BenchPanel
+from friendly_errors import install_excepthook, show_error
+from hardware_widgets import UploadDialog, WiringDialog
+from robot_panel import RobotPanel
 from stepper_bench import StepperBenchSim
 from rl_onnx_cpp_engine import (PolicyRunner, PolicySnapshot, TrainingController, allowed_cores,
                                 ensure_initial_policy, export_onnx, generate_cpp, load_onnx_snapshot,
@@ -78,6 +85,7 @@ except ImportError:  # pragma: no cover
 class MjViewport(QtWidgets.QWidget):
     bodySelected = Signal(int, int)        # body id, geom id
     targetPicked = Signal(float, float)
+    softwareRenderingRequested = Signal()
 
     def __init__(self, parent=None, interactive: bool = True, label: str = "", max_size=(1920, 1200)):
         super().__init__(parent)
@@ -102,6 +110,78 @@ class MjViewport(QtWidgets.QWidget):
         self.overlay_fn: Optional[Callable] = None      # extra scene geoms (gui_addons.Overlays)
         self._press = None
         self._btn = None
+        self.fail_panel: Optional[QtWidgets.QFrame] = None
+        self.error_detail = ""
+
+    # ---- renderer failure help -------------------------------------------
+    def _show_failure(self, err: Exception) -> None:
+        self.error_detail = f"{type(err).__name__}: {err}"
+        self.error = "3D view unavailable"
+        if not self.interactive:                       # small grid tiles: text only
+            self.error = f"3D view unavailable ({err})"
+            return
+        if self.fail_panel is None:
+            self.fail_panel = self._build_fail_panel()
+        self._fail_msg.setText(self._failure_text())
+        self.fail_panel.show()
+        self._place_fail_panel()
+
+    def _failure_text(self) -> str:
+        sw = render_setup.STATE["mode"].startswith("software")
+        hints = "".join(f"<li>{h}</li>" for h in render_setup.environment_hints())
+        return (f"<h3 style='margin:0'>The 3D view could not start</h3>"
+                f"<p>This computer did not give the app a working OpenGL graphics context. Everything else "
+                f"(simulation, training, plots, hardware) keeps working.</p><b>Likely cause</b><ul>{hints}</ul>"
+                + ("" if sw else "<p><b>Software rendering</b> draws the 3D view on the CPU instead. It is slower "
+                                 "but works almost everywhere.</p>")
+                + f"<p style='color:#8a93a0;font-size:8pt'>Technical: {self.error_detail}<br>"
+                  f"Rendering mode: {render_setup.STATE['mode']} ({render_setup.STATE['detail']})</p>")
+
+    def _build_fail_panel(self) -> QtWidgets.QFrame:
+        fr = QtWidgets.QFrame(self)
+        fr.setObjectName("failPanel")
+        fr.setStyleSheet("#failPanel{background:#161a20;border:1px solid #ff8a3d;border-radius:8px}"
+                         "#failPanel QLabel{color:#e6e9ee}")
+        lay = QtWidgets.QVBoxLayout(fr)
+        self._fail_msg = QtWidgets.QLabel()
+        self._fail_msg.setWordWrap(True)
+        self._fail_msg.setTextFormat(Qt.RichText)
+        lay.addWidget(self._fail_msg)
+        row = QtWidgets.QHBoxLayout()
+        self.btn_software = QtWidgets.QPushButton("Use software rendering (restart)")
+        self.btn_software.clicked.connect(self.softwareRenderingRequested.emit)
+        self.btn_software.setVisible(not render_setup.STATE["mode"].startswith("software"))
+        retry = QtWidgets.QPushButton("Try again")
+        retry.clicked.connect(self.retry_render)
+        copy = QtWidgets.QPushButton("Copy details")
+        copy.clicked.connect(lambda: QtWidgets.QApplication.clipboard().setText(
+            QtGui.QTextDocument(self._fail_msg.text()).toPlainText()))
+        hide = QtWidgets.QPushButton("Continue without 3D")
+        hide.clicked.connect(fr.hide)
+        for b in (self.btn_software, retry, copy, hide):
+            row.addWidget(b)
+        lay.addLayout(row)
+        return fr
+
+    def _place_fail_panel(self):
+        if self.fail_panel is not None:
+            w = min(self.width() - 24, 640)
+            self.fail_panel.setFixedWidth(max(200, w))
+            self.fail_panel.adjustSize()
+            self.fail_panel.move((self.width() - self.fail_panel.width()) // 2,
+                                 max(8, (self.height() - self.fail_panel.height()) // 2))
+
+    def resizeEvent(self, ev):
+        super().resizeEvent(ev)
+        if self.fail_panel is not None and self.fail_panel.isVisible():
+            self._place_fail_panel()
+
+    def retry_render(self):
+        self.error = None
+        self.enabled = True
+        if self.fail_panel is not None:
+            self.fail_panel.hide()
+        self.render_now()
 
     # ---- model / renderer ---------------------------------------------
     def set_model(self, model, data, keep_camera: bool = False, follow_body: int = -1) -> None:
@@ -176,10 +256,10 @@ class MjViewport(QtWidgets.QWidget):
             h, w, _ = px.shape
             self.image = QtGui.QImage(np.ascontiguousarray(px).data, w, h, 3 * w,
                                       QtGui.QImage.Format_RGB888).copy()
-        except Exception as e:  # GL unavailable etc. -> keep app usable
-            self.error = f"Renderer unavailable: {e}"
+        except Exception as e:  # GL unavailable etc. -> keep app usable, explain and offer software rendering
             self.enabled = False
             self.release()
+            self._show_failure(e)
         self.update()
 
     def paintEvent(self, ev):
@@ -194,9 +274,11 @@ class MjViewport(QtWidgets.QWidget):
         text = "\n".join(t for t in (self.label, self.overlay) if t)
         if text:
             p.drawText(self.rect().adjusted(8, 6, -8, -6), Qt.AlignLeft | Qt.AlignTop, text)
-        if self.error:
+        if self.error and not (self.fail_panel is not None and self.fail_panel.isVisible()):
             p.setPen(QtGui.QColor("#ff6b6b"))
-            p.drawText(self.rect(), Qt.AlignCenter | Qt.TextWordWrap, self.error)
+            p.drawText(self.rect().adjusted(8, 8, -8, -8),
+                       (Qt.AlignCenter if not self.interactive else Qt.AlignBottom | Qt.AlignHCenter) | Qt.TextWordWrap,
+                       self.error + ("  (View → Use software rendering)" if self.interactive else ""))
         p.end()
 
     # ---- mouse --------------------------------------------------------
@@ -800,6 +882,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.viewport = MjViewport(self, interactive=True)
         self.viewport.bodySelected.connect(self.on_body_selected)
         self.viewport.targetPicked.connect(self.on_target_picked)
+        self.viewport.softwareRenderingRequested.connect(lambda: self.set_software_rendering(True))
         self.grid = GridViewer(self)
         self.headless_lbl = QtWidgets.QLabel("HEADLESS TURBO MODE\n\nOpenGL renderer disabled - physics & training "
                                              "run as fast as the CPU allows.\nPlots and logs keep updating.")
@@ -835,6 +918,12 @@ class MainWindow(QtWidgets.QMainWindow):
         tabs.addTab(self.telemetry, "Live Telemetry")
         tabs.addTab(self.train_plots, "Training Progress")
         tabs.addTab(self.log_box, "Log")
+        self.robot_panel = RobotPanel(self)
+        rs = QtWidgets.QScrollArea()
+        rs.setWidgetResizable(True)
+        rs.setWidget(self.robot_panel)
+        tabs.addTab(rs, "Robot (Jetson)")
+        self._robot_tab = rs
         self.right_tabs = tabs
         self.right_dock.setWidget(tabs)
         self.addDockWidget(Qt.RightDockWidgetArea, self.right_dock)
@@ -881,10 +970,21 @@ class MainWindow(QtWidgets.QMainWindow):
             ov.addAction(a)
             self.overlay_actions[key] = a
         v.addSeparator()
+        self.software_action = QtGui.QAction("Use software rendering (restart)", self, checkable=True,
+                                             checked=render_setup.STATE["mode"].startswith("software"))
+        self.software_action.setStatusTip("Draw the 3D view on the CPU - for Remote Desktop, virtual machines and "
+                                          "missing / old graphics drivers")
+        self.software_action.triggered.connect(lambda on: self.set_software_rendering(on))
+        v.addAction(self.software_action)
         v.addAction(A("Reset window layout", lambda: self.restoreState(self._default_state)))
         t = mb.addMenu("&Tools")
+        t.addAction(A("Hardware &bring-up wizard…", self.open_bringup_wizard, "Ctrl+B",
+                      "Step by step from the first motor test to the first balance on the real robot"))
         t.addAction(A("Real-world &verification examples…", self.open_verification, None,
                       "Quick real-robot experiments with simulator predictions"))
+        t.addAction(A("Robot (Jetson) connection", lambda: self.right_tabs.setCurrentWidget(self._robot_tab)))
+        t.addAction(A("Upload Arduino bench sketch…", lambda: UploadDialog(
+            self, self.cfg.bench.serial_port, on_error=self.error).exec()))
         t.addAction(A("&Plugin Manager…", self.open_plugin_manager))
         self.plugin_menu = t.addMenu("Plugins")
         t.addSeparator()
@@ -893,9 +993,11 @@ class MainWindow(QtWidgets.QMainWindow):
         h = mb.addMenu("&Help")
         h.addAction(A("&Quick start", lambda: self._html_dialog("Quick start", QUICK_START), "F1"))
         h.addAction(A("&Keyboard && mouse shortcuts", self.show_shortcuts))
+        h.addAction(A("&Wiring diagrams…", lambda: WiringDialog(self, "robot").exec()))
         h.addAction(A("&About", lambda: QtWidgets.QMessageBox.about(
             self, APP_NAME, f"<b>{APP_NAME}</b> v{APP_VERSION}<br>MuJoCo {mujoco.__version__} · "
-                            f"PySide6 · Stable-Baselines3 · ONNX<br>Settings are stored per user; "
+                            f"PySide6 · Stable-Baselines3 · ONNX<br>3D rendering: {render_setup.STATE['mode']} "
+                            f"({render_setup.STATE['detail']})<br>Settings are stored per user; "
                             f"File → New restores factory defaults.")))
 
     def _action(self, text, fn, shortcut=None, tip=""):
@@ -968,7 +1070,7 @@ class MainWindow(QtWidgets.QMainWindow):
         try:
             cfg = AppConfig.load(p)
         except Exception as e:
-            QtWidgets.QMessageBox.critical(self, "Preset error", f"{p}\n{e}")
+            self.error(e, "loading a preset")
             return
         self._add_recent(p)
         self._replace_config(cfg, os.path.basename(p))
@@ -1044,7 +1146,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.log(f"Screenshot -> {out}")
             self.statusBar().showMessage(f"Screenshot saved: {out}", 6000)
         except Exception as e:
-            QtWidgets.QMessageBox.warning(self, "Screenshot", f"Rendering failed: {e}")
+            self.error(e, "taking a screenshot")
 
     def export_video(self):
         if len(self.recorder) < 5 or self.viewport.model is None:
@@ -1077,7 +1179,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.log(f"Video -> {out}")
             QtWidgets.QMessageBox.information(self, "Video exported", out)
         except Exception as e:
-            QtWidgets.QMessageBox.warning(self, "Video", f"Export failed: {e}")
+            self.error(e, "exporting the video")
         finally:
             dlg.close()
             if was_running:
@@ -1093,17 +1195,26 @@ class MainWindow(QtWidgets.QMainWindow):
         out = QtWidgets.QFileDialog.getExistingDirectory(self, "Package output folder", os.path.join(ws, "exports"))
         if not out:
             return
+        token = str(self.settings.value("jetson/token", "") or "")
+        if not token:                    # one access key per installation, reused by every package
+            import secrets
+            token = secrets.token_urlsafe(9)
+            self.settings.setValue("jetson/token", token)
+            self.robot_panel.token.setText(token)
         try:
-            z = build_jetson_package(self.cfg, out, policy, os.path.splitext(policy)[0] + ".json" if policy else None)
+            z = build_jetson_package(self.cfg, out, policy, os.path.splitext(policy)[0] + ".json" if policy else None,
+                                     agent_token=token)
         except Exception as e:
-            QtWidgets.QMessageBox.critical(self, "Jetson package", f"{e}\n{traceback.format_exc()[-800:]}")
+            self.error(e, "building the Jetson package")
             return
         self.log(f"Jetson package -> {z}")
         QtWidgets.QMessageBox.information(
             self, "Jetson package exported",
             f"{z}\n\nContains: generated robot_hw_config.json, "
             f"{'RL policy ' + os.path.basename(policy) if policy else 'NO RL policy yet (train first)'}, classical "
-            f"controller, Arduino firmware, Python + C++ runners and DEPLOY.md with the exact commands.")
+            f"controller, Arduino firmware, Python + C++ runners, the robot agent and DEPLOY.md.\n\n"
+            f"On the Jetson: unzip, cd bb8_jetson, python3 jetson_agent.py - then connect in the tab "
+            f"'Robot (Jetson)'. The access key is already filled in.")
 
     def _build_toolbar(self):
         tb = self.addToolBar("Main")
@@ -1721,8 +1832,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.sim = BB8BalanceEnv(self.cfg, training=False)
                 self._reset_bb8()
         except Exception as e:
-            self.log(f"Model build failed: {e}\n{traceback.format_exc()}")
-            QtWidgets.QMessageBox.critical(self, "Model error", str(e))
+            self.error(e, "building the robot model")
             if not isinstance(self.sim, (BB8BalanceEnv, ValidationRigSim, GenericSim, StepperBenchSim)):
                 self.cfg.model_type = "bb8"
                 self.sim = BB8BalanceEnv(self.cfg, training=False)
@@ -1800,6 +1910,10 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def toggle_sim(self):
         self.sim_running = not self.sim_running
+        if self.sim_running and getattr(self, "_mirror_dirty", False) and isinstance(self.sim, BB8BalanceEnv):
+            self._mirror_dirty = False         # the robot mirror moved the model: start the simulation fresh
+            self.viewport.overlay = ""
+            self._reset_bb8()
         if self.sim_running:
             self._go_live()
         else:
@@ -1897,7 +2011,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 else:
                     self.toggle_sim()
         elif isinstance(s, ValidationRigSim):
-            t = s.step(self.rig_cmd, self.cfg.robot.frame_skip * self.cfg.robot.physics_timestep_s)
+            t = s.step(self.rig_cmd, self.cfg.robot.frame_skip * self.cfg.robot.sim_timestep_s)
             vals = {k: float(v) for k, v in t.items() if k != "time"}
             self.recorder.add(t["time"], s.data.qpos, s.data.mocap_pos, vals)
             self.viewport.overlay = (f"cmd {t['cmd_rads']:.1f} rad/s | enc {t['enc_vel_rads']:.2f} | torque "
@@ -1924,7 +2038,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._last_tick = now
         mode = self.cfg.viewer.mode
         if self.sim_running and not self.scrubbing and self.sim is not None and mode != "headless":
-            ctrl_dt = self.cfg.robot.frame_skip * self.cfg.robot.physics_timestep_s
+            ctrl_dt = self.cfg.robot.frame_skip * self.cfg.robot.sim_timestep_s
             self._acc += dt * self.speed
             n = 0
             while self._acc >= ctrl_dt and n < 40:
@@ -1934,8 +2048,8 @@ class MainWindow(QtWidgets.QMainWindow):
                     else:
                         self._grid_step()
                 except Exception as e:
-                    self.log(f"Simulation error: {e}\n{traceback.format_exc()}")
                     self.toggle_sim()
+                    self.error(e, "running the simulation (paused)")
                     break
                 self._acc -= ctrl_dt
                 n += 1
@@ -2187,7 +2301,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.log(f"Applied live properties to {kind} '{self._prop_name}' (persist across resets)")
             self.viewport.render_now()
         except Exception as ex:
-            QtWidgets.QMessageBox.warning(self, "Invalid value", str(ex))
+            self.error(ex, "applying the property")
 
     def apply_xml(self):
         text = self.xml_edit.toPlainText().strip()
@@ -2215,7 +2329,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self._load_xml(new_xml)
             self.log("XML applied and model recompiled")
         except Exception as ex:
-            QtWidgets.QMessageBox.critical(self, "XML error", str(ex))
+            self.error(ex, "applying the XML")
 
     def _load_xml(self, xml: str):
         if isinstance(self.sim, BB8BalanceEnv) and self._is_bb8_xml(xml):
@@ -2328,7 +2442,7 @@ class MainWindow(QtWidgets.QMainWindow):
             src = getattr(self.policy, "source", type(self.policy).__name__) if self.policy is not None else ""
             self.log(f"Viewport policy: {source}" + (f" ({src})" if src else ""))
         except Exception as e:
-            QtWidgets.QMessageBox.critical(self, "Policy error", str(e))
+            self.error(e, "loading the policy")
 
     # ------------------------------------------------------------- training
     def start_training(self):
@@ -2444,8 +2558,7 @@ class MainWindow(QtWidgets.QMainWindow):
             elif t == "resources":
                 self._worker_res = m
             elif t == "error":
-                self.log("TRAINING ERROR:\n" + m["trace"])
-                QtWidgets.QMessageBox.critical(self, "Training error", m["trace"][-1500:])
+                self.error(m["trace"], "training")
             elif t == "finished":
                 self.log("Training worker finished")
                 QTimer.singleShot(500, self._trainer_finished)
@@ -2498,7 +2611,7 @@ class MainWindow(QtWidgets.QMainWindow):
         try:
             cfg, model = load_session(d)
         except Exception as e:
-            QtWidgets.QMessageBox.critical(self, "Load session", str(e))
+            self.error(e, "loading the session")
             return
         theme = self.cfg.viewer.theme
         self.cfg = cfg
@@ -2638,6 +2751,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def emergency_reset(self):
         """ESC: halt everything immediately, then optionally restore factory defaults."""
+        self.robot_panel.estop()             # real robot first
         self.timer.stop()
         self.sim_running = False
         self._close_bench_link()
@@ -2691,6 +2805,83 @@ class MainWindow(QtWidgets.QMainWindow):
         self.theme_btn.setText("☾ Dark" if theme == "light" else "☀ Light")
         self.theme_btn.setChecked(theme == "light")
 
+    # ------------------------------------------------------------- real robot mirror
+    def begin_robot_mirror(self):
+        """Live robot data replaces the simulation in the 3D view and the telemetry plots during a robot run."""
+        if self.sim_running:
+            self.toggle_sim()
+        self._mirror = {"t_plot": 0.0, "t_render": 0.0}
+        self._mirror_dirty = True
+        self.recorder.clear()
+        self.telemetry.clear()
+        self.statusBar().showMessage("Showing the REAL robot (simulation paused)", 5000)
+
+    def end_robot_mirror(self):
+        if getattr(self, "_mirror", None):
+            self.telemetry.refresh(self.recorder.arrays(), live=False)
+        self._mirror = None
+
+    def mirror_robot(self, tels: List[dict]):
+        if not getattr(self, "_mirror", None):
+            self.begin_robot_mirror()
+        s = self.sim
+        pose_ok = isinstance(s, BB8BalanceEnv) and not s.roller_mode and hasattr(s, "hb_qadr")
+        for d in tels:
+            r, p, y = (math.radians(v) for v in d.get("rpy_deg", [0, 0, 0]))
+            cmd, enc, gyro = d.get("cmd", [0, 0, 0]), d.get("enc_v", [0, 0, 0]), d.get("gyro", [0, 0, 0])
+            tilt = d.get("tilt_deg", math.degrees(math.acos(max(-1.0, min(1.0, math.cos(r) * math.cos(p))))))
+            vals = {"tilt_deg": tilt, "roll_deg": math.degrees(r), "pitch_deg": math.degrees(p),
+                    "yaw_deg": math.degrees(y), "gx": gyro[0], "gy": gyro[1], "gz": gyro[2],
+                    "cmd1": cmd[0], "cmd2": cmd[1], "cmd3": cmd[2], "enc1": enc[0], "enc2": enc[1], "enc3": enc[2]}
+            if pose_ok:
+                q = rpy_to_quat(r, p, y)
+                s.data.qpos[s.hb_qadr:s.hb_qadr + 4] = q
+                s.data.qpos[3:7] = (1.0, 0.0, 0.0, 0.0)
+                if "odo" in d:
+                    s.data.qpos[0:2] = d["odo"]
+                mujoco.mj_kinematics(s.model, s.data)
+            self.recorder.add(d.get("t", 0.0), s.data.qpos, s.data.mocap_pos, vals)
+        now = time.time()
+        m = self._mirror
+        if pose_ok and now - m["t_render"] > 0.04:
+            m["t_render"] = now
+            self.viewport.overlay = f"REAL ROBOT  t={tels[-1].get('t', 0):.1f}s  tilt={vals['tilt_deg']:.1f}°"
+            self.viewport.render_now()
+        if now - m["t_plot"] > 0.1:
+            m["t_plot"] = now
+            self.telemetry.refresh(self.recorder.arrays(), live=True)
+
+    def open_bringup_wizard(self):
+        from bringup_wizard import BringupWizard
+        if getattr(self, "_wizard", None) is None:
+            self._wizard = BringupWizard(self)
+        self._wizard.show()
+        self._wizard.raise_()
+
+    def set_software_rendering(self, on: bool, ask: bool = True) -> bool:
+        """Remember the rendering mode and restart the app so mujoco picks the new OpenGL backend."""
+        render_setup.set_software_preference(on)
+        if hasattr(self, "software_action"):
+            self.software_action.blockSignals(True)
+            self.software_action.setChecked(on)
+            self.software_action.blockSignals(False)
+        what = "software (CPU) rendering" if on else "normal (graphics card) rendering"
+        if ask and QtWidgets.QMessageBox.question(
+                self, "Restart needed", f"Switch to {what}? The app restarts; your settings are kept.") \
+                != QtWidgets.QMessageBox.Yes:
+            self.log(f"Rendering preference: {what} (applies at the next start)")
+            return False
+        self.log(f"Restarting with {what}")
+        if render_setup.restart_app():
+            QTimer.singleShot(0, self.close)
+            return True
+        self.error(RuntimeError("could not start a new instance of the app"), "restarting")
+        return False
+
+    def error(self, err, context: str = ""):
+        """Plain-language error dialog; the full technical error goes to the Log tab."""
+        return show_error(self, err, context, self.log)
+
     def log(self, text: str):
         line = f"[{time.strftime('%H:%M:%S')}] {text}"
         if hasattr(self, "log_box"):
@@ -2699,6 +2890,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def closeEvent(self, ev):
         try:
+            self.robot_panel.shutdown()
             self.settings.setValue("last_config", self.cfg.to_json())
             self.settings.setValue("geometry", self.saveGeometry())
             self.settings.setValue("state", self.saveState())
@@ -2731,6 +2923,8 @@ def main(argv=None):
     ap.add_argument("--screenshot", help="render the window to PNG after N seconds and quit (CI / docs)")
     ap.add_argument("--screenshot-delay", type=float, default=3.0)
     ap.add_argument("--fresh", action="store_true", help="ignore the remembered configuration (factory defaults)")
+    ap.add_argument("--software-gl", action="store_true", help="draw the 3D view with software OpenGL (CPU)")
+    ap.add_argument("--hardware-gl", action="store_true", help="ignore a remembered software-rendering setting")
     ap.add_argument("--self-test", action="store_true",
                     help="headless check of physics, ONNX/C++ export and a short multi-process training run")
     args = ap.parse_args(argv)
@@ -2755,6 +2949,7 @@ def main(argv=None):
     app.setApplicationName(APP_NAME)
     pg.setConfigOptions(antialias=True)
     win = MainWindow(cfg)
+    install_excepthook(lambda: win, win.log)
     win.show()
     if args.screenshot:
         def snap():

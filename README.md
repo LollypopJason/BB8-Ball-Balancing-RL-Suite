@@ -24,6 +24,8 @@ native Qt widget.
 8. [Export suite](#8-export-suite)
 9. [Jetson Nano deployment guide](#9-jetson-nano-deployment-guide)
    - [9b. Stepper bench: one motor + encoder](#9b-stepper-bench-one-motor--encoder)
+   - [9c. Controlling the robot from the app (agent + Robot tab)](#9c-controlling-the-robot-from-the-app)
+   - [9d. Hardware bring-up wizard](#9d-hardware-bring-up-wizard)
 10. [Real-world verification examples](#10-real-world-verification-examples)
 11. [Plugins (add-ons)](#11-plugins-add-ons)
 12. [Testing](#12-testing)
@@ -79,6 +81,10 @@ native Qt widget.
 | `deployment_jetson/arduino_stepper_bench/` | Arduino sketch for the bench (TMC2208 STEP/DIR + AS5600), same profiles as the simulator |
 | `tools/fake_bench_arduino.py` | Virtual bench Arduino (serial pty) answering with the simulation - try the bench without hardware |
 | `gui_addons.py` | Tooltips, overlays, camera presets, screenshot/video export, verification & plugin dialogs, help |
+| `deployment_jetson/jetson_agent.py`, `robot_link.py`, `robot_panel.py` | Robot agent on the Jetson (fixed command set, access key, safety stop on disconnect), its client, and the *Robot (Jetson)* tab: upload, start/stop, prompts, live telemetry, E-STOP; plus a simulated robot on the PC |
+| `bringup_wizard.py` | Step-by-step hardware bring-up (bench → sensors → motors → first balance) with automatic test runs, PASS/CHECK and saved progress |
+| `arduino_tools.py`, `hardware_widgets.py` | Arduino port detection, sketch upload via `arduino-cli`, wiring diagrams (bench and robot) |
+| `friendly_errors.py`, `render_setup.py` | Plain-language error messages; software OpenGL fallback for the 3D view |
 | `main_gui.py` | The desktop application (`--self-test` for headless verification, `--fresh` for factory defaults) |
 | `build_exe.bat`, `bb8_studio.spec` | One-click Windows `.exe` build (PyInstaller) |
 | `deployment_jetson/` | Arduino firmware, Jetson Python & C++ runners, CMake, hardware config |
@@ -154,6 +160,15 @@ The packaged app creates its `workspace\` next to the exe. You can always re-che
 ### ⛔ ESC / "Reset & Kill Workers"
 Immediately stops the simulation timer, **kills the whole training process tree** (psutil, children first), flushes and closes the IPC queues, releases every GL renderer, then asks whether to restore *all* parameters to factory defaults.
 
+### When something goes wrong
+* **Errors** are shown in plain language with *what to try* (e.g. "Serial port is busy - close the Arduino IDE
+  Serial Monitor"); the full technical error is behind *Show Details…* and in the *Log* tab. Unexpected errors
+  pause the simulation instead of closing the app.
+* **3D view does not start** (Remote Desktop, virtual machine, old or missing graphics driver): the viewport shows
+  the likely cause and a **Use software rendering (restart)** button (also *View → Use software rendering*). The
+  3D view is then drawn on the CPU (Mesa: `opengl32sw.dll` from PySide6 on Windows, OSMesa / llvmpipe on Linux).
+  Command line: `--software-gl` / `--hardware-gl`. Everything except the 3D view works without OpenGL.
+
 ### Model switcher
 1. **Validation Rig** – one JK42HS40 + 58 mm multi-roller omniwheel spring-preloaded (default preload = head weight / 3 / cos θ) against a bearing-mounted test sphere. Use the *Motor command* slider (Robot tab) and watch encoder speed, torque vs. the speed-dependent torque limit, measured vs. predicted sphere speed and slip ratio.
 2. **Parametric BB-8** – the main procedurally generated robot. Dragging the **zenith slider** (15°–60°) rebuilds wheel positions, axles, contact normals, motor mounts and the Jacobian instantly.
@@ -215,11 +230,14 @@ For wheel *i* with azimuth α<sub>i</sub> ∈ {0°,120°,240°} and zenith θ (3
 | Lateral roller friction | damping along roller directions on the ball-joint DoFs | roller hinge damping |
 | Longitudinal grip / slip | traction limit μ<sub>i</sub>·N·r<sub>i</sub> on actuator force, slip flag, slipping encoder spins to command | contact friction |
 | Rotor inertia | reflected `dof_armature` = J<sub>rotor</sub>·diag(JᵀJ) | hinge `armature` |
-| Speed (1 core, 100 Hz control, 500 Hz physics) | ~2.7–3.5 k control steps/s | ~2× slower |
+| Speed (1 core, 100 Hz control) | ~2.7–3.5 k control steps/s (500 Hz physics) | ~350 control steps/s: always simulated at ≤ 0.5 ms (0.25 ms for balls under 18 cm radius) |
 
 Stock MuJoCo cannot orient anisotropic (orthotropic) friction in the contact frame, so the virtual model
 reproduces omniwheel kinematics exactly and the roller model reproduces them through contacts. The
 validation rig measures the roller model's transmission ratio within ≈5 % of R/r (roller envelope ripple).
+The roller model needs the small step: its 2 g rollers have under 1 g of effective mass at the contact, and with
+the stiff roller/ball contacts the head chatters and falls within a second at 2 ms. The step is reduced
+automatically (the control rate stays 100 Hz), so the classical controller balances in both models.
 
 ### Stepper + TMC2208 model
 * Velocity servo (stiff "stepper-like" `kv`) with **pull-out torque curve**: 0.41 N·m holding × supply-voltage
@@ -610,6 +628,12 @@ from a bundle to reproduce the exact trained configuration.
 
 ## 9b. Stepper bench: one motor + encoder
 
+**Helpers in the Stepper Bench tab:** **Auto-detect** finds the Arduino running the bench sketch and connects;
+**Upload sketch…** compiles and uploads `arduino_stepper_bench.ino` with `arduino-cli` (found next to the app, in an
+installed Arduino IDE 2, on PATH, or downloaded once from downloads.arduino.cc after you agree); the board is
+identified automatically (pick it from a list for clones); **Wiring diagram…** shows the connections. The same
+upload works from the command line: `python arduino_tools.py upload [PORT] [FQBN]`.
+
 The smallest real-hardware check: one stepper with the encoder on the rear shaft and (optionally) the omniwheel
 on the output shaft, clamped so it spins freely. Model switcher → **Stepper Bench (motor + encoder)**, tab
 **Stepper Bench**.
@@ -649,6 +673,44 @@ like a real stepper — this is also how you find out how good the robot simulat
 stepper model is. Without hardware: `python tools/fake_bench_arduino.py --latency 0.03 --real-microsteps 8`
 prints a virtual port to connect to. On the robot, `jetson_control_loop.py --test bench --motor 1
 --profile staircase --test-speed 20` runs the same profiles on a wheel and writes a CSV for *Import real log*.
+
+---
+
+## 9c. Controlling the robot from the app
+
+The Jetson package contains **`jetson_agent.py`** (standard library only, Python 3.6+). On the Jetson:
+
+```bash
+cd bb8_jetson && python3 jetson_agent.py
+```
+
+It prints the robot's IP address and the **access key** (`agent_token.txt`; exporting the package from the app
+fills the key in on the PC automatically). In the app, tab **Robot (Jetson)**: enter the address → *Connect*.
+
+* **Send trained policy** (workspace `best_policy.onnx` → `policy/best_policy.onnx`) and **Send geometry settings**
+  (ball, wheels, zenith, rates, limits → `robot_hw_config.json`; wiring fields untouched, backup `.bak`). The status
+  line warns when the robot's geometry differs from the simulator.
+* **Run**: balance with the classical controller or the RL policy, or any bring-up test, for a set time. Prompts of
+  the interactive tests ("tilt the head nose-down…") appear in a yellow box with a *Done - continue* button.
+* **Live data**: tilt and wheel speeds (command vs. encoder) in the tab; the robot is also mirrored in the 3D
+  view and the main telemetry plots (simulation paused, overlay "REAL ROBOT"). Test results come back
+  automatically and are saved to `workspace/robot_results/`; *Get last run log* downloads the CSV log.
+* **E-STOP** (red button, or **Esc** anywhere): stops the run and commands zero speed on every TMC2208.
+  If the PC disconnects during a run, the agent stops the robot after 2 s (unless *Keep running* is ticked).
+* **Simulated robot on this PC** starts the same agent locally with the MuJoCo model instead of hardware, so the
+  whole workflow can be tried before the robot exists (needs the Python sources, not the .exe).
+* Start at boot: `sudo cp bb8-agent.service /etc/systemd/system/ && sudo systemctl enable --now bb8-agent`
+  (edit user / folder in the file first).
+
+## 9d. Hardware bring-up wizard
+
+*Tools → Hardware bring-up wizard* (Ctrl+B) walks through 18 steps: wire and test one motor on the bench →
+measure the robot → wire the head → connect → encoder count → sign check → IMU noise → motor step → spin →
+straight line → fall time → first balance with the classical controller → (push recovery) → first balance with
+the RL policy. Each step explains what to do (wiring diagrams included), runs the test on the robot or reads the
+bench result with one click, compares with the simulator's prediction and stores **PASS / CHECK** in
+`workspace/bringup_progress.json`, so you can stop and continue later. *Apply* writes measured values (masses,
+IMU noise, latency…) back into the simulator. Optional steps can be skipped.
 
 ---
 
@@ -716,7 +778,10 @@ controller balancing with pushes and its C++ export matching Python over 400 sta
 cloning + DAgger + curriculum difficulty; all example plugins (scene, reward, wind force, controller);
 the Jetson package contents and generated config; every verification prediction, comparison and apply;
 the stepper-bench model (stall, CSV round trip, latency identification) and its serial link against the
-virtual Arduino (microstep-mismatch detection).
+virtual Arduino (microstep-mismatch detection); the roller model balancing on the 50 cm ball; plain-language
+error mapping; arduino-cli board detection and auto-connect; the robot agent end to end against the simulated
+robot (access key, single client, path checks, live telemetry, an interactive test prompt, E-STOP and the
+stop-on-disconnect safety); Python 3.6 compatibility of the robot-side scripts.
 
 ```bash
 python tests/test_arduino_sketch.py
@@ -735,7 +800,10 @@ recompile, zenith slider rebuild, pause/scrub/live, validation rig, theme toggle
 (with warm start) streamed into the grid, acknowledged worker requests, all exporters (incl. Jetson package,
 screenshot, MP4 video), policy loading, MJCF/STL/URDF import + RL binding, classical controller balancing in
 the viewport, menus, input validation, tooltips, presets, reset-tab, plugins (scene, panel, controller),
-the verification dialog (predict / compare / apply), overlays, camera presets, headless mode and ESC reset.
+the verification dialog (predict / compare / apply), overlays, camera presets, headless mode and ESC reset,
+the wiring diagrams, a sketch upload through a fake `arduino-cli`, the 3D-view failure panel and the software
+rendering switch, the Robot tab against the simulated robot (mirrored into 3D + plots) and the bring-up wizard
+running a test step on it.
 
 ---
 
@@ -751,9 +819,15 @@ the verification dialog (predict / compare / apply), overlays, camera presets, h
 * **Dents** act through the convex hull (flat spots), not as concave pockets.
 * **Odometry** (target observation on hardware) assumes no slip; while wheels slip it over-estimates
   distance — retrain with targets disabled for pure balancing if you do not need waypoints.
-* **Multi-roller omniwheel model at R = 0.25 m**: rollers intermittently lose contact with the larger ball
-  (wheel speed spikes, many missed steps); the classical controller falls after ~2 s in this mode. Use the
-  default *virtual* model for training and control design until the roller model is re-tuned.
+* **Multi-roller omniwheel model**: runs at ≤ 0.5 ms (about 8× slower than the virtual model) - use it for
+  fidelity checks, not for training. At R = 0.25 m it delivers ~85–90 % of the ideal wheel→ball ratio (micro-slip
+  at the sphere rollers), so hard-push recovery is somewhat weaker than in the virtual model: with full
+  randomisation and pushes the classical controller survived 4 of 5 twenty-second runs (virtual model: 5 of 5).
+  Balls under 18 cm radius are simulated at 0.25 ms and are less robust under pushes.
+* **Simulated robot (Robot tab)**: tests that need a person (holding the robot still, turning wheels by hand,
+  catching it) read CHECK there, because nobody holds the simulated robot. It is meant to rehearse the workflow.
+* **Robot agent security**: plain TCP on your local network, protected by the access key, with a fixed command
+  set (no shell) and uploads confined to the package folder. Do not expose port 8765 to the internet.
 * **Passive fall time** is only weakly sensitive to the head CoG height with a 50 cm ball (the ball radius
   dominates), so the verification catalog uses it as a check, not to identify the CoG.
 * Policies are geometry-specific: retrain (or fine-tune from the session) after changing zenith angle,

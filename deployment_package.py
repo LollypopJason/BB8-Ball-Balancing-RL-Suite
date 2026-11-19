@@ -71,7 +71,9 @@ def hw_config_from_app(cfg: AppConfig, base: Optional[dict] = None) -> dict:
 
 
 def build_jetson_package(cfg: AppConfig, out_dir: str, policy_onnx: Optional[str] = None,
-                         policy_json: Optional[str] = None, classical_params=None) -> str:
+                         policy_json: Optional[str] = None, classical_params=None,
+                         agent_token: Optional[str] = None) -> str:
+    """``agent_token``: access key for jetson_agent.py (written to agent_token.txt; random when None)."""
     from classical_controller import controller_from_config, generate_controller_cpp
     from rl_onnx_cpp_engine import PolicySnapshot, generate_cpp, load_onnx_snapshot
 
@@ -79,7 +81,8 @@ def build_jetson_package(cfg: AppConfig, out_dir: str, policy_onnx: Optional[str
     tmp = tempfile.mkdtemp(prefix="bb8_pkg_")
     root = os.path.join(tmp, "bb8_jetson")
     src = os.path.join(_base_dir(), "deployment_jetson")
-    shutil.copytree(src, root, ignore=shutil.ignore_patterns("build", "*.csv", "__pycache__", "policy"))
+    shutil.copytree(src, root, ignore=shutil.ignore_patterns("build", "*.csv", "__pycache__", "policy",
+                                                                "agent_token.txt", "verification_results"))
     shutil.copy2(os.path.join(_base_dir(), "classical_controller.py"), os.path.join(root, "classical_controller.py"))
     hw = hw_config_from_app(cfg, json.load(open(os.path.join(src, "robot_hw_config.json"))))
     files: Dict[str, str] = {}
@@ -109,6 +112,9 @@ def build_jetson_package(cfg: AppConfig, out_dir: str, policy_onnx: Optional[str
         f.write(_deploy_readme(cfg, hw, have_policy))
     with open(os.path.join(root, "sim_config_snapshot.json"), "w") as f:
         f.write(cfg.to_json())
+    import secrets
+    with open(os.path.join(root, "agent_token.txt"), "w") as f:
+        f.write((agent_token or secrets.token_urlsafe(9)) + "\n")
 
     os.makedirs(out_dir, exist_ok=True)
     zpath = os.path.join(out_dir, f"bb8_jetson_package_{stamp}.zip")
@@ -138,6 +144,18 @@ before the first run - only geometry was generated.
 unzip bb8_jetson_package_*.zip && cd bb8_jetson
 pip3 install numpy smbus2 pyserial onnx      # + onnxruntime wheel for your JetPack
 ```
+
+## 1b. Connect the desktop app (recommended)
+```bash
+python3 jetson_agent.py          # prints the access key and this robot's IP address
+```
+In the desktop app open the tab **Robot (Jetson)**, enter the IP address and the access key
+(`{"agent_token.txt"}` in this folder) and press Connect. From there you can upload policies, start / stop runs,
+answer the test prompts, watch live telemetry and use the E-STOP. The **bring-up wizard**
+(*Tools -> Hardware bring-up wizard*) runs the tests below for you, one step at a time.
+
+Start the agent automatically at boot: `sudo cp bb8-agent.service /etc/systemd/system/ && sudo systemctl enable --now bb8-agent`
+(edit the user / folder in the file first). The agent stops a run if the app disconnects for more than 2 s.
 
 ## 2. Bring-up tests (robot on a stand, motors may move!)
 ```bash

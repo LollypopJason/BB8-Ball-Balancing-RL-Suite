@@ -160,6 +160,14 @@ def _n(m, s, units="", lo=-1e9, hi=1e9):
 # ============================================================================
 # 2. Configuration dataclasses
 # ============================================================================
+ROLLER_MAX_TIMESTEP_S = 0.0005               # stability limit of the contact-roller omniwheel model (R >= 0.18 m)
+
+
+def roller_timestep(dt: float, ball_radius_m: float) -> float:
+    """Largest stable step for the contact-roller model: 0.5 ms, 0.25 ms for balls under 18 cm radius."""
+    return min(dt, ROLLER_MAX_TIMESTEP_S if ball_radius_m >= 0.18 else 0.5 * ROLLER_MAX_TIMESTEP_S)
+
+
 @dataclass
 class RobotGeometryConfig:
     """Nominal (structural) robot geometry and actuator datasheet values."""
@@ -193,8 +201,17 @@ class RobotGeometryConfig:
         return 0.5 * self.wheel_diameter_m
 
     @property
+    def sim_timestep_s(self) -> float:
+        """Timestep actually simulated. The contact-roller model needs <= 0.5 ms: its 2 g rollers (under 1 g of
+        effective mass at the contact) and stiff roller/ball contacts go unstable at 2 ms - the head chatters
+        and falls within a second."""
+        if self.omniwheel_model == "roller":
+            return roller_timestep(self.physics_timestep_s, self.ball_radius_m)
+        return self.physics_timestep_s
+
+    @property
     def frame_skip(self) -> int:
-        return max(1, int(round(1.0 / (self.control_hz * self.physics_timestep_s))))
+        return max(1, int(round(1.0 / (self.control_hz * self.sim_timestep_s))))
 
     @property
     def steps_per_rad(self) -> float:

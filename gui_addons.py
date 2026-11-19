@@ -33,7 +33,8 @@ TOOLTIPS: Dict[str, str] = {
     "RobotGeometryConfig.wheel_width_m": "Axial width of the omniwheel (two roller rows).",
     "RobotGeometryConfig.rollers_per_row": "Rollers per row for the multi-roller contact model (visual in the virtual model).",
     "RobotGeometryConfig.omniwheel_model": "Virtual = exact omniwheel kinematics, fast (use for training).\n"
-                                           "Multi-roller = real roller contacts, slower, for fidelity checks.",
+                                           "Multi-roller = real roller contacts, for fidelity checks. Always simulated at <= 0.5 ms\n"
+                                           "(about 4x slower) because the small rollers are unstable at larger steps.",
     "RobotGeometryConfig.ball_radius_m": "Ball radius (your ball: 0.25 m = 50 cm diameter).",
     "RobotGeometryConfig.ball_inertia_factor": "I = k*m*R^2. 0.4 = solid sphere, 0.667 = thin shell. A styrofoam core "
                                                "with a heavy epoxy shell is ~0.55-0.65.",
@@ -50,7 +51,7 @@ TOOLTIPS: Dict[str, str] = {
     "RobotGeometryConfig.stepper_corner_speed_rads": "Speed above which the stepper's pull-out torque starts to drop.",
     "RobotGeometryConfig.stepper_max_speed_rads": "Maximum commanded wheel speed (= action 1.0).",
     "RobotGeometryConfig.stepper_torque_at_max_frac": "Fraction of holding torque left at max speed.",
-    "RobotGeometryConfig.physics_timestep_s": "MuJoCo physics step (0.002 s = 500 Hz).",
+    "RobotGeometryConfig.physics_timestep_s": "MuJoCo physics step (0.002 s = 500 Hz). The multi-roller model caps it at 0.0005 s.",
     "RobotGeometryConfig.control_hz": "Policy / Jetson control loop rate. Must match the real robot.",
     # terrain
     "TerrainConfig.map_name": "Flat ground or an arena with walls and obstacles.",

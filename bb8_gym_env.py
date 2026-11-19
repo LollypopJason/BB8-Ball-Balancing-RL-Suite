@@ -51,6 +51,15 @@ def quat_to_rpy(q: np.ndarray) -> Tuple[float, float, float]:
     return roll, pitch, yaw
 
 
+def rpy_to_quat(roll: float, pitch: float, yaw: float) -> np.ndarray:
+    """Inverse of quat_to_rpy (ZYX): q = qz(yaw) * qy(pitch) * qx(roll), MuJoCo order (w, x, y, z)."""
+    cr, sr = math.cos(roll / 2), math.sin(roll / 2)
+    cp, sp = math.cos(pitch / 2), math.sin(pitch / 2)
+    cy, sy = math.cos(yaw / 2), math.sin(yaw / 2)
+    return np.array([cr * cp * cy + sr * sp * sy, sr * cp * cy - cr * sp * sy,
+                     cr * sp * cy + sr * cp * sy, cr * cp * sy - sr * sp * cy])
+
+
 def wrap_pi(a):
     return (np.asarray(a) + np.pi) % (2 * np.pi) - np.pi
 
@@ -84,7 +93,7 @@ class BB8BalanceEnv(gym.Env):
         self.model_overrides: List[Tuple[str, str, str, Any]] = []  # live inspector edits
 
         rc = self.cfg.robot
-        self.dt_ctrl = rc.frame_skip * rc.physics_timestep_s
+        self.dt_ctrl = rc.frame_skip * rc.sim_timestep_s
         self.max_steps = int(round(self.cfg.episode.max_episode_s / self.dt_ctrl))
         self.obs_idx = np.array(active_obs_indices(self.cfg.network.obs_mask), dtype=np.int64)
         self.act_idx = active_action_indices(self.cfg.network.action_mask)
@@ -411,7 +420,7 @@ class BB8BalanceEnv(gym.Env):
         self.cfg = cfg.copy()
         self.plugins = load_plugins(self.cfg)
         self._structural_key = None
-        self.dt_ctrl = self.cfg.robot.frame_skip * self.cfg.robot.physics_timestep_s
+        self.dt_ctrl = self.cfg.robot.frame_skip * self.cfg.robot.sim_timestep_s
         self.max_steps = int(round(self.cfg.episode.max_episode_s / self.dt_ctrl))
 
     # ------------------------------------------------------------ helpers
@@ -529,7 +538,7 @@ class BB8BalanceEnv(gym.Env):
         speed-dependent pull-out torque x supply-voltage scale, traction-limited
         slip (virtual model), missed-step accounting and encoder integration."""
         rc, m, d = self.cfg.robot, self.model, self.data
-        dt, spr = rc.physics_timestep_s, rc.steps_per_rad
+        dt, spr = rc.sim_timestep_s, rc.steps_per_rad
         tq = rc.stepper_holding_torque_nm * self.p["v_scale"]
         corner = rc.stepper_corner_speed_rads
         span = max(rc.stepper_max_speed_rads - corner, 1e-6)
@@ -751,7 +760,7 @@ class ValidationRigSim:
 
     def step(self, cmd_rads: float, duration_s: float = 0.01) -> Dict[str, float]:
         m, d, rc = self.model, self.data, self.cfg.robot
-        n = max(1, int(round(duration_s / rc.physics_timestep_s)))
+        n = max(1, int(round(duration_s / m.opt.timestep)))
         for _ in range(n):
             w = d.qvel[self.wheel_dof]
             s = abs(w)

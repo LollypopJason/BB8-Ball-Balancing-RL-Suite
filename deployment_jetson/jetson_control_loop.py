@@ -21,6 +21,9 @@ Backends
                                          (validates obs assembly, units, signs, odometry).
 * ``--dry-run``                          hardware read-only: motors are never commanded.
 * ``--controller classical``             built-in classical balance controller (first test / fallback)
+* ``--stream``                           machine-readable live telemetry ("TEL {json}") and prompts
+                                         ("PROMPT text", answered with a line on stdin) for jetson_agent.py
+* ``--stop-motors``                      just command zero speed on every driver and exit (emergency stop)
 * ``--test <name>``                      real-world verification tests: signs, imu-noise, encoder-turns,
                                          motor-step, ratio, spin, straight, fall-time (JSON results ->
                                          desktop app: Tools -> Real-world verification examples)
@@ -28,8 +31,6 @@ Backends
 Dependencies on the Jetson:  pip3 install numpy smbus2 pyserial onnxruntime  (JetPack wheel for GPU)
 Run (real-time priority recommended):  sudo chrt -f 80 python3 jetson_control_loop.py --policy best_policy.onnx
 """
-from __future__ import annotations
-
 import argparse
 import csv
 import ctypes
@@ -378,6 +379,37 @@ def profile_value(name, t, amp, dur, freq=1.0, revs=5.0):
     return 0.0
 
 
+STREAM = {"on": False, "hz": 25.0, "last": -1e9, "realtime": False}
+
+
+def stream_tel(t, rpy, gyro, enc_v, cmd, extra=None):
+    """Live telemetry for the desktop app (via jetson_agent.py), rate-limited to STREAM['hz']."""
+    if not STREAM["on"]:
+        return
+    now = time.perf_counter()
+    if now - STREAM["last"] < 1.0 / STREAM["hz"]:
+        return
+    STREAM["last"] = now
+    d = {"t": round(float(t), 3), "rpy_deg": [round(math.degrees(float(v)), 3) for v in rpy],
+         "gyro": [round(float(v), 4) for v in gyro], "enc_v": [round(float(v), 3) for v in enc_v],
+         "cmd": [round(float(v), 3) for v in cmd]}
+    if extra:
+        d.update(extra)
+    print("TEL " + json.dumps(d), flush=True)
+
+
+def make_ask(sil):
+    """Operator prompts: stdin on a terminal, 'PROMPT ...' lines when driven by the desktop app."""
+    if STREAM["on"]:
+        def ask(msg):
+            print("PROMPT " + msg, flush=True)
+            return sys.stdin.readline()
+        return ask
+    if sil:
+        return lambda msg: print(msg + " [SIL: auto]")
+    return lambda msg: input(msg)
+
+
 def _test_loop(hw, cfg, seconds, cmd_fn, sil, alpha=0.5):
     """Fixed-rate loop: read sensors, estimate encoder velocity, command wheels; returns arrays."""
     dt = 1.0 / cfg["control_hz"]
@@ -393,8 +425,9 @@ def _test_loop(hw, cfg, seconds, cmd_fn, sil, alpha=0.5):
         cmd = np.asarray(cmd_fn(t, imu, v), dtype=float)
         hw.command(cmd)
         rows.append(np.concatenate([[t], imu["rpy"], imu["gyro"], imu["acc"], v, est.unwrapped, cmd]))
+        stream_tel(t, imu["rpy"], imu["gyro"], v, cmd)
         k += 1
-        if not sil:
+        if not sil or STREAM["realtime"]:
             nxt += dt
             time.sleep(max(0.0, nxt - time.perf_counter()))
     hw.command(np.zeros(3))
@@ -426,7 +459,7 @@ def run_test(name, hw, cfg, args, here):
     speed = args.test_speed
     secs = args.seconds or {"imu-noise": 60.0, "spin": 5.0, "straight": 3.0, "fall-time": 6.0,
                             "encoder-turns": 20.0}.get(name, 5.0)
-    ask = (lambda msg: input(msg)) if not sil else (lambda msg: print(msg + " [SIL: auto]"))
+    ask = make_ask(sil)
     if name == "signs":
         res = {}
         ask("Hold the robot level and still, then press Enter...")
@@ -591,9 +624,17 @@ def main():
                     help="profile for --test bench (amplitude = --test-speed, duration = --seconds)")
     ap.add_argument("--freq", type=float, default=1.0, help="sine frequency for --test bench [Hz]")
     ap.add_argument("--motor", type=int, default=1, choices=[1, 2, 3], help="motor for --test bench")
+    ap.add_argument("--stream", action="store_true", help="TEL/PROMPT lines for the desktop app (jetson_agent.py)")
+    ap.add_argument("--stream-hz", type=float, default=25.0, help="telemetry rate for --stream")
+    ap.add_argument("--realtime", action="store_true", help="--sil: run at wall-clock speed instead of max speed")
+    ap.add_argument("--stop-motors", action="store_true", help="command zero speed on all drivers and exit")
     args = ap.parse_args()
 
     cfg = json.load(open(args.config))
+    STREAM.update(on=args.stream, hz=max(1.0, args.stream_hz), realtime=args.realtime)
+    if args.stop_motors:
+        stop_all_motors(cfg)
+        return
     if args.target:
         cfg["target_enabled"], cfg["target_x_m"], cfg["target_y_m"] = True, args.target[0], args.target[1]
     if args.test:
@@ -648,6 +689,7 @@ def main():
             enc_v, enc_p = enc_est.update(angles, dt)
             rpy, gyro, acc = imu["rpy"], imu["gyro"], imu["acc"]
             pos = odo.update(enc_v, gyro, rpy[2], dt)
+            t_now = k * dt if args.sil else t_loop - t0
             if cfg.get("target_enabled") or cfg.get("hold_start_position", True):
                 # waypoint, or (no waypoint) the start point = odometry origin -> same as the simulator
                 e = (target if cfg.get("target_enabled") else np.zeros(2)) - pos
@@ -674,6 +716,12 @@ def main():
             hw.command(wheel_cmd)
             prev_cmd = act
             loop_ms = (time.perf_counter() - t_loop) * 1e3
+            extra = {"odo": [round(float(pos[0]), 4), round(float(pos[1]), 4)], "loop_ms": round(loop_ms, 3),
+                     "tilt_deg": round(math.degrees(tilt), 3)}
+            if args.sil:
+                bp = hw.env.ball_pos()
+                extra["truth"] = [round(float(bp[0]), 4), round(float(bp[1]), 4)]
+            stream_tel(t_now, rpy, gyro, enc_v, wheel_cmd, extra)
             log.writerow([f"{t_loop - t0:.4f}", f"{loop_ms:.3f}"] + [f"{v:.5g}" for v in obs_full] +
                          [f"{v:.4f}" for v in wheel_cmd] + [f"{pos[0]:.4f}", f"{pos[1]:.4f}"])
             k += 1
@@ -692,7 +740,7 @@ def main():
                 break
             next_t += dt
             sleep = next_t - time.perf_counter()
-            if args.sil:
+            if args.sil and not STREAM["realtime"]:
                 continue                          # SIL runs as fast as possible
             if sleep > 0:
                 time.sleep(sleep)
@@ -704,6 +752,22 @@ def main():
         hw.stop()
         log_f.close()
         print(f"Stopped after {k} cycles, {overruns} overruns. Log: {log_f.name}")
+
+
+def stop_all_motors(cfg):
+    """Emergency stop used by jetson_agent.py after killing a runner: VACTUAL = 0 on every driver."""
+    if cfg.get("motor_driver_mode", "uart") != "uart":
+        print("STEP/DIR mode: motors stop when the runner process ends (no step pulses)")
+        return
+    for p in cfg.get("tmc_uart_ports", []):
+        try:
+            d = TMC2208UART(p, cfg["tmc_uart_baud"], cfg["tmc_fclk_hz"], cfg["microsteps"], cfg["tmc_irun"],
+                            cfg["tmc_ihold"])
+            d.set_velocity(0)
+            d.close()
+            print(f"motor on {p}: stopped", flush=True)
+        except Exception as e:
+            print(f"motor on {p}: could not stop ({e})", flush=True)
 
 
 if __name__ == "__main__":

@@ -36,6 +36,9 @@ def wait_until(app, cond, timeout=20.0):
     return cond()
 
 
+SHOWN = []          # friendly error dialogs shown during the test
+
+
 def patch_dialogs(paths):
     QtWidgets.QFileDialog.getSaveFileName = staticmethod(lambda *a, **k: (paths.pop(0), ""))
     QtWidgets.QFileDialog.getExistingDirectory = staticmethod(lambda *a, **k: TMP)
@@ -44,6 +47,10 @@ def patch_dialogs(paths):
     QtWidgets.QMessageBox.information = staticmethod(lambda *a, **k: None)
     QtWidgets.QMessageBox.critical = staticmethod(lambda *a, **k: print("CRITICAL:", a[1:3]))
     QtWidgets.QMessageBox.warning = staticmethod(lambda *a, **k: print("WARNING:", a[1:3]))
+    import friendly_errors
+    friendly_errors._MODAL = False                       # error dialogs must never block the test
+    _orig_show = friendly_errors.show_error
+    G.show_error = lambda *a, **k: SHOWN.append(_orig_show(*a, **k)) or SHOWN[-1]
     QtWidgets.QInputDialog.getItem = staticmethod(lambda p, t, l, items, *a, **k: (items[0], True))
 
 
@@ -275,6 +282,9 @@ def main():
     win._model_changed(3)
     assert isinstance(win.sim, G.StepperBenchSim)
     bp = win.bench_panel
+    bp.port.setCurrentText("/dev/does_not_exist")                 # plain-language error for a wrong port
+    bp.toggle_connect()
+    assert win.bench_link is None and SHOWN and SHOWN[-1].title == "Serial port not found", SHOWN[-1:]
     bp.mount.setCurrentIndex(bp.mount.findData("on_back"))     # stand it on its back, then turn it
     bp.rot[2].setValue(45)
     assert win.cfg.bench.mount == "on_back" and win.cfg.bench.rotate_z_deg == 45
@@ -304,6 +314,67 @@ def main():
     win._close_bench_link()
     proc.terminate()
     win._model_changed(1)
+
+    # Arduino helpers: wiring diagram + sketch upload through a fake arduino-cli
+    from hardware_widgets import UploadDialog, WiringDialog
+    wd = WiringDialog(win, "robot")
+    assert os.path.getsize(wd.diagram.save_png(os.path.join(TMP, "wiring.png"), 900)) > 10000
+    if os.name != "nt":
+        fake = os.path.join(TMP, "arduino-cli")
+        with open(fake, "w") as f:
+            f.write("#!/bin/sh\necho \"$@\" >> " + os.path.join(TMP, "cli_calls.txt") + "\n"
+                    "if [ \"$1\" = board ]; then echo '{\"detected_ports\":[{\"matching_boards\":[{\"name\":"
+                    "\"Arduino Uno\",\"fqbn\":\"arduino:avr:uno\"}],\"port\":{\"address\":\"/dev/ttyFAKE0\"}}]}'; fi\n")
+        os.chmod(fake, 0o755)
+        ud = UploadDialog(win, "/dev/ttyFAKE0")
+        ud.cli = fake
+        ud._update_cli()
+        ud.port.setEditText("/dev/ttyFAKE0")
+        ud.start_upload()
+        assert wait_until(app, lambda: ud.success, 20), ud.out.toPlainText()
+        calls = open(os.path.join(TMP, "cli_calls.txt")).read()
+        assert "compile --upload -p /dev/ttyFAKE0 -b arduino:avr:uno" in calls and "core install arduino:avr" in calls
+        ud.close()
+
+    # 3D view failure help (no OpenGL in the offscreen test) + software rendering switch
+    if win.viewport.error:
+        assert win.viewport.fail_panel is not None and win.viewport.fail_panel.isVisible()
+        assert "OpenGL" in win.viewport._fail_msg.text()
+    import render_setup
+    restarted = []
+    G.render_setup.restart_app = lambda *a, **k: restarted.append(1) or True
+    win.close = lambda: None                                     # the restart would close the window
+    assert win.set_software_rendering(True) and restarted and render_setup.software_requested([])
+    del win.close
+    render_setup.set_software_preference(False)
+
+    # Robot (Jetson) tab against the simulated robot on this PC: live data mirrored into 3D + plots
+    rp = win.robot_panel
+    rp.start_sim_robot()
+    assert rp.link is not None and rp.link.hello.get("sim_only")
+    rp.send_geometry()
+    assert rp.start_run(rp.run_args(controller="classical", seconds=3.0))
+    assert wait_until(app, lambda: not rp.running, 40)
+    assert len(win.recorder) > 40 and rp.run_stats["max_tilt_deg"] < 8, (len(win.recorder), rp.run_stats)
+    # bring-up wizard: open, mark the intro done, run a robot test step, progress saved
+    import bringup_wizard as BW
+    win.open_bringup_wizard()
+    wz = win._wizard
+    assert wz.list.count() == len(BW.STEPS)
+    wz.btn_done.click()
+    assert wz.status("start") == "done" and wz.list.currentRow() == 1
+    wz.goto(wz._step_index("encoder_turns"))
+    pump(app, 0.2)
+    run_btn = [b for b in wz.findChildren(QtWidgets.QPushButton) if b.text().startswith("▶ Run on the robot")]
+    orig_args = rp.run_args
+    rp.run_args = lambda **kw: orig_args(**dict(kw, seconds=1.5))
+    run_btn[0].click()
+    assert wait_until(app, lambda: wz.status("encoder_turns") is not None, 40)
+    assert "wheel1_turns" in wz.progress["encoder_turns"]["measured"]
+    assert os.path.isfile(os.path.join(win.cfg.workspace_dir, "bringup_progress.json"))
+    rp.run_args = orig_args
+    wz.close()
+    rp.disconnect()
 
     # headless + ESC factory reset
     win.set_mode("headless")

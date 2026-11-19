@@ -184,7 +184,7 @@ def controller_from_config(cfg, params: Optional[ControllerParams] = None) -> Cl
     """Build from an AppConfig (simulator side)."""
     rc = cfg.robot
     return ClassicalBalanceController(rc.ball_radius_m, rc.wheel_radius_m, rc.zenith_angle_deg, rc.wheel_azimuths_deg,
-                                      rc.stepper_max_speed_rads, rc.frame_skip * rc.physics_timestep_s, params)
+                                      rc.stepper_max_speed_rads, rc.frame_skip * rc.sim_timestep_s, params)
 
 
 

@@ -18,7 +18,7 @@ def register(api):
     dur = api.setting("duration_s", 20.0, "sweep duration [s]")
 
     def factory(cfg):
-        dt = cfg.robot.frame_skip * cfg.robot.physics_timestep_s
+        dt = cfg.robot.frame_skip * cfg.robot.sim_timestep_s
 
         class Sweep:
             def __init__(self):

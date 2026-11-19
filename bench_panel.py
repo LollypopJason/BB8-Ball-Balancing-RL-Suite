@@ -19,7 +19,9 @@ import pyqtgraph as pg
 from PySide6 import QtCore, QtGui, QtWidgets
 from PySide6.QtCore import Qt
 
+import arduino_tools as AT
 import stepper_bench as SB
+from hardware_widgets import UploadDialog, WiringDialog
 from config_and_distributions import PLOT_PENS, timestamp
 
 
@@ -157,25 +159,36 @@ class BenchPanel(QtWidgets.QWidget):
         gl.addWidget(self.port, 0, 1)
         gl.addWidget(bt, 0, 2)
         gl.addWidget(self.btn_connect, 0, 3)
+        helpers = QtWidgets.QHBoxLayout()
+        for text, tip, fn in (("Auto-detect", "Find the Arduino running the bench sketch and connect", self.auto_detect),
+                              ("Upload sketch…", "Compile and upload arduino_stepper_bench.ino with arduino-cli",
+                               self.upload_sketch),
+                              ("Wiring diagram…", "How to connect Arduino, TMC2208, AS5600, motor and supply",
+                               lambda: WiringDialog(self, "bench").exec())):
+            b_ = QtWidgets.QPushButton(text)
+            b_.setToolTip(tip)
+            b_.clicked.connect(fn)
+            helpers.addWidget(b_)
+        gl.addLayout(helpers, 1, 0, 1, 4)
         self.hw_status = QtWidgets.QLabel("Not connected")
         self.hw_status.setObjectName("muted")
         self.hw_status.setWordWrap(True)
-        gl.addWidget(self.hw_status, 1, 0, 1, 4)
+        gl.addWidget(self.hw_status, 2, 0, 1, 4)
         self.btn_run_hw = QtWidgets.QPushButton("▶ Run profile on hardware")
         self.btn_run_hw.setObjectName("accent")
         self.btn_run_hw.clicked.connect(self.run_hardware)
-        gl.addWidget(self.btn_run_hw, 2, 0, 1, 4)
+        gl.addWidget(self.btn_run_hw, 3, 0, 1, 4)
         self.manual = QtWidgets.QSlider(Qt.Horizontal)
         self.manual.setRange(-450, 450)
         self.manual_lbl = QtWidgets.QLabel("0.0 rad/s")
         self.manual.valueChanged.connect(self._manual_changed)
-        gl.addWidget(QtWidgets.QLabel("Manual speed"), 3, 0)
-        gl.addWidget(self.manual, 3, 1, 1, 2)
-        gl.addWidget(self.manual_lbl, 3, 3)
+        gl.addWidget(QtWidgets.QLabel("Manual speed"), 4, 0)
+        gl.addWidget(self.manual, 4, 1, 1, 2)
+        gl.addWidget(self.manual_lbl, 4, 3)
         stop = QtWidgets.QPushButton("■ Stop motor")
         stop.setObjectName("danger")
         stop.clicked.connect(self.stop_motor)
-        gl.addWidget(stop, 4, 0, 1, 4)
+        gl.addWidget(stop, 5, 0, 1, 4)
         v.addWidget(g)
         # ---- results ---------------------------------------------------------
         g = QtWidgets.QGroupBox("Results: command vs. simulation vs. hardware")
@@ -255,13 +268,56 @@ class BenchPanel(QtWidgets.QWidget):
         self.profile_help.setText(SB.PROFILE_HELP.get(p, ""))
 
     def _refresh_ports(self):
-        cur = self.port.currentText()
+        cur = self.current_port() if self.port.count() or self.port.currentText() else ""
         self.port.clear()
-        for dev, desc in SB.BenchSerial.list_ports():
-            self.port.addItem(f"{dev}", dev)
-            self.port.setItemData(self.port.count() - 1, desc, Qt.ToolTipRole)
-        if cur:
-            self.port.setCurrentText(cur)
+        for pi in AT.list_serial_ports():          # likely Arduinos first, labelled with the board / chip
+            self.port.addItem(pi.label, pi.device)
+            self.port.setItemData(self.port.count() - 1, pi.description, Qt.ToolTipRole)
+        i = self.port.findData(cur) if cur else -1
+        if i >= 0:
+            self.port.setCurrentIndex(i)
+        elif cur:
+            self.port.setEditText(cur)
+
+    def current_port(self) -> str:
+        """Device name of the selected / typed port (the list shows 'COM3  -  Arduino Uno')."""
+        txt = self.port.currentText().strip()
+        i = self.port.currentIndex()
+        if i >= 0 and self.port.itemText(i) == txt and self.port.itemData(i):
+            return self.port.itemData(i)
+        return txt.split()[0] if txt else ""
+
+    def auto_detect(self):
+        if self.link is not None:
+            self.toggle_connect()
+        self._refresh_ports()
+        QtWidgets.QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            def status(t):
+                self.hw_status.setText(t)
+                QtWidgets.QApplication.processEvents()
+            port, link = AT.auto_connect(lambda dev: SB.BenchSerial(dev, self.mw.cfg.bench.baud, handshake_s=2.5),
+                                         log=status)
+        except Exception as e:
+            QtWidgets.QApplication.restoreOverrideCursor()
+            self.hw_status.setText("No bench Arduino found")
+            self.mw.error(e, "searching for the Arduino")
+            return
+        QtWidgets.QApplication.restoreOverrideCursor()
+        self.mw.bench_link = link
+        i = self.port.findData(port)
+        if i >= 0:
+            self.port.setCurrentIndex(i)
+        else:
+            self.port.setEditText(port)
+        self._connected(port)
+
+    def upload_sketch(self):
+        if self.link is not None:          # the sketch upload needs the port
+            self.toggle_connect()
+        dlg = UploadDialog(self, self.current_port(), on_error=self.mw.error)
+        dlg.exec()
+        self._refresh_ports()
 
     @property
     def link(self) -> Optional[SB.BenchSerial]:
@@ -302,7 +358,7 @@ class BenchPanel(QtWidgets.QWidget):
             self.live_running = False
             self._update_hw_buttons()
             return
-        port = self.port.currentText().strip()
+        port = self.current_port()
         if not port:
             QtWidgets.QMessageBox.information(self, "Bench", "Choose or type the serial port of the bench Arduino.")
             return
@@ -311,9 +367,12 @@ class BenchPanel(QtWidgets.QWidget):
             self.mw.bench_link = SB.BenchSerial(port, self.mw.cfg.bench.baud)
         except Exception as e:
             QtWidgets.QApplication.restoreOverrideCursor()
-            QtWidgets.QMessageBox.critical(self, "Bench", f"Could not connect to {port}:\n{e}")
+            self.mw.error(e, f"connecting to {port}")
             return
         QtWidgets.QApplication.restoreOverrideCursor()
+        self._connected(port)
+
+    def _connected(self, port: str):
         self.mw.cfg.bench.serial_port = port
         msgs = "; ".join(self.link.messages[-2:])
         self.hw_status.setText(f"Connected: {self.link.version}" + (f" — {msgs}" if msgs else ""))
@@ -414,7 +473,7 @@ class BenchPanel(QtWidgets.QWidget):
         try:
             self.real_trace = SB.load_trace_csv(p, self.mw.cfg)
         except Exception as e:
-            QtWidgets.QMessageBox.critical(self, "Import", f"{p}\n{e}")
+            self.mw.error(e, "importing the bench log")
             return
         self.sim_trace = SB.simulate(self.mw.cfg, profile=self.real_trace["cmd_rads"])
         self.mw.log(f"Bench log imported: {p}")

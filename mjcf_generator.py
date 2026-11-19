@@ -45,7 +45,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from config_and_distributions import AppConfig, RobotGeometryConfig, TerrainConfig
+from config_and_distributions import AppConfig, RobotGeometryConfig, TerrainConfig, roller_timestep
 
 # Contact bit-masks -----------------------------------------------------------
 #   ground/obstacles : contype 1, conaffinity 5 (collide with ball + head shell)
@@ -56,6 +56,7 @@ GROUND_CT = 'contype="1" conaffinity="5"'
 BALL_CT = 'contype="1" conaffinity="3"'
 ROLLER_CT = 'contype="2" conaffinity="0" solref="0.004 1" solimp="0.95 0.99 0.001"'
 HEAD_CT = 'contype="4" conaffinity="4"'
+ROLLER_JOINT = 'damping="0.001"'
 VIS = 'contype="0" conaffinity="0" group="1"'
 
 
@@ -500,7 +501,7 @@ def generate_bb8_xml(cfg: AppConfig, structural: Optional[StructuralSample] = No
                 if roller:
                     rollers.append(
                         f'<body name="w{i}_roller_{row}_{k}" pos="{_v(pos)}">'
-                        f'<joint name="w{i}_roller_{row}_{k}_j" type="hinge" axis="{_v(ax)}" damping="0.001"/>'
+                        f'<joint name="w{i}_roller_{row}_{k}_j" type="hinge" axis="{_v(ax)}" {ROLLER_JOINT}/>'
                         f'<geom name="w{i}_roller_{row}_{k}_g" type="sphere" size="{rr:.5f}" mass="{roller_mass}" '
                         f'material="roller_mat" {ROLLER_CT} priority="4" condim="3" friction="1.0 0.005 0.0001"/>'
                         f'</body>')
@@ -617,7 +618,7 @@ def generate_bb8_xml(cfg: AppConfig, structural: Optional[StructuralSample] = No
             acts.append(f'<velocity name="motor{i}" {tr} kv="{rc.stepper_kv}" ctrlrange="{-rc.stepper_max_speed_rads} '
                         f'{rc.stepper_max_speed_rads}" forcerange="{-tq} {tq}"/>')
 
-    xml = f"""{_header("bb8_head_balancing_ballbot", rc.physics_timestep_s)}
+    xml = f"""{_header("bb8_head_balancing_ballbot", rc.sim_timestep_s)}
   <asset>{"".join(assets)}
   </asset>
   <worldbody>
@@ -673,11 +674,11 @@ def generate_validation_rig_xml(cfg: AppConfig, preload_n: Optional[float] = Non
             ax = (-math.sin(b), math.cos(b), 0)
             rollers.append(
                 f'<body name="roller_{row}_{k}" pos="{_v(pos)}"><joint name="roller_{row}_{k}_j" type="hinge" '
-                f'axis="{_v(ax)}" damping="0.001"/><geom name="roller_{row}_{k}_g" type="sphere" size="{rr:.5f}" '
+                f'axis="{_v(ax)}" {ROLLER_JOINT}/><geom name="roller_{row}_{k}_g" type="sphere" size="{rr:.5f}" '
                 f'mass="0.002" material="roller_mat" {ROLLER_CT} priority="4" condim="3" friction="1.0 0.005 0.0001"/></body>')
     motor_c = (0.5 * rc.wheel_width_m + 0.024) * np.array([0, 0, 1.0])  # motor on the inner (+axle) side
     tq = rc.stepper_holding_torque_nm
-    return f"""{_header("validation_rig_stepper_omniwheel", rc.physics_timestep_s)}
+    return f"""{_header("validation_rig_stepper_omniwheel", roller_timestep(rc.physics_timestep_s, rc.ball_radius_m))}
   <asset>{_common_assets()}
   </asset>
   <worldbody>
@@ -788,7 +789,7 @@ def import_custom_model(cfg: AppConfig) -> str:
         if b.import_mode == "head_shell":
             return generate_bb8_xml(cfg, head_shell_mesh=path, head_shell_scale=b.mesh_scale)
         s = b.mesh_scale
-        return f"""{_header("imported_mesh", cfg.robot.physics_timestep_s)}
+        return f"""{_header("imported_mesh", cfg.robot.sim_timestep_s)}
   <asset>{_common_assets()}
     <mesh name="imported" file="{path}" scale="{s} {s} {s}"/>
   </asset>

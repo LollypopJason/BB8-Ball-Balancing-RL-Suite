@@ -264,6 +264,24 @@ def test_stepper_bench_model():
     assert abs(ident["latency_s"] - 0.03) < 0.011, ident
     changes = SB.apply_identified(c2, ident)
     assert abs(c2.bench.latency_s - ident["latency_s"]) < 1e-9 and changes
+    # 3D bench model: every mount / rotation compiles and rests on the cutting mat (top at z = 2 mm)
+    import mujoco
+    for mount, rot, load in (("bracket", (0, 0, 0), "omniwheel"), ("on_back", (0, 0, 0), "disc"),
+                             ("free", (35, -20, 70), "none"), ("on_back", (180, 0, 0), "omniwheel")):
+        c = default_config()
+        c.bench.mount, c.bench.load = mount, load
+        c.bench.rotate_x_deg, c.bench.rotate_y_deg, c.bench.rotate_z_deg = rot
+        sim = SB.StepperBenchSim(c)
+        lowest = np.inf
+        for ang in np.linspace(0, 2 * np.pi, 12, endpoint=False):
+            sim.set_angle(ang)
+            for gid in range(2, sim.model.ngeom):
+                ctr, h = sim.model.geom_aabb[gid, :3], sim.model.geom_aabb[gid, 3:]
+                R = sim.data.geom_xmat[gid].reshape(3, 3)
+                lowest = min(lowest, (sim.data.geom_xpos[gid] + R @ ctr)[2] - np.abs(R @ np.diag(h)).sum(1)[2])
+        assert abs(lowest - 0.002) < 2e-5, (mount, rot, lowest)
+        assert sim.view_center[2] > 0.002 and 0.05 < sim.view_size < 0.3
+        assert mujoco.mj_name2id(sim.model, mujoco.mjtObj.mjOBJ_GEOM, "bracket_base") >= 0 or mount != "bracket"
 
 
 def test_bench_serial_with_fake_arduino():

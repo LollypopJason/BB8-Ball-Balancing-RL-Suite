@@ -381,72 +381,229 @@ def apply_identified(cfg: AppConfig, ident: Dict[str, float]) -> List[str]:
 # ============================================================================
 # 3D model (visualisation; the shaft angle comes from the stepper model or the real encoder)
 # ============================================================================
-def bench_xml(cfg: AppConfig) -> str:
+BENCH_MOUNTS = {
+    "bracket": "Lying on an L-bracket (shaft horizontal)",
+    "on_back": "Standing on its back (shaft up)",
+    "free": "Free (only the rotation below)",
+}
+
+
+def _quat_mul(a, b):
+    w1, x1, y1, z1 = a
+    w2, x2, y2, z2 = b
+    return (w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2, w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
+            w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2, w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2)
+
+
+def _axis_quat(axis, deg):
+    h = math.radians(deg) / 2
+    s = math.sin(h)
+    return (math.cos(h), axis[0] * s, axis[1] * s, axis[2] * s)
+
+
+def bench_orientation(cfg: AppConfig):
+    """World orientation (w, x, y, z) of the whole bench rig: mount preset, then rotate X, Y, Z (world axes)."""
     b = cfg.bench
+    q = _axis_quat((1, 0, 0), -90.0) if b.mount == "on_back" else (1.0, 0.0, 0.0, 0.0)  # shaft (-y) -> +z
+    for axis, deg in (((1, 0, 0), b.rotate_x_deg), ((0, 1, 0), b.rotate_y_deg), ((0, 0, 1), b.rotate_z_deg)):
+        if deg:
+            q = _quat_mul(_axis_quat(axis, deg), q)
+    return q
+
+
+def _prism_mesh(name, half, chamfer, half_len):
+    """Octagonal prism (NEMA-style chamfered square) along y."""
+    c, h = chamfer, half
+    ring = [(h - c, h), (h, h - c), (h, -h + c), (h - c, -h), (-h + c, -h), (-h, -h + c), (-h, h - c), (-h + c, h)]
+    verts = " ".join(f"{x:.5f} {y:.5f} {z:.5f}" for y in (-half_len, half_len) for x, z in ring)
+    return f'<mesh name="{name}" vertex="{verts}"/>'
+
+
+def _bench_rig(cfg: AppConfig) -> str:
+    """Motor + encoder + rotor in the motor frame (motor centre at the origin, output shaft along -y)."""
+    b = cfg.bench
+    g = []
+    add = g.append
+    # --- NEMA17 body: chamfered aluminium end caps, black stator stack with lamination lines, label, screws
+    add('<geom name="motor_front_cap" type="mesh" mesh="nema_cap" pos="0 -0.016 0" material="alu"/>')
+    add('<geom name="motor_stack" type="mesh" mesh="nema_stack" material="stack"/>')
+    for y in (-0.008, -0.004, 0.0, 0.004, 0.008):
+        add(f'<geom type="mesh" mesh="nema_lam" pos="0 {y} 0" material="lam" contype="0" conaffinity="0"/>')
+    add('<geom name="motor_rear_cap" type="mesh" mesh="nema_cap" pos="0 0.016 0" material="alu"/>')
+    add('<geom name="motor_label" type="box" size="0.0002 0.0095 0.012" pos="0.02055 0 0" material="label" '
+        'contype="0" conaffinity="0"/>')
+    add('<geom type="box" size="0.0003 0.0095 0.0018" pos="0.02065 0 0.0085" rgba="0.12 0.3 0.65 1" '
+        'contype="0" conaffinity="0"/>')
+    for sx in (-1, 1):
+        for sz in (-1, 1):
+            add(f'<geom type="cylinder" size="0.0016 0.0005" pos="{0.0155 * sx} -0.0204 {0.0155 * sz}" '
+                f'quat="0.7071 0.7071 0 0" material="screw" contype="0" conaffinity="0"/>')
+    add('<geom name="motor_boss" type="cylinder" size="0.011 0.001" pos="0 -0.021 0" quat="0.7071 0.7071 0 0" '
+        'material="alu"/>')
+    # motor connector + 4 coloured leads
+    add('<geom name="connector" type="box" size="0.0055 0.0035 0.0025" pos="0 0.0155 0.0225" material="pla"/>')
+    for k, col in enumerate(("0.85 0.12 0.1", "0.1 0.3 0.85", "0.1 0.6 0.2", "0.06 0.06 0.06")):
+        add(f'<geom type="capsule" fromto="{-0.0036 + 0.0024 * k:.4f} 0.0185 0.0225 {-0.0036 + 0.0024 * k:.4f} '
+            f'0.034 0.0235" size="0.0009" rgba="{col} 1" contype="0" conaffinity="0"/>')
+    # --- printed encoder carrier on the back: plate + 4 standoffs, AS5600 board with JST and leads
+    add('<geom name="encoder_mount" type="box" size="0.023 0.002 0.023" pos="0 0.0225 0" material="pla"/>')
+    for sx in (-1, 1):
+        for sz in (-1, 1):
+            add(f'<geom type="cylinder" size="0.0028 0.0068" pos="{0.0185 * sx} 0.0313 {0.0185 * sz}" '
+                f'quat="0.7071 0.7071 0 0" material="pla"/>')
+    add('<geom name="encoder_pcb" type="box" size="0.0115 0.0008 0.0115" pos="0 0.0328 0" material="pcb"/>')
+    add('<geom name="encoder_chip" type="box" size="0.0025 0.0006 0.0025" pos="0 0.0314 0" rgba="0.04 0.04 0.05 1" '
+        'contype="0" conaffinity="0"/>')
+    add('<geom name="encoder_jst" type="box" size="0.0055 0.002 0.0025" pos="0 0.0356 -0.0075" material="pla" '
+        'contype="0" conaffinity="0"/>')
+    for k, col in enumerate(("0.85 0.12 0.1", "0.06 0.06 0.06", "0.95 0.8 0.1", "0.1 0.3 0.85")):
+        x = -0.0036 + 0.0024 * k
+        add(f'<geom type="capsule" fromto="{x:.4f} 0.0368 -0.0075 {x:.4f} 0.0375 -0.026" size="0.0007" '
+            f'rgba="{col} 1" contype="0" conaffinity="0"/>')
+    if b.mount == "bracket":    # printed L-bracket: front plate (shaft through), base plate, two gussets, screws
+        add('<geom name="bracket_front" type="box" size="0.026 0.0016 0.0285" pos="0 -0.0218 -0.0055" material="pla"/>')
+        add('<geom name="bracket_base" type="box" size="0.026 0.031 0.0016" pos="0 0.0076 -0.0324" material="pla"/>')
+        for sx in (-1, 1):
+            add(f'<geom type="box" size="0.0016 0.0145 0.0016" pos="{0.0244 * sx} -0.0132 -0.0226" '
+                f'euler="-45 0 0" material="pla"/>')
+        add('<geom type="cylinder" size="0.0118 0.0002" pos="0 -0.0236 0" quat="0.7071 0.7071 0 0" '
+            'rgba="0.15 0.15 0.16 1" contype="0" conaffinity="0"/>')
+        add('<geom type="cylinder" size="0.0105 0.0004" pos="0 -0.0237 0" quat="0.7071 0.7071 0 0" material="alu" '
+            'contype="0" conaffinity="0"/>')
+        for sx in (-1, 1):
+            for sz in (-1, 1):
+                add(f'<geom type="cylinder" size="0.0026 0.0008" pos="{0.0155 * sx} -0.0241 {0.0155 * sz}" '
+                    f'quat="0.7071 0.7071 0 0" material="screw" contype="0" conaffinity="0"/>')
+        for sx in (-1, 1):
+            for sy in (-0.012, 0.03):
+                add(f'<geom type="cylinder" size="0.0028 0.0006" pos="{0.0185 * sx} {sy} -0.0304" '
+                    f'material="screw" contype="0" conaffinity="0"/>')
+    # --- rotor: front shaft with D-flat, load, rear shaft stub with the diametric magnet
     rollers = []
-    if b.load == "omniwheel":   # 58 mm double-row omniwheel: white hub plates + black barrel rollers
+    if b.load == "omniwheel":   # 58 mm double-row omniwheel: white hub plates + rubber barrel rollers
         for row in range(2):
             for k in range(6):
                 a = 2 * math.pi * (k + 0.5 * row) / 6
                 tang = (-math.sin(a), 0.0, math.cos(a))
+                y = 0.0065 if row else -0.0065
                 rollers.append(f'<geom type="ellipsoid" size="0.0068 0.0068 0.0115" pos="{0.0222 * math.cos(a):.4f} '
-                               f'{(0.0065 if row else -0.0065):.4f} {0.0222 * math.sin(a):.4f}" '
-                               f'zaxis="{tang[0]:.4f} {tang[1]:.4f} {tang[2]:.4f}" rgba="0.07 0.07 0.08 1" '
+                               f'{y:.4f} {0.0222 * math.sin(a):.4f}" zaxis="{tang[0]:.4f} {tang[1]:.4f} {tang[2]:.4f}" '
+                               f'material="rubber" contype="0" conaffinity="0"/>')
+            for k in range(6):   # hub bolts on the outer plate
+                a = 2 * math.pi * (k + 0.25) / 6
+                rollers.append(f'<geom type="cylinder" size="0.0013 0.0005" pos="{0.0145 * math.cos(a):.4f} -0.0148 '
+                               f'{0.0145 * math.sin(a):.4f}" quat="0.7071 0.7071 0 0" material="screw" '
                                f'contype="0" conaffinity="0"/>')
-        load = (f'<geom name="load_hub_a" type="cylinder" size="0.0215 0.0018" pos="0 -0.0125 0" quat="0.7071 0.7071 0 0" '
-                f'rgba="0.95 0.95 0.93 1" contype="0" conaffinity="0"/>'
-                f'<geom name="load_hub_mid" type="cylinder" size="0.019 0.0018" pos="0 0 0" quat="0.7071 0.7071 0 0" '
-                f'rgba="0.95 0.95 0.93 1" contype="0" conaffinity="0"/>'
-                f'<geom name="load_hub_b" type="cylinder" size="0.0215 0.0018" pos="0 0.0125 0" quat="0.7071 0.7071 0 0" '
-                f'rgba="0.95 0.95 0.93 1" contype="0" conaffinity="0"/>'
-                f'<geom name="load_boss" type="cylinder" size="0.006 0.014" quat="0.7071 0.7071 0 0" '
-                f'rgba="0.75 0.76 0.78 1" contype="0" conaffinity="0"/>' + "".join(rollers))
+        load = ('<geom name="load_hub_a" type="cylinder" size="0.0215 0.0018" pos="0 -0.0125 0" quat="0.7071 0.7071 0 0" '
+                'material="hub" contype="0" conaffinity="0"/>'
+                '<geom name="load_hub_mid" type="cylinder" size="0.019 0.0018" pos="0 0 0" quat="0.7071 0.7071 0 0" '
+                'material="hub" contype="0" conaffinity="0"/>'
+                '<geom name="load_hub_b" type="cylinder" size="0.0215 0.0018" pos="0 0.0125 0" quat="0.7071 0.7071 0 0" '
+                'material="hub" contype="0" conaffinity="0"/>'
+                '<geom name="load_boss" type="cylinder" size="0.006 0.016" quat="0.7071 0.7071 0 0" '
+                'material="alu" contype="0" conaffinity="0"/>'
+                '<geom type="cylinder" size="0.0012 0.0025" pos="0 0 0.0068" material="screw" '
+                'contype="0" conaffinity="0"/>' + "".join(rollers))
     elif b.load == "disc":
         r = b.disc_diameter_mm / 2000.0
         load = (f'<geom name="load_disc" type="cylinder" size="{r:.4f} 0.004" quat="0.7071 0.7071 0 0" '
-                f'rgba="0.6 0.62 0.66 1" contype="0" conaffinity="0"/>')
+                f'material="alu" contype="0" conaffinity="0"/>'
+                f'<geom type="cylinder" size="0.006 0.007" quat="0.7071 0.7071 0 0" material="alu" '
+                f'contype="0" conaffinity="0"/>')
     else:
         load = ""
+    marker_pos = {"omniwheel": "0 -0.0145 0.009", "disc": f"0 -0.0052 {0.6 * b.disc_diameter_mm / 2000.0:.4f}"}
+    marker = (f'<geom name="load_marker" type="box" size="0.0025 0.0012 0.009" pos="{marker_pos[b.load]}" '
+              f'rgba="1 0.55 0.1 1" contype="0" conaffinity="0"/>') if b.load in marker_pos else ""
+    add(f"""<body name="rotor" pos="0 -0.022 0">
+        <joint name="shaft" type="hinge" axis="0 1 0" damping="0"/>
+        <inertial pos="0 0 0" mass="0.05" diaginertia="1e-5 1e-5 1e-5"/>
+        <geom name="shaft_geom" type="cylinder" size="0.0025 0.012" pos="0 -0.012 0" quat="0.7071 0.7071 0 0" material="steel"/>
+        <geom name="shaft_flat" type="box" size="0.0026 0.008 0.0006" pos="0 -0.014 0.0021" rgba="1 0.55 0.1 1"/>
+        <geom type="cylinder" size="0.0025 0.0045" pos="0 0.0455 0" quat="0.7071 0.7071 0 0" material="steel"
+              contype="0" conaffinity="0"/>
+        <body name="load" pos="0 -0.032 0">{load}{marker}
+        </body>
+        <body name="magnet" pos="0 0.0505 0">
+          <geom type="cylinder" size="0.003 0.0012" quat="0.7071 0.7071 0 0" rgba="0.7 0.12 0.12 1"
+                contype="0" conaffinity="0"/>
+          <geom type="box" size="0.0031 0.0013 0.0004" rgba="0.15 0.25 0.8 1" contype="0" conaffinity="0"/>
+        </body>
+      </body>""")
+    return "\n      ".join(g)
+
+
+def _bench_xml_at(cfg: AppConfig, pos) -> str:
+    q = bench_orientation(cfg)
     return f"""<mujoco model="stepper_bench">
   <compiler angle="degree"/>
   <option timestep="0.001"/>
+  <statistic center="0 -0.02 0.04" extent="0.25"/>
   <visual><global offwidth="1920" offheight="1200" azimuth="210" elevation="-20"/>
-    <quality shadowsize="2048" offsamples="8"/><headlight ambient="0.35 0.35 0.37" diffuse="0.5 0.5 0.5"/></visual>
+    <quality shadowsize="4096" offsamples="8"/><map znear="0.01" shadowclip="1.6"/>
+    <headlight ambient="0.28 0.28 0.3" diffuse="0.35 0.35 0.35" specular="0.1 0.1 0.1"/></visual>
   <asset>
-    <texture name="sky" type="skybox" builtin="gradient" rgb1="0.78 0.82 0.88" rgb2="0.42 0.46 0.52" width="256" height="256"/>
-    <texture name="grid" type="2d" builtin="checker" rgb1="0.82 0.82 0.83" rgb2="0.76 0.76 0.78" width="256" height="256"/>
-    <material name="desk" texture="grid" texrepeat="8 8" texuniform="true"/>
-    <material name="alu" rgba="0.75 0.76 0.78 1" specular="0.8" shininess="0.7"/>
-    <material name="stack" rgba="0.08 0.08 0.09 1" specular="0.3"/>
-    <material name="pla" rgba="0.95 0.95 0.94 1"/>
+    <texture name="sky" type="skybox" builtin="gradient" rgb1="0.86 0.89 0.93" rgb2="0.38 0.42 0.48" width="256" height="256"/>
+    <texture name="wood" type="2d" builtin="flat" rgb1="0.6 0.52 0.43" width="16" height="16"/>
+    <texture name="mat" type="2d" builtin="checker" rgb1="0.15 0.36 0.3" rgb2="0.15 0.36 0.3" mark="edge"
+             markrgb="0.45 0.7 0.6" width="200" height="200"/>
+    <material name="desk" texture="wood" rgba="1 1 1 1" specular="0.1"/>
+    <material name="mat" texture="mat" texrepeat="100 100" texuniform="true" specular="0.05"/>
+    <material name="alu" rgba="0.78 0.79 0.81 1" specular="0.9" shininess="0.8"/>
+    <material name="steel" rgba="0.82 0.83 0.85 1" specular="1" shininess="0.9"/>
+    <material name="screw" rgba="0.2 0.2 0.22 1" specular="0.6" shininess="0.6"/>
+    <material name="stack" rgba="0.07 0.07 0.08 1" specular="0.35" shininess="0.4"/>
+    <material name="lam" rgba="0.16 0.16 0.17 1" specular="0.2"/>
+    <material name="label" rgba="0.88 0.88 0.86 1" specular="0.1"/>
+    <material name="pla" rgba="0.96 0.96 0.95 1" specular="0.15" shininess="0.2"/>
+    <material name="pcb" rgba="0.1 0.42 0.62 1" specular="0.5" shininess="0.5"/>
+    <material name="hub" rgba="0.95 0.95 0.93 1" specular="0.25"/>
+    <material name="rubber" rgba="0.1 0.1 0.11 1" specular="0.15" shininess="0.1"/>
+    {_prism_mesh("nema_stack", 0.0205, 0.0035, 0.012)}
+    {_prism_mesh("nema_cap", 0.021, 0.004, 0.004)}
+    {_prism_mesh("nema_lam", 0.0207, 0.0036, 0.0003)}
   </asset>
   <worldbody>
-    <light pos="0.3 -0.3 0.6" dir="-0.4 0.4 -1" directional="true" castshadow="true"/>
-    <geom name="desk" type="plane" size="0.6 0.6 0.01" material="desk"/>
-    <body name="motor" pos="0 0 0.0215">
-      <geom name="motor_front_cap" type="box" size="0.021 0.004 0.021" pos="0 -0.016 0" material="alu"/>
-      <geom name="motor_stack" type="box" size="0.0205 0.012 0.0205" pos="0 0 0" material="stack"/>
-      <geom name="motor_rear_cap" type="box" size="0.021 0.004 0.021" pos="0 0.016 0" material="alu"/>
-      <geom name="motor_boss" type="cylinder" size="0.011 0.001" pos="0 -0.021 0" quat="0.7071 0.7071 0 0" material="alu"/>
-      <geom name="encoder_mount" type="box" size="0.023 0.009 0.023" pos="0 0.029 0" material="pla"/>
-      <geom name="encoder_pcb" type="box" size="0.012 0.0008 0.012" pos="0 0.0385 0.004" rgba="0.1 0.45 0.25 1"/>
-      <geom name="encoder_chip" type="box" size="0.003 0.0008 0.003" pos="0 0.0393 0.004" rgba="0.05 0.05 0.05 1"/>
-      <geom name="connector" type="box" size="0.005 0.002 0.003" pos="0.012 0.02 0.022" rgba="0.95 0.95 0.95 1"/>
-    </body>
-    <body name="rotor" pos="0 -0.022 0.0215">
-      <joint name="shaft" type="hinge" axis="0 1 0" damping="0"/>
-      <inertial pos="0 0 0" mass="0.05" diaginertia="1e-5 1e-5 1e-5"/>
-      <geom name="shaft_geom" type="cylinder" size="0.0025 0.012" pos="0 -0.012 0" quat="0.7071 0.7071 0 0" material="alu"/>
-      <geom name="shaft_flat" type="box" size="0.0026 0.008 0.0006" pos="0 -0.014 0.0021" rgba="1 0.55 0.1 1"/>
-      <body name="load" pos="0 -0.032 0">{load}
-        <geom name="load_marker" type="box" size="0.0025 0.0012 0.009" pos="0 -0.0145 0.009" rgba="1 0.55 0.1 1"
-              contype="0" conaffinity="0"/>
-      </body>
-      <body name="magnet" pos="0 0.057 0"><geom type="cylinder" size="0.003 0.0012" quat="0.7071 0.7071 0 0" rgba="0.6 0.1 0.1 1"
-              contype="0" conaffinity="0"/></body>
+    <light name="key" pos="0.25 -0.35 0.6" dir="-0.4 0.55 -1" directional="true" castshadow="true" diffuse="0.75 0.73 0.7"/>
+    <light name="fill" pos="-0.4 0.2 0.4" dir="0.6 -0.3 -0.6" directional="true" castshadow="false" diffuse="0.25 0.27 0.32"/>
+    <geom name="desk" type="plane" size="0.8 0.8 0.01" material="desk"/>
+    <geom name="cutting_mat" type="box" size="0.15 0.11 0.001" pos="0.0 -0.02 0.001" material="mat"/>
+    <body name="motor" pos="{pos[0]:.7f} {pos[1]:.7f} {pos[2]:.7f}" quat="{q[0]:.9f} {q[1]:.9f} {q[2]:.9f} {q[3]:.9f}">
+      {_bench_rig(cfg)}
     </body>
   </worldbody>
 </mujoco>"""
+
+
+def bench_layout(cfg: AppConfig):
+    """Bench MJCF with the rig resting on the cutting mat in any orientation.
+
+    Returns (xml, view_center, view_size). The rig is built once at the origin, its lowest point over a full shaft
+    revolution is measured and it is lifted onto the mat (top at z = 2 mm); the motor's centre is put above the
+    mat's centre."""
+    import mujoco
+    import numpy as np
+    m = mujoco.MjModel.from_xml_string(_bench_xml_at(cfg, (0.0, 0.0, 0.0)))
+    d = mujoco.MjData(m)
+    world = {mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_GEOM, n) for n in ("desk", "cutting_mat")}
+    signs = np.array([[sx, sy, sz] for sx in (-1, 1) for sy in (-1, 1) for sz in (-1, 1)], dtype=float)
+    lo, hi = np.full(3, np.inf), np.full(3, -np.inf)
+    for ang in np.linspace(0, 2 * np.pi, 12, endpoint=False):
+        d.qpos[0] = ang
+        mujoco.mj_kinematics(m, d)
+        for gid in range(m.ngeom):
+            if gid in world:
+                continue
+            c, h = m.geom_aabb[gid, :3], m.geom_aabb[gid, 3:]
+            pts = d.geom_xpos[gid] + (c + signs * h) @ d.geom_xmat[gid].reshape(3, 3).T
+            lo, hi = np.minimum(lo, pts.min(0)), np.maximum(hi, pts.max(0))
+    pos = (0.0, -0.02, 0.002 - lo[2])
+    center = (hi + lo) / 2 + np.array(pos)
+    return _bench_xml_at(cfg, pos), center, float(np.max(hi - lo))
+
+
+def bench_xml(cfg: AppConfig) -> str:
+    return bench_layout(cfg)[0]
 
 
 class StepperBenchSim:
@@ -455,7 +612,7 @@ class StepperBenchSim:
     def __init__(self, cfg: AppConfig):
         import mujoco
         self.cfg = cfg.copy()
-        self.xml = bench_xml(self.cfg)
+        self.xml, self.view_center, self.view_size = bench_layout(self.cfg)
         self.model = mujoco.MjModel.from_xml_string(self.xml)
         self.data = mujoco.MjData(self.model)
         self.model_version = 1

@@ -275,6 +275,12 @@ def main():
     win._model_changed(3)
     assert isinstance(win.sim, G.StepperBenchSim)
     bp = win.bench_panel
+    bp.mount.setCurrentIndex(bp.mount.findData("on_back"))     # stand it on its back, then turn it
+    bp.rot[2].setValue(45)
+    assert win.cfg.bench.mount == "on_back" and win.cfg.bench.rotate_z_deg == 45
+    assert np.allclose(win.viewport.cam.lookat, win.sim.view_center) and win.sim.view_center[2] > 0.05
+    bp._reset_rotation()
+    assert win.cfg.bench.rotate_z_deg == 0 and bp.rot[2].value() == 0
     bp.profile.setCurrentIndex(bp.profile.findData("step"))
     bp.run_sim()
     assert bp.sim_trace is not None and bp.table.rowCount() > 5

@@ -614,6 +614,11 @@ The smallest real-hardware check: one stepper with the encoder on the rear shaft
 on the output shaft, clamped so it spins freely. Model switcher → **Stepper Bench (motor + encoder)**, tab
 **Stepper Bench**.
 
+The **3D view orientation** group sets how the model sits on the desk so it looks like your setup: lying on a
+printed L-bracket, standing on its back (encoder standoffs down, shaft up) or free, plus Rotate X / Y / Z for any
+other angle (the model is put back on the desk automatically). This only changes the picture: the rotor is
+balanced, so gravity does not affect the motor simulation.
+
 **Wiring** (Arduino Uno / Nano, or the Nano 33 IoT with VIO = 3.3 V) — see the header of
 `deployment_jetson/arduino_stepper_bench/arduino_stepper_bench.ino`:
 

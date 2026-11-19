@@ -428,6 +428,10 @@ class StepperBenchConfig:
     revolutions: float = 5.0
     serial_port: str = ""
     baud: int = 115200
+    mount: str = "bracket"                  # 3D view: "bracket" (lying) | "on_back" (shaft up) | "free"
+    rotate_x_deg: float = 0.0               # extra rotation of the whole bench model (world axes)
+    rotate_y_deg: float = 0.0
+    rotate_z_deg: float = 0.0
 
 
 @dataclass

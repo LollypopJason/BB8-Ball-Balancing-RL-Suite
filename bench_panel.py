@@ -85,6 +85,29 @@ class BenchPanel(QtWidgets.QWidget):
         self._bind(f, "Extra latency", _fspin(b.latency_s, 0, 0.5, 0.005, 3, "s"), "latency_s",
                    "Delay between command and step output (identified from a real log)")
         v.addWidget(g)
+        # ---- 3D view: how the bench stands on the desk (visual only) --------------
+        g = QtWidgets.QGroupBox("3D view orientation")
+        f = QtWidgets.QFormLayout(g)
+        self.mount = QtWidgets.QComboBox()
+        for key, text in SB.BENCH_MOUNTS.items():
+            self.mount.addItem(text, key)
+        self.mount.setCurrentIndex(max(0, self.mount.findData(b.mount)))
+        self.mount.currentIndexChanged.connect(self._mount_changed)
+        self.mount.setToolTip("How the motor sits on the desk in the 3D view. Only changes the picture: the "
+                              "rotor is balanced, so gravity does not change the motor simulation.")
+        f.addRow("Mount", self.mount)
+        self.rot = []
+        for axis in ("x", "y", "z"):
+            sp = _fspin(getattr(b, f"rotate_{axis}_deg"), -180, 180, 15, 0, "°")
+            sp.setWrapping(True)
+            self.rot.append(self._bind(f, f"Rotate {axis.upper()}", sp, f"rotate_{axis}_deg",
+                                       f"Extra rotation of the whole model about the world {axis.upper()} axis "
+                                       f"(applied after the mount). It is put back on the desk automatically.",
+                                       rebuild=True))
+        btn = QtWidgets.QPushButton("Reset rotation")
+        btn.clicked.connect(self._reset_rotation)
+        f.addRow("", btn)
+        v.addWidget(g)
         # ---- profile ---------------------------------------------------------
         g = QtWidgets.QGroupBox("Test profile")
         f = QtWidgets.QFormLayout(g)
@@ -212,6 +235,19 @@ class BenchPanel(QtWidgets.QWidget):
         self.disc_d.setEnabled(key == "disc")
         if rebuild:
             self._rebuild_if_bench()
+
+    def _mount_changed(self, i):
+        self.mw.cfg.bench.mount = self.mount.itemData(i)
+        self._rebuild_if_bench()
+
+    def _reset_rotation(self):
+        for sp in self.rot:
+            sp.blockSignals(True)
+            sp.setValue(0.0)
+            sp.blockSignals(False)
+        b = self.mw.cfg.bench
+        b.rotate_x_deg = b.rotate_y_deg = b.rotate_z_deg = 0.0
+        self._rebuild_if_bench()
 
     def _profile_changed(self, i):
         p = self.profile.itemData(i)

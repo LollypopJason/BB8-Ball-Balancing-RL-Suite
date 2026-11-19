@@ -1733,10 +1733,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self._attach_viewport(keep_camera=old_cam is not None)
         if old_cam:
             self.viewport.cam.distance, self.viewport.cam.azimuth, self.viewport.cam.elevation = old_cam
-        if isinstance(self.sim, StepperBenchSim) and getattr(self, "_last_model_type", None) != "stepper_bench":
-            c = self.viewport.cam            # close-up of the 42 mm motor
-            c.lookat[:] = [0.0, -0.012, 0.022]
-            c.distance, c.azimuth, c.elevation = 0.26, 210, -20
+        if isinstance(self.sim, StepperBenchSim):
+            c = self.viewport.cam            # close-up of the 42 mm motor, re-aimed when the mount / rotation changes
+            c.lookat[:] = self.sim.view_center
+            if getattr(self, "_last_model_type", None) != "stepper_bench":
+                c.distance, c.azimuth, c.elevation = max(0.22, 2.4 * self.sim.view_size), 210, -20
             self.viewport.follow_body = -1
         self._last_model_type = self.cfg.model_type
         self._populate_tree()

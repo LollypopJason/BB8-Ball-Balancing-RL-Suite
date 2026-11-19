@@ -406,6 +406,31 @@ class CustomModelBinding:
 
 
 @dataclass
+class StepperBenchConfig:
+    """Bare stepper + encoder bench (one motor, output shaft with an optional load)."""
+    load: str = "omniwheel"                 # "none" | "omniwheel" | "disc"
+    omniwheel_mass_g: float = 45.0          # 58 mm omniwheel incl. hub (weigh yours)
+    disc_mass_g: float = 100.0
+    disc_diameter_mm: float = 60.0
+    microsteps: int = 16                    # TMC2208 standalone: MS1=MS2=HIGH -> 1/16
+    damping_ratio: float = 0.15             # rotor oscillation damping (driver + back-EMF)
+    coulomb_friction_nm: float = 0.004      # bearing / seal friction
+    detent_torque_nm: float = 0.015         # cogging torque of the unpowered motor
+    latency_s: float = 0.0                  # command -> step output delay
+    encoder_bits: int = 12                  # AS5600 = 12 bit
+    encoder_noise_lsb: float = 0.7
+    encoder_lpf_alpha: float = 0.5          # same velocity estimator as the Jetson runner
+    control_hz: float = 100.0
+    profile: str = "staircase"              # step | staircase | ramp | sine | move
+    amplitude_rads: float = 20.0
+    duration_s: float = 6.0
+    frequency_hz: float = 1.0
+    revolutions: float = 5.0
+    serial_port: str = ""
+    baud: int = 115200
+
+
+@dataclass
 class PluginConfig:
     directory: str = "plugins"              # relative to the app folder (next to the .exe when packaged)
     enabled: List[str] = field(default_factory=list)            # plugin file names, e.g. "wind_gusts.py"
@@ -416,7 +441,7 @@ class PluginConfig:
 @dataclass
 class AppConfig:
     schema_version: int = CONFIG_SCHEMA_VERSION
-    model_type: str = "bb8"                 # "bb8" | "validation_rig" | "custom"
+    model_type: str = "bb8"                 # "bb8" | "validation_rig" | "stepper_bench" | "custom"
     robot: RobotGeometryConfig = field(default_factory=RobotGeometryConfig)
     randomization: DomainRandomizationConfig = field(default_factory=DomainRandomizationConfig)
     terrain: TerrainConfig = field(default_factory=TerrainConfig)
@@ -428,6 +453,7 @@ class AppConfig:
     viewer: ViewerConfig = field(default_factory=ViewerConfig)
     custom: CustomModelBinding = field(default_factory=CustomModelBinding)
     plugins: PluginConfig = field(default_factory=PluginConfig)
+    bench: StepperBenchConfig = field(default_factory=StepperBenchConfig)
     workspace_dir: str = "workspace"
 
     # convenience ----------------------------------------------------------

@@ -32,6 +32,7 @@ hiddenimports += collect_submodules("OpenGL", filter=lambda m: m.startswith(("Op
 hiddenimports += collect_submodules("onnx", filter=lambda m: not m.startswith(("onnx.backend.test", "onnx.reference")))
 hiddenimports += ["config_and_distributions", "mjcf_generator", "bb8_gym_env", "rl_onnx_cpp_engine",
                   "classical_controller", "deployment_package", "gui_addons", "plugins", "verification_examples",
+                  "stepper_bench", "bench_panel", "serial", "serial.tools.list_ports",
                   "imageio", "imageio.v2", "imageio.plugins.ffmpeg", "imageio.plugins.pillow", "PIL",
                   "psutil", "stable_baselines3.ppo", "stable_baselines3.sac",
                   "stable_baselines3.common.vec_env.subproc_vec_env"]

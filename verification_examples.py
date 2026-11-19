@@ -221,6 +221,14 @@ def apply_measure(cfg, m):
     return ch
 
 
+def pred_stepper_bench(cfg):
+    import stepper_bench as SB
+    c = cfg.copy()
+    c.bench.profile, c.bench.amplitude_rads, c.bench.revolutions = "move", 10.0, 5.0
+    a = SB.analyze(SB.simulate(c), c)
+    return {"speed_ratio": a["speed_ratio"], "latency_s": a["latency_s"], "turns_measured": a["turns_measured"]}
+
+
 def pred_encoder_turns(cfg):
     return {f"wheel{i}_turns": 10.0 for i in (1, 2, 3)}
 
@@ -342,6 +350,23 @@ CATALOG: List[Example] = [
              Field("wheel_diameter_m", "Wheel diameter", "m", 0.02), Field("zenith_deg", "Zenith contact angle", "deg", 0.03)],
             pred_measure, apply=apply_measure, apply_label="Apply measured values to the configuration",
             why="Every other prediction depends on these numbers."),
+    Example("stepper_bench", "Bare stepper + encoder bench (one motor)", "Quick check", 10,
+            ["one JK42HS40 + TMC2208 + AS5600 (+ the omniwheel on the shaft)", "Arduino Uno / Nano / Nano 33 IoT",
+             "12-24 V supply", "a clamp so the wheel spins freely"],
+            ["Wire and upload deployment_jetson/arduino_stepper_bench/arduino_stepper_bench.ino (wiring in its header).",
+             "In the app: model switcher -> 'Stepper Bench', tab 'Stepper Bench': set load + microsteps, pick the "
+             "serial port, Connect.",
+             "Run 'move' (5 revolutions at 10 rad/s) on the hardware and count the wheel turns with a tape mark; then "
+             "run 'staircase', 'step' and 'ramp' - each run is compared with the simulation automatically.",
+             "'Apply identified parameters' writes the measured latency, encoder noise and usable max speed into the "
+             "simulator (bench and robot)."],
+            [Field("speed_ratio", "Speed ratio (encoder / command)", "", 0.03),
+             Field("latency_s", "Latency command -> encoder", "s", 0.03, rel=False),
+             Field("turns_measured", "Turns for a 5-revolution move", "rev", 0.01)],
+            pred_stepper_bench, runner_test="bench",
+            safety="Clamp the motor - it jumps when it starts. Keep fingers off the wheel.",
+            why="Verifies the stepper + encoder chain (microsteps, direction, latency, missed steps) on its own, "
+                "before anything balances."),
     Example("encoder_turns", "Encoder count check (by hand)", "Quick check", 2,
             ["robot on a stand (ball removed)", "a tape mark on each wheel"],
             ["Power the Jetson + encoders (motors may stay unpowered).",
@@ -475,7 +500,7 @@ def import_runner_json(path: str) -> Tuple[str, Dict[str, float]]:
     meas = {k: v for k, v in d.get("measured", {}).items() if isinstance(v, (int, float, bool)) and v is not None}
     key = {"encoder-turns": "encoder_turns", "imu-noise": "imu_noise", "ratio": "transmission_ratio",
            "motor-step": "motor_step", "spin": "spin_in_place", "straight": "straight_line",
-           "fall-time": "fall_time", "signs": "signs"}.get(test, test)
+           "fall-time": "fall_time", "signs": "signs", "bench": "stepper_bench"}.get(test, test)
     if key == "straight_line":
         meas = {"distance_m": meas.get("odometry_distance_m"), "heading_deg": meas.get("odometry_heading_deg")}
     return key, {k: v for k, v in meas.items() if v is not None}

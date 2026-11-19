@@ -23,7 +23,27 @@ Quick experiments that compare the real robot with the simulator. Do them in ord
 
 In the app: *Apply measured values to the configuration*.
 
-## 2. Encoder count check (by hand)
+## 2. Bare stepper + encoder bench (one motor)
+*Quick check - about 10 min.* Verifies the stepper + encoder chain (microsteps, direction, latency, missed steps) on its own, before anything balances.
+
+**Equipment:** one JK42HS40 + TMC2208 + AS5600 (+ the omniwheel on the shaft); Arduino Uno / Nano / Nano 33 IoT; 12-24 V supply; a clamp so the wheel spins freely
+
+1. Wire and upload deployment_jetson/arduino_stepper_bench/arduino_stepper_bench.ino (wiring in its header).
+2. In the app: model switcher -> 'Stepper Bench', tab 'Stepper Bench': set load + microsteps, pick the serial port, Connect.
+3. Run 'move' (5 revolutions at 10 rad/s) on the hardware and count the wheel turns with a tape mark; then run 'staircase', 'step' and 'ramp' - each run is compared with the simulation automatically.
+4. 'Apply identified parameters' writes the measured latency, encoder noise and usable max speed into the simulator (bench and robot).
+
+Runner: `python3 jetson_control_loop.py --test bench`
+
+> Safety: Clamp the motor - it jumps when it starts. Keep fingers off the wheel.
+
+| Measure | Unit | Simulator prediction | Your value |
+|---|---|---|---|
+| Speed ratio (encoder / command) |  | 1 | |
+| Latency command -> encoder | s | 0.02 | |
+| Turns for a 5-revolution move | rev | 4.997 | |
+
+## 3. Encoder count check (by hand)
 *Quick check - about 2 min.* Encoder velocity is a policy input; a wrong sign makes every learned controller fail instantly.
 
 **Equipment:** robot on a stand (ball removed); a tape mark on each wheel
@@ -40,7 +60,7 @@ Runner: `python3 jetson_control_loop.py --test encoder-turns`
 | Wheel 2 turns | rev | 10 | |
 | Wheel 3 turns | rev | 10 | |
 
-## 3. Wiring & sign check (interactive)
+## 4. Wiring & sign check (interactive)
 *Quick check - about 3 min.* The simulator's sign conventions must match the hardware exactly.
 
 **Equipment:** robot on a stand (ball removed); the Jetson terminal
@@ -59,7 +79,7 @@ Runner: `python3 jetson_control_loop.py --test signs`
 | Encoder 2 + when turned forward |  | 1 | |
 | Encoder 3 + when turned forward |  | 1 | |
 
-## 4. IMU noise & drift (robot still)
+## 5. IMU noise & drift (robot still)
 *Quick check - about 2 min.* Sim-to-real: train with the noise your sensor really has.
 
 **Equipment:** robot standing still on its stand or held still
@@ -79,7 +99,7 @@ Runner: `python3 jetson_control_loop.py --test imu-noise`
 
 In the app: *Use measured IMU noise for domain randomisation*.
 
-## 5. Ball roll-out on a ramp (no electronics)
+## 6. Ball roll-out on a ramp (no electronics)
 *Quick check - about 5 min.* Rolling resistance of a hand-coated ball on your floor is hard to guess - and matters for drift.
 
 **Equipment:** the bare ball; a straight board 1.0 m long, one end raised 2 cm (books); tape measure; a long flat hallway (the ball rolls several metres)
@@ -95,7 +115,7 @@ In the app: *Use measured IMU noise for domain randomisation*.
 
 In the app: *Identify rolling resistance from the roll-out*.
 
-## 6. Wheel -> ball transmission ratio (rig)
+## 7. Wheel -> ball transmission ratio (rig)
 *Quick check - about 5 min.* Checks wheel diameter, microstep setting and roller slip in one go.
 
 **Equipment:** validation rig: one motor + omniwheel pressing on the ball, ball free to turn (e.g. on 3 casters); tape mark on the ball
@@ -109,7 +129,7 @@ Runner: `python3 jetson_control_loop.py --test ratio`
 |---|---|---|---|
 | Ball revolutions | rev | 1.145 | |
 
-## 7. Motor step response
+## 8. Motor step response
 *Quick check - about 3 min.* Speed ratio != 1 -> microsteps / missed steps; slow response -> latency the policy must handle.
 
 **Equipment:** robot on a stand, wheels spinning freely
@@ -124,7 +144,7 @@ Runner: `python3 jetson_control_loop.py --test motor-step`
 | Motor 1 time to 63 % | s | 0.03 | |
 | Motor 1 speed ratio |  | 0.998 | |
 
-## 8. Spin-in-place (Jacobian & signs)
+## 9. Spin-in-place (Jacobian & signs)
 *Quick check - about 2 min.* Validates zenith angle, wheel radius, motor order and direction signs - exactly the Jacobian.
 
 **Equipment:** robot on the floor, someone holding the head upright
@@ -141,7 +161,7 @@ Runner: `python3 jetson_control_loop.py --test spin`
 |---|---|---|---|
 | Head yaw rate | rad/s | 2.252 | |
 
-## 9. Drive straight (head held)
+## 10. Drive straight (head held)
 *Quick check - about 3 min.* If the robot moves sideways or backwards, the policy's 'forward' differs from the hardware's.
 
 **Equipment:** robot on the floor, someone holding the head upright; tape measure, floor tape at the start
@@ -157,7 +177,7 @@ Runner: `python3 jetson_control_loop.py --test straight`
 | Distance travelled | m | 0.6 | |
 | Direction vs. eye | deg | 0 | |
 
-## 10. Passive fall time (motors holding)
+## 11. Passive fall time (motors holding)
 *Measure - about 5 min.* Checks the passive (open-loop) dynamics: masses, inertias and that the steppers really hold.
 
 **Equipment:** the complete robot; a helper to catch it; soft mat
@@ -175,7 +195,7 @@ Runner: `python3 jetson_control_loop.py --test fall-time`
 |---|---|---|---|
 | Time from 5 to 25 deg | s | 0.64 | |
 
-## 11. First balance with the classical controller
+## 12. First balance with the classical controller
 *Closed loop - about 5 min.* A known-good baseline separates hardware problems from RL problems.
 
 **Equipment:** complete robot; tether rope from the ceiling / a frame; kill switch on the motor supply
@@ -192,7 +212,7 @@ Runner: `python3 jetson_control_loop.py --test fall-time`
 | Max tilt | deg | 1.613 | |
 | Drift after 30 s | m | 0.07018 | |
 
-## 12. Push recovery (10 N, 0.2 s)
+## 13. Push recovery (10 N, 0.2 s)
 *Closed loop - about 5 min.* Compares disturbance rejection of sim and robot - tells you if the randomisation ranges are wide enough.
 
 **Equipment:** balancing robot (classical or RL); luggage / spring scale; tether

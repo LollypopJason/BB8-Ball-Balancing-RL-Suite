@@ -23,6 +23,7 @@ native Qt widget.
 7. [Training: classical teacher → behaviour cloning → PPO + curriculum](#7-training)
 8. [Export suite](#8-export-suite)
 9. [Jetson Nano deployment guide](#9-jetson-nano-deployment-guide)
+   - [9b. Stepper bench: one motor + encoder](#9b-stepper-bench-one-motor--encoder)
 10. [Real-world verification examples](#10-real-world-verification-examples)
 11. [Plugins (add-ons)](#11-plugins-add-ons)
 12. [Testing](#12-testing)
@@ -74,6 +75,9 @@ native Qt widget.
 | `plugins.py`, `plugins/` | Add-on system (reward terms, step/reset hooks, scene XML, controllers, GUI panels) + 5 example plugins |
 | `verification_examples.py`, `VERIFICATION.md` | 12 quick real-world experiments with simulator predictions, comparison and parameter identification |
 | `deployment_package.py` | One-click Jetson package with a `robot_hw_config.json` generated from the simulator config |
+| `stepper_bench.py`, `bench_panel.py` | Bare stepper + encoder bench: synchronous stepper model (missed steps / stall), AS5600 model, test profiles, live Arduino link, comparison & identification |
+| `deployment_jetson/arduino_stepper_bench/` | Arduino sketch for the bench (TMC2208 STEP/DIR + AS5600), same profiles as the simulator |
+| `tools/fake_bench_arduino.py` | Virtual bench Arduino (serial pty) answering with the simulation - try the bench without hardware |
 | `gui_addons.py` | Tooltips, overlays, camera presets, screenshot/video export, verification & plugin dialogs, help |
 | `main_gui.py` | The desktop application (`--self-test` for headless verification, `--fresh` for factory defaults) |
 | `build_exe.bat`, `bb8_studio.spec` | One-click Windows `.exe` build (PyInstaller) |
@@ -604,25 +608,65 @@ from a bundle to reproduce the exact trained configuration.
 
 ---
 
+## 9b. Stepper bench: one motor + encoder
+
+The smallest real-hardware check: one stepper with the encoder on the rear shaft and (optionally) the omniwheel
+on the output shaft, clamped so it spins freely. Model switcher → **Stepper Bench (motor + encoder)**, tab
+**Stepper Bench**.
+
+**Wiring** (Arduino Uno / Nano, or the Nano 33 IoT with VIO = 3.3 V) — see the header of
+`deployment_jetson/arduino_stepper_bench/arduino_stepper_bench.ino`:
+
+| TMC2208 | Arduino | | AS5600 | Arduino |
+|---|---|---|---|---|
+| STEP | D2 | | VCC | 5 V (or 3.3 V, check the board) |
+| DIR | D3 | | GND | GND |
+| EN | D4 (LOW = on) | | SDA | A4 |
+| MS1 / MS2 | D5 / D6 (set by the sketch) | | SCL | A5 |
+| VIO / GND | 5 V (3.3 V on Nano 33 IoT) / GND | | DIR | GND |
+| VM / GND | 12–24 V motor supply, common GND | | | |
+
+**Workflow**
+1. Set the load (bare shaft / 58 mm omniwheel with its mass / disc) and the microsteps.
+2. Pick a profile — `step` (latency, overshoot), `staircase` (speed ratio at 5 speeds), `ramp` (stall speed),
+   `sine` (dynamic tracking), `move` (exactly N revolutions: count them!) — and press **Simulate**.
+3. Choose the serial port, **Connect**, **Run profile on hardware**. The plot shows command, simulation and
+   hardware live, and the 3D shaft follows the *real* encoder. The run is saved to `workspace/telemetry/`.
+4. The table compares simulation and hardware: speed ratio, latency, tracking error, rotor lag, final position
+   error, turns, encoder noise, lost synchronism — with PASS / CHECK and a plain-language summary (wrong
+   microsteps, mirrored encoder, lost steps, extra latency). **Apply identified parameters** writes the measured
+   latency, encoder noise and usable max speed into the simulator (bench *and* robot randomisation).
+5. Manual speed slider + Stop for free experiments. ESC stops the bench motor too.
+
+The bench simulation uses the **synchronous stepper model** (torque = T(ω)·sin(50·lag), detent torque,
+damping relative to the rotating field, friction), so it reproduces missed steps, pull-in limits and stalls
+like a real stepper — this is also how you find out how good the robot simulator's simpler velocity-servo
+stepper model is. Without hardware: `python tools/fake_bench_arduino.py --latency 0.03 --real-microsteps 8`
+prints a virtual port to connect to. On the robot, `jetson_control_loop.py --test bench --motor 1
+--profile staircase --test-speed 20` runs the same profiles on a wheel and writes a CSV for *Import real log*.
+
+---
+
 ## 10. Real-world verification examples
 
 *Tools → Real-world verification examples* (or `python verification_examples.py list`, printable
-[`VERIFICATION.md`](VERIFICATION.md)) — twelve short experiments, in the order you should do them:
+[`VERIFICATION.md`](VERIFICATION.md)) — thirteen short experiments, in the order you should do them:
 
 | # | Experiment | Time | What it verifies / identifies |
 |---|---|---|---|
 | 1 | Measure & enter your robot | 10 min | ball Ø & mass, head mass & CoG (pencil balance), wheel Ø, zenith → **Apply** to config |
-| 2 | Encoder count (turn wheels by hand) | 2 min | encoders, mux channels, signs |
-| 3 | Wiring & sign check (interactive) | 3 min | IMU axes, gyro sign, encoder directions vs. simulator conventions |
-| 4 | IMU noise & drift (robot still) | 2 min | sensor noise → **Apply** to IMU randomisation |
-| 5 | Ball roll-out from a 2 cm ramp (no electronics) | 5 min | **identifies the rolling resistance** of your ball on your floor |
-| 6 | Wheel → ball transmission ratio (rig) | 5 min | wheel Ø, microsteps, roller slip |
-| 7 | Motor step response | 3 min | latency, speed ratio, missed steps |
-| 8 | Spin in place (head held) | 2 min | Jacobian: zenith angle, wheel radius, motor order & signs |
-| 9 | Drive straight (head held) | 3 min | "forward" convention, odometry |
-| 10 | Passive fall time (motors holding) | 5 min | masses / inertia / holding torque (open-loop dynamics) |
-| 11 | First balance with the classical controller | 5 min | closed loop: max tilt & drift vs. simulator |
-| 12 | Push recovery (10 N, 0.2 s) | 5 min | disturbance rejection vs. simulator |
+| 2 | **Bare stepper + encoder bench** ([9b](#9b-stepper-bench-one-motor--encoder)) | 10 min | microsteps, direction, latency, missed steps, stall speed of one motor |
+| 3 | Encoder count (turn wheels by hand) | 2 min | encoders, mux channels, signs |
+| 4 | Wiring & sign check (interactive) | 3 min | IMU axes, gyro sign, encoder directions vs. simulator conventions |
+| 5 | IMU noise & drift (robot still) | 2 min | sensor noise → **Apply** to IMU randomisation |
+| 6 | Ball roll-out from a 2 cm ramp (no electronics) | 5 min | **identifies the rolling resistance** of your ball on your floor |
+| 7 | Wheel → ball transmission ratio (rig) | 5 min | wheel Ø, microsteps, roller slip |
+| 8 | Motor step response | 3 min | latency, speed ratio, missed steps |
+| 9 | Spin in place (head held) | 2 min | Jacobian: zenith angle, wheel radius, motor order & signs |
+| 10 | Drive straight (head held) | 3 min | "forward" convention, odometry |
+| 11 | Passive fall time (motors holding) | 5 min | masses / inertia / holding torque (open-loop dynamics) |
+| 12 | First balance with the classical controller | 5 min | closed loop: max tilt & drift vs. simulator |
+| 13 | Push recovery (10 N, 0.2 s) | 5 min | disturbance rejection vs. simulator |
 
 For each: procedure + equipment + safety note, **Compute simulator prediction** (from your current
 config), type your measurement or **Import runner result (.json)**, **Compare** (PASS / CHECK with the
@@ -665,7 +709,17 @@ compiled with `g++ -Wall -Werror` and compared numerically; experiment ZIP; a sh
 real multiprocess `TrainingController` (episodes, frames, checkpoints, best-model ONNX); the classical
 controller balancing with pushes and its C++ export matching Python over 400 stateful steps; behaviour
 cloning + DAgger + curriculum difficulty; all example plugins (scene, reward, wind force, controller);
-the Jetson package contents and generated config; every verification prediction, comparison and apply.
+the Jetson package contents and generated config; every verification prediction, comparison and apply;
+the stepper-bench model (stall, CSV round trip, latency identification) and its serial link against the
+virtual Arduino (microstep-mismatch detection).
+
+```bash
+python tests/test_arduino_sketch.py
+```
+
+Compiles the bench Arduino sketch on the PC against a mock Arduino API (`tests/arduino_mock/`) and checks
+that every profile matches the Python implementation sample by sample, the step rates match the microsteps,
+and a `move` turns the (mock) shaft by exactly the requested revolutions.
 
 ```bash
 QT_QPA_PLATFORM=offscreen MUJOCO_GL=osmesa python tests/test_gui_offscreen.py

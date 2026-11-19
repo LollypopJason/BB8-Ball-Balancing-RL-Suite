@@ -242,6 +242,58 @@ def test_verification_examples():
     assert changes and abs(c.randomization.imu.gyro_noise_std_rads.high - 0.04) < 1e-9
 
 
+
+def test_stepper_bench_model():
+    import stepper_bench as SB
+    c = default_config()
+    c.bench.profile, c.bench.amplitude_rads = "staircase", 20.0
+    a = SB.analyze(SB.simulate(c), c)
+    assert abs(a["speed_ratio"] - 1.0) < 0.01 and not a["lost_sync"], a
+    assert abs(a["turns_measured"] - a["turns_commanded"]) < 0.01
+    c.bench.profile, c.bench.amplitude_rads, c.bench.duration_s = "ramp", 120.0, 8.0
+    a = SB.analyze(SB.simulate(c), c)
+    assert a["lost_sync"] and 60 < a["stall_speed_rads"] < 100, a     # pull-out beyond max speed
+    # CSV round trip + latency identification (the simulator's own estimator lag is subtracted)
+    c = default_config()
+    c.bench.profile, c.bench.latency_s = "step", 0.03
+    p = SB.save_trace_csv(SB.simulate(c, seed=2), os.path.join(tempfile.mkdtemp(), "b.csv"))
+    c2 = default_config()
+    c2.bench.profile = "step"
+    real = SB.load_trace_csv(p, c2)
+    ident = SB.identify(SB.analyze(real, c2), c2, real)
+    assert abs(ident["latency_s"] - 0.03) < 0.011, ident
+    changes = SB.apply_identified(c2, ident)
+    assert abs(c2.bench.latency_s - ident["latency_s"]) < 1e-9 and changes
+
+
+def test_bench_serial_with_fake_arduino():
+    import stepper_bench as SB
+    d = tempfile.mkdtemp()
+    pf = os.path.join(d, "port")
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    proc = subprocess.Popen([sys.executable, os.path.join(root, "tools", "fake_bench_arduino.py"), "--fast",
+                             "--real-microsteps", "8", "--port-file", pf], stdout=subprocess.DEVNULL)
+    try:
+        for _ in range(100):
+            if os.path.exists(pf) and open(pf).read().strip():
+                break
+            time.sleep(0.1)
+        c = default_config()
+        c.bench.profile, c.bench.amplitude_rads = "staircase", 8.0
+        link = SB.BenchSerial(open(pf).read().strip())
+        link.run_profile(c.bench)
+        t0 = time.time()
+        while not link.ended and time.time() - t0 < 20:
+            time.sleep(0.05)
+        assert link.ended and len(link.samples) == 600
+        a = SB.analyze(SB.trace_from_samples(link.samples, c), c)
+        assert abs(a["speed_ratio"] - 2.0) < 0.05, a          # 1/8 driver vs 1/16 assumed -> twice as fast
+        assert "max_speed_rads" not in SB.identify(a, c)        # a ratio error is not misread as a stall
+        link.close()
+    finally:
+        proc.terminate()
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

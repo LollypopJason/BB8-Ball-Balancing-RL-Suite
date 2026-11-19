@@ -351,7 +351,31 @@ class ClassicalPolicy:
 # Results are written to verification_results/<test>_<time>.json -> import them in the desktop app
 # (Tools -> Real-world verification examples) to compare with the simulator's prediction.
 # ============================================================================
-TESTS = ("signs", "imu-noise", "encoder-turns", "motor-step", "ratio", "spin", "straight", "fall-time")
+TESTS = ("signs", "imu-noise", "encoder-turns", "motor-step", "ratio", "spin", "straight", "fall-time", "bench")
+
+
+def profile_value(name, t, amp, dur, freq=1.0, revs=5.0):
+    """Bench test profiles - identical to stepper_bench.profile_value() and arduino_stepper_bench.ino."""
+    if name == "step":
+        seg = max(0.1, (dur - 1.5) / 2.0)
+        if t < 0.5:
+            return 0.0
+        if t < 0.5 + seg:
+            return amp
+        if t < 1.0 + seg:
+            return 0.0
+        return -amp if t < 1.0 + 2 * seg else 0.0
+    if name == "staircase":
+        k = int(t / (dur / 6.0))
+        return 0.0 if k <= 0 or k >= 6 else amp * k / 5.0
+    if name == "ramp":
+        half = dur / 2.0
+        return amp * (t / half if t < half else max(0.0, (dur - t) / half))
+    if name == "sine":
+        return amp * math.sin(2 * math.pi * freq * t)
+    if name == "move":
+        return amp if t < revs * 2 * math.pi / max(abs(amp), 1e-3) else 0.0
+    return 0.0
 
 
 def _test_loop(hw, cfg, seconds, cmd_fn, sil, alpha=0.5):
@@ -496,6 +520,36 @@ def run_test(name, hw, cfg, args, here):
         return _save_result(here, name, {"odometry_distance_m": float(np.linalg.norm(odo.pos)),
                                          "odometry_heading_deg": float(math.degrees(math.atan2(odo.pos[1], odo.pos[0])))},
                             {"distance_m": float(v_ms * secs), "heading_deg": 0.0, "wheel_cmd_rads": wheels.tolist()})
+    if name == "bench":
+        m = args.motor - 1
+        prof, amp, dur = args.profile, args.test_speed, (args.seconds or 6.0)
+        if prof == "move":
+            dur = args.revs * 2 * math.pi / max(abs(amp), 1e-3) + 1.0
+        spr = cfg["full_steps_per_rev"] * cfg["microsteps"] / (2 * math.pi)
+        print(f"Bench test on motor {args.motor}: profile '{prof}', amplitude {amp} rad/s, {dur:.1f} s. "
+              f"The wheel must spin freely.")
+        rows = []
+
+        def cmd_fn(t, imu, v):
+            c = np.zeros(3)
+            c[m] = profile_value(prof, t, amp, dur, args.freq, args.revs)
+            return c
+        d = _test_loop(hw, cfg, dur, cmd_fn, sil)
+        raw_ang = np.mod(d["enc_p"][:, m], 2 * math.pi)
+        d_dir = os.path.join(here, "verification_results")
+        os.makedirs(d_dir, exist_ok=True)
+        path = os.path.join(d_dir, f"bench_motor{args.motor}_{prof}_{time.strftime('%Y%m%d_%H%M%S')}.csv")
+        with open(path, "w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["t_s", "cmd_rads", "step_hz", "enc_raw", "magnet"])
+            for k in range(len(d["t"])):
+                cmd = d["cmd"][k, m]
+                w.writerow([f"{d['t'][k]:.4f}", f"{cmd:.5f}", f"{round(cmd * spr):.1f}",
+                            int(raw_ang[k] / (2 * math.pi) * 4096) % 4096, 1])
+        turns = float((d["enc_p"][-1, m] - d["enc_p"][0, m]) / (2 * math.pi))
+        print(f"Bench log: {path}\n -> desktop app: model 'Stepper Bench' -> Import real log, then Compare.")
+        return _save_result(here, name, {"turns_measured": turns},
+                            {"turns_commanded": float(np.sum(d["cmd"][:, m]) / cfg["control_hz"] / (2 * math.pi))})
     if name == "fall-time":
         print("Motors HOLD position (powered, zero speed). Balance the robot by hand, tilt it ~3 deg and let go. "
               "Catch it before it hits the floor! Recording...")
@@ -532,7 +586,11 @@ def main():
     ap.add_argument("--test", choices=TESTS, help="run a real-world verification test instead of balancing")
     ap.add_argument("--test-speed", type=float, default=10.0, help="wheel speed for tests [rad/s]")
     ap.add_argument("--test-speed-ms", type=float, default=0.2, help="ball speed for --test straight [m/s]")
-    ap.add_argument("--revs", type=int, default=10, help="revolutions for --test ratio / encoder-turns")
+    ap.add_argument("--revs", type=int, default=10, help="revolutions for --test ratio / encoder-turns / bench move")
+    ap.add_argument("--profile", choices=["step", "staircase", "ramp", "sine", "move"], default="staircase",
+                    help="profile for --test bench (amplitude = --test-speed, duration = --seconds)")
+    ap.add_argument("--freq", type=float, default=1.0, help="sine frequency for --test bench [Hz]")
+    ap.add_argument("--motor", type=int, default=1, choices=[1, 2, 3], help="motor for --test bench")
     args = ap.parse_args()
 
     cfg = json.load(open(args.config))

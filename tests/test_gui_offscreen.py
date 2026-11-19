@@ -269,6 +269,36 @@ def main():
     win.export_jetson_package()
     assert any(f.startswith("bb8_jetson_package_") for f in os.listdir(TMP))
 
+    # stepper bench: simulate, connect the fake Arduino, run on "hardware", compare, apply
+    import subprocess
+    win.model_combo.setCurrentIndex(3)
+    win._model_changed(3)
+    assert isinstance(win.sim, G.StepperBenchSim)
+    bp = win.bench_panel
+    bp.profile.setCurrentIndex(bp.profile.findData("step"))
+    bp.run_sim()
+    assert bp.sim_trace is not None and bp.table.rowCount() > 5
+    assert wait_until(app, lambda: len(win.recorder) > 20)
+    pf = os.path.join(TMP, "fake_port")
+    proc = subprocess.Popen([sys.executable, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                             "tools", "fake_bench_arduino.py"), "--latency", "0.03", "--fast", "--port-file", pf],
+                            stdout=subprocess.DEVNULL)
+    assert wait_until(app, lambda: os.path.exists(pf) and open(pf).read().strip(), 20)
+    bp.port.setCurrentText(open(pf).read().strip())
+    bp.toggle_connect()
+    assert win.bench_link is not None
+    bp.run_hardware()
+    assert wait_until(app, lambda: not bp.live_running, 60)
+    assert bp.real_trace is not None and abs(bp.identified.get("latency_s", 0) - 0.03) < 0.011, bp.identified
+    QtWidgets.QMessageBox.information = staticmethod(lambda *a, **k: None)
+    bp.apply_identified()
+    assert abs(win.cfg.bench.latency_s - 0.03) < 0.011
+    bp.manual.setValue(50)          # manual speed goes to the (fake) hardware
+    pump(app, 0.5)
+    win._close_bench_link()
+    proc.terminate()
+    win._model_changed(1)
+
     # headless + ESC factory reset
     win.set_mode("headless")
     pump(app, 0.3)

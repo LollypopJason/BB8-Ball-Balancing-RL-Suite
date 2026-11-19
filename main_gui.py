@@ -60,6 +60,8 @@ from gui_addons import (CAMERA_PRESETS, QUICK_START, ROW_TOOLTIPS, SHORTCUTS, Ov
                         VerificationDialog, apply_camera_preset, export_timeline_video, render_offscreen, save_png,
                         tooltip_for)
 from plugins import load_plugins
+from bench_panel import BenchPanel
+from stepper_bench import StepperBenchSim
 from rl_onnx_cpp_engine import (PolicyRunner, PolicySnapshot, TrainingController, allowed_cores,
                                 ensure_initial_policy, export_onnx, generate_cpp, load_onnx_snapshot,
                                 load_session, process_tree_rss_mb, save_session)
@@ -387,7 +389,7 @@ PLOT_ROWS = [
     ("Wheel speed [rad/s]", ["cmd1", "cmd2", "cmd3", "enc1", "enc2", "enc3", "cmd_rads", "enc_vel_rads"]),
     ("Torque [N·m]", ["tq1", "tq2", "tq3", "motor_torque_nm", "torque_limit_nm"]),
     ("IMU gyro [rad/s] / ball", ["gx", "gy", "gz", "ball_speed_meas_rads", "ball_speed_pred_rads"]),
-    ("Reward / slip", ["reward", "target_dist", "slip_ratio"]),
+    ("Reward / slip / bench lag", ["reward", "target_dist", "slip_ratio", "lag_full_steps"]),
 ]
 
 
@@ -721,6 +723,9 @@ def scroll(widget: QtWidgets.QWidget) -> QtWidgets.QScrollArea:
 # ============================================================================
 # Main window
 # ============================================================================
+MODEL_INDEX = {"validation_rig": 0, "bb8": 1, "custom": 2, "stepper_bench": 3}
+
+
 class MainWindow(QtWidgets.QMainWindow):
     def __init__(self, cfg: Optional[AppConfig] = None):
         super().__init__()
@@ -730,7 +735,8 @@ class MainWindow(QtWidgets.QMainWindow):
         ensure_workspace(self.cfg)
         self.trainer = TrainingController()
         self.recorder = TimelineRecorder(int(self.cfg.viewer.record_seconds * self.cfg.robot.control_hz))
-        self.sim = None                    # BB8BalanceEnv | ValidationRigSim | GenericSim
+        self.sim = None                    # BB8BalanceEnv | ValidationRigSim | StepperBenchSim | GenericSim
+        self.bench_link = None             # stepper_bench.BenchSerial (survives config-UI rebuilds)
         self.sim_running = True
         self.scrubbing = False
         self._live_state = None
@@ -1120,8 +1126,9 @@ class MainWindow(QtWidgets.QMainWindow):
         tb.addSeparator()
         tb.addWidget(QtWidgets.QLabel(" Model: "))
         self.model_combo = QtWidgets.QComboBox()
-        self.model_combo.addItems(["Validation Rig (1 motor)", "Parametric BB-8 Ballbot", "Custom Import…"])
-        self.model_combo.setCurrentIndex({"validation_rig": 0, "bb8": 1, "custom": 2}[self.cfg.model_type])
+        self.model_combo.addItems(["Validation Rig (1 motor)", "Parametric BB-8 Ballbot", "Custom Import…",
+                                   "Stepper Bench (motor + encoder)"])
+        self.model_combo.setCurrentIndex(MODEL_INDEX.get(self.cfg.model_type, 1))
         self.model_combo.activated.connect(self._model_changed)
         tb.addWidget(self.model_combo)
         tb.addAction(QtGui.QAction("Import…", self, triggered=self.import_model))
@@ -1196,6 +1203,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.cfg_tabs.addTab(self._resettable(self._tab_terrain(), ["terrain", "disturbance"]), "Terrain && Pushes")
         self.cfg_tabs.addTab(self._resettable(self._tab_episode(), ["episode"]), "Episode && Target")
         self.cfg_tabs.addTab(self._resettable(self._tab_training(), ["network", "training"]), "Network && Training")
+        self.bench_panel = BenchPanel(self)
+        self._bench_tab = self._resettable(self.bench_panel, ["bench"])
+        self.cfg_tabs.addTab(self._bench_tab, "Stepper Bench")
         self.cfg_tabs.addTab(self._tab_inspector(), "Inspector")
         self.left_dock.setWidget(self.cfg_tabs)
 
@@ -1697,6 +1707,8 @@ class MainWindow(QtWidgets.QMainWindow):
             mt = self.cfg.model_type
             if mt == "validation_rig":
                 self.sim = ValidationRigSim(self.cfg)
+            elif mt == "stepper_bench":
+                self.sim = StepperBenchSim(self.cfg)
             elif mt == "custom" and self.cfg.custom.path:
                 xml = import_custom_model(self.cfg)
                 if self._is_bb8_xml(xml):
@@ -1711,7 +1723,7 @@ class MainWindow(QtWidgets.QMainWindow):
         except Exception as e:
             self.log(f"Model build failed: {e}\n{traceback.format_exc()}")
             QtWidgets.QMessageBox.critical(self, "Model error", str(e))
-            if not isinstance(self.sim, (BB8BalanceEnv, ValidationRigSim, GenericSim)):
+            if not isinstance(self.sim, (BB8BalanceEnv, ValidationRigSim, GenericSim, StepperBenchSim)):
                 self.cfg.model_type = "bb8"
                 self.sim = BB8BalanceEnv(self.cfg, training=False)
                 self._reset_bb8()
@@ -1721,6 +1733,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self._attach_viewport(keep_camera=old_cam is not None)
         if old_cam:
             self.viewport.cam.distance, self.viewport.cam.azimuth, self.viewport.cam.elevation = old_cam
+        if isinstance(self.sim, StepperBenchSim) and getattr(self, "_last_model_type", None) != "stepper_bench":
+            c = self.viewport.cam            # close-up of the 42 mm motor
+            c.lookat[:] = [0.0, -0.012, 0.022]
+            c.distance, c.azimuth, c.elevation = 0.26, 210, -20
+            self.viewport.follow_body = -1
+        self._last_model_type = self.cfg.model_type
         self._populate_tree()
         if self.cfg.viewer.mode == "grid" and not self.trainer.running:
             self._build_local_grid()
@@ -1735,8 +1753,11 @@ class MainWindow(QtWidgets.QMainWindow):
         return all(f'name="{n}"' in xml for n in ("ball", "head", "imu", "motor1", "target", "ball_geom"))
 
     def _attach_viewport(self, keep_camera=False):
-        bid = mujoco.mj_name2id(self.sim.model, mujoco.mjtObj.mjOBJ_BODY,
-                                "ball" if not isinstance(self.sim, ValidationRigSim) else "test_ball")
+        if isinstance(self.sim, StepperBenchSim):
+            bid = -1                                     # fixed close-up camera on the motor
+        else:
+            bid = mujoco.mj_name2id(self.sim.model, mujoco.mjtObj.mjOBJ_BODY,
+                                    "test_ball" if isinstance(self.sim, ValidationRigSim) else "ball")
         self.viewport.set_model(self.sim.model, self.sim.data, keep_camera=keep_camera, follow_body=bid)
         self._model_version = getattr(self.sim, "model_version", 0)
         if isinstance(self.sim, BB8BalanceEnv) and self.sim.hfield_id >= 0:
@@ -1882,6 +1903,15 @@ class MainWindow(QtWidgets.QMainWindow):
                                      f"{t['motor_torque_nm']:.3f}/{t['torque_limit_nm']:.3f} N·m | sphere "
                                      f"{t['ball_speed_meas_rads']:.2f} vs {t['ball_speed_pred_rads']:.2f} rad/s | "
                                      f"slip {t['slip_ratio'] * 100:.1f}%")
+        elif isinstance(s, StepperBenchSim):
+            vals = self.bench_panel.tick(s)
+            if vals:
+                self.recorder.add(s.motor.t, s.data.qpos, s.data.mocap_pos, vals)
+                self.viewport.overlay = (f"cmd {vals['cmd_rads']:6.2f} rad/s | encoder {vals['enc_vel_rads']:6.2f} rad/s"
+                                         f" | lag {vals['lag_full_steps']:5.2f} full steps"
+                                         f"{' | LIVE HARDWARE' if self.bench_link else ''}")
+            elif self.bench_link is not None:
+                self.viewport.overlay = "LIVE HARDWARE: shaft angle from the real AS5600 encoder"
         elif isinstance(s, GenericSim):
             a = self._policy_action(s.observe(), 3) if s.n_motor else np.zeros(3)
             s.step(a)
@@ -2223,10 +2253,12 @@ class MainWindow(QtWidgets.QMainWindow):
                 return
             self.cfg.model_type = "custom"
         else:
-            self.cfg.model_type = ["validation_rig", "bb8"][idx]
+            self.cfg.model_type = {0: "validation_rig", 1: "bb8", 3: "stepper_bench"}[idx]
         if self.cfg.model_type != "bb8" and self.cfg.viewer.mode == "grid":
             self.set_mode("single")
         self.rebuild_sim()
+        if self.cfg.model_type == "stepper_bench":
+            self.cfg_tabs.setCurrentWidget(self._bench_tab)
 
     def import_model(self) -> bool:
         path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Import robot model", "",
@@ -2593,10 +2625,21 @@ class MainWindow(QtWidgets.QMainWindow):
             self.res_label.setStyleSheet("")
             self._ram_alarm = False
 
+    def _close_bench_link(self):
+        """Stop the bench motor and release the serial port."""
+        if self.bench_link is not None:
+            try:
+                self.bench_link.close()       # sends STOP first
+            except Exception:
+                pass
+            self.bench_link = None
+            self.log("Bench motor stopped, serial port released")
+
     def emergency_reset(self):
         """ESC: halt everything immediately, then optionally restore factory defaults."""
         self.timer.stop()
         self.sim_running = False
+        self._close_bench_link()
         self.trainer.kill()
         self._release_local_grid()
         self.grid.release()
@@ -2632,7 +2675,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if old is not None:
             old.deleteLater()
         self.cfg_tabs.setCurrentIndex(idx)
-        self.model_combo.setCurrentIndex({"validation_rig": 0, "bb8": 1, "custom": 2}[self.cfg.model_type])
+        self.model_combo.setCurrentIndex(MODEL_INDEX.get(self.cfg.model_type, 1))
         self.cpu_combo.setCurrentText(f"{self.cfg.resources.cpu_percent}%")
         self.ram_spin.setValue(self.cfg.resources.ram_ceiling_percent)
         self.grid_count.setValue(self.cfg.viewer.grid_count)
@@ -2670,6 +2713,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 while self.trainer.running and time.time() - t0 < 15:
                     QtWidgets.QApplication.processEvents()
                     time.sleep(0.05)
+        self._close_bench_link()
         self.trainer.kill()
         self._release_local_grid()
         self.grid.release()
@@ -2742,6 +2786,10 @@ def self_test(workspace: Optional[str] = None) -> int:
         if ev["falls"]:
             raise RuntimeError(f"classical controller fell: {ev}")
         n_plugins = len(discover_plugins(cfg))
+        import stepper_bench as SB
+        sb = SB.analyze(SB.simulate(cfg), cfg)
+        if abs(sb["speed_ratio"] - 1.0) > 0.02 or sb["lost_sync"]:
+            raise RuntimeError(f"stepper bench simulation failed: {sb}")
         build_jetson_package(cfg, os.path.join(ws, "exports"), os.path.join(ws, "initial_policy.onnx"))
         print(f"[2/3] ONNX + C++ export, classical controller, {n_plugins} plugins, Jetson package OK", flush=True)
         tc = cfg.training

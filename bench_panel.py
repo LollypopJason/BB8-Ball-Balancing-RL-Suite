@@ -49,12 +49,15 @@ class BenchPanel(QtWidgets.QWidget):
         self.manual_speed = 0.0
         self.live_running = False
         v = QtWidgets.QVBoxLayout(self)
-        intro = QtWidgets.QLabel("Bare stepper + encoder on the bench: simulate a test, run the same test on the "
-                                 "real motor (Arduino bench sketch) and compare. Select <b>Stepper Bench</b> in the "
-                                 "model switcher to see it in 3D.")
+        intro = QtWidgets.QLabel("Bare stepper + encoder on the bench: <b>train a controller for it</b> (below), "
+                                 "simulate a test, run the same test on the real motor (Arduino bench sketch) and "
+                                 "compare. Select <b>Stepper Bench</b> in the model switcher to see it in 3D.")
         intro.setWordWrap(True)
         intro.setObjectName("muted")
         v.addWidget(intro)
+        from bench_rl_panel import BenchRLGroup
+        self.rl_group = BenchRLGroup(self)
+        v.addWidget(self.rl_group)
         b = self.mw.cfg.bench
         # ---- setup -----------------------------------------------------------
         g = QtWidgets.QGroupBox("Bench setup")
@@ -565,6 +568,8 @@ class BenchPanel(QtWidgets.QWidget):
             self.play_k += 1
             sim.motor.t = float(tr["t"][k])
             sim.set_angle(float(tr["theta"][k]) if "theta" in tr else float(tr["enc_pos"][k]))
+            if tr.get("marker") is not None:
+                sim.set_marker(tr["marker"][k])
             return {"cmd_rads": float(tr["cmd_rads"][k]), "enc_vel_rads": float(tr["enc_vel"][k]),
                     "motor_torque_nm": float(tr["torque"][k]) if "torque" in tr else 0.0,
                     "lag_full_steps": float(tr["lag_steps"][k])}

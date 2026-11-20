@@ -452,6 +452,31 @@ class StepperBenchConfig:
 
 
 @dataclass
+class BenchRLConfig:
+    """Reinforcement-learning task on the stepper bench (model 'Stepper Bench' -> Start training)."""
+    task: str = "position"                  # "position": turn the shaft to target angles | "speed": track speeds
+    episode_s: float = 8.0
+    max_cmd_rads: float = 60.0              # speed command limit (and |a| = 1 in "absolute" mode)
+    action: str = "delta"                   # "delta": a = change of the speed command per tick | "absolute"
+    max_step_rads: float = 40.0             # "delta": |a| = 1 changes the command by this much per 10 ms tick
+    target_turns: float = 3.0               # position targets within +- this many turns of the start
+    speed_ref_max_rads: float = 55.0        # speed task: references up to this (steps > ~30 rad/s stall)
+    hold_min_s: float = 1.5                 # a new target / reference every hold_min..hold_max seconds
+    hold_max_s: float = 3.0
+    # domain randomisation at difficulty 1 (difficulty 0 = the bench settings as configured)
+    load_scale_min: float = 0.7             # x inertia of what is on the shaft
+    load_scale_max: float = 6.0
+    voltage_scale_min: float = 0.65         # supply / current headroom -> torque
+    voltage_scale_max: float = 1.05
+    friction_max_nm: float = 0.012
+    latency_max_s: float = 0.03
+    encoder_noise_max_lsb: float = 1.5
+    # reward
+    w_smooth: float = 0.05                  # penalty on command changes (normalised units)
+    stall_penalty: float = 80.0             # lost synchronisation ends the episode (must outweigh speed)
+
+
+@dataclass
 class PluginConfig:
     directory: str = "plugins"              # relative to the app folder (next to the .exe when packaged)
     enabled: List[str] = field(default_factory=list)            # plugin file names, e.g. "wind_gusts.py"
@@ -475,6 +500,7 @@ class AppConfig:
     custom: CustomModelBinding = field(default_factory=CustomModelBinding)
     plugins: PluginConfig = field(default_factory=PluginConfig)
     bench: StepperBenchConfig = field(default_factory=StepperBenchConfig)
+    bench_rl: BenchRLConfig = field(default_factory=BenchRLConfig)
     workspace_dir: str = "workspace"
 
     # convenience ----------------------------------------------------------
@@ -623,8 +649,19 @@ def timestamp() -> str:
     return _dt.datetime.now().strftime("%Y%m%d_%H%M%S")
 
 
-def ensure_workspace(cfg: AppConfig) -> str:
+def is_bench_task(cfg: AppConfig) -> bool:
+    """Training / policies for the stepper bench instead of the BB-8 robot."""
+    return cfg.model_type == "stepper_bench"
+
+
+def task_workspace(cfg: AppConfig) -> str:
+    """Where a task's policies, checkpoints and sessions live (bench results never overwrite the robot's)."""
     ws = os.path.abspath(cfg.workspace_dir)
+    return os.path.join(ws, "stepper_bench_rl") if is_bench_task(cfg) else ws
+
+
+def ensure_workspace(cfg: AppConfig, task: bool = False) -> str:
+    ws = task_workspace(cfg) if task else os.path.abspath(cfg.workspace_dir)
     for sub in ("", "checkpoints", "sessions", "exports", "telemetry"):
         os.makedirs(os.path.join(ws, sub), exist_ok=True)
     return ws

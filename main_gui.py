@@ -55,7 +55,8 @@ import pyqtgraph as pg
 
 from config_and_distributions import (APP_NAME, APP_VERSION, DIST_MODES, OBS_GROUPS, PLOT_PENS, THEMES, AppConfig,
                                       DistributionParameter, apply_ideal_preset, create_experiment_bundle,
-                                      default_config, ensure_workspace, make_stylesheet, timestamp)
+                                      default_config, ensure_workspace, is_bench_task, make_stylesheet,
+                                      task_workspace, timestamp)
 from bb8_gym_env import BB8BalanceEnv, ValidationRigSim, quat_to_rpy, rpy_to_quat, wrap_pi
 from mjcf_generator import import_custom_model, list_model_tree
 from classical_controller import controller_from_config
@@ -569,6 +570,17 @@ class TrainingPlots(QtWidgets.QWidget):
             self.plots.append(p)
         self._dirty = False
 
+    def set_task(self, bench_task: str = ""):
+        """Relabel the plots for the stepper-bench task (same message keys, different meaning)."""
+        unit = "rad/s" if bench_task == "speed" else "deg"
+        titles = dict(self.KEYS)
+        if bench_task:
+            titles.update(survival_s="Time until stall [s] (full episode = no lost steps)",
+                          mean_tilt_deg=f"Mean tracking error [{unit}]",
+                          final_target_dist=f"Final error [{unit}]")
+        for p, (k, _t) in zip(self.plots, self.KEYS):
+            p.setTitle(titles[k], size="9pt")
+
     def add_marker(self, timesteps: int, difficulty: float):
         """Vertical line on every plot where the curriculum raised the difficulty."""
         for p in self.plots:
@@ -947,6 +959,7 @@ class MainWindow(QtWidgets.QMainWindow):
         for text, fn in (("Best policy (.onnx)", self.export_best_onnx), ("C++ policy (.cpp/.h)", self.export_cpp),
                          ("Telemetry (.csv)", self.export_csv), ("Experiment bundle (.zip)", self.export_bundle),
                          ("Jetson deployment package (.zip)", self.export_jetson_package),
+                         ("Bench RL kit: XML + env + PPO scripts (.zip)", self.export_bench_kit),
                          ("Episode video (.mp4 / .gif)", self.export_video), ("Screenshot (.png)", self.screenshot)):
             ex.addAction(A(text, fn))
         m.addSeparator()
@@ -1184,6 +1197,25 @@ class MainWindow(QtWidgets.QMainWindow):
             dlg.close()
             if was_running:
                 self.toggle_sim()
+
+    def export_bench_kit(self):
+        """Everything to train your own PPO on the stepper bench outside the app (see diy_ppo/README.md)."""
+        import bench_rl_env
+        out = QtWidgets.QFileDialog.getExistingDirectory(self, "Kit output folder",
+                                                         os.path.join(os.path.abspath(self.cfg.workspace_dir), "exports"))
+        if not out:
+            return
+        try:
+            z = bench_rl_env.build_diy_kit(self.cfg, out)
+        except Exception as e:
+            self.error(e, "building the bench RL kit")
+            return
+        self.log(f"Bench RL kit -> {z}")
+        QtWidgets.QMessageBox.information(
+            self, "Bench RL kit exported",
+            f"{z}\n\nContains stepper_bench.xml (+ validation_rig.xml, bb8_robot.xml), the bench environment with "
+            f"the stepper step-loss physics, PPO from scratch (ppo_minimal.py), the Stable-Baselines3 version, an "
+            f"XML-only environment and a README. Your current bench settings are included (bench_config.json).")
 
     def export_jetson_package(self):
         ws = os.path.abspath(self.cfg.workspace_dir)
@@ -2448,22 +2480,28 @@ class MainWindow(QtWidgets.QMainWindow):
     def start_training(self):
         if self.trainer.running:
             return
-        if self.cfg.model_type != "bb8":
-            QtWidgets.QMessageBox.information(self, "Training", "Training uses the Parametric BB-8 model. "
-                                                                "Switch the model selector to 'Parametric BB-8'.")
+        bench = is_bench_task(self.cfg)
+        if self.cfg.model_type not in ("bb8", "stepper_bench"):
+            QtWidgets.QMessageBox.information(
+                self, "Training", "Training works with the 'Parametric BB-8 Ballbot' (balancing) and the "
+                                  "'Stepper Bench' (motor control) models. Switch the model selector to one of them.")
             return
-        snap_path = os.path.join(os.path.abspath(self.cfg.workspace_dir), "initial_policy.json")
+        snap_path = os.path.join(task_workspace(self.cfg), "initial_policy.json")
         need_new = True
         if os.path.isfile(snap_path):
             s = PolicySnapshot.load_json(snap_path)
-            from config_and_distributions import active_obs_names
+            from rl_onnx_cpp_engine import _io_spec
+            names, _sc, acts = _io_spec(self.cfg)
             need_new = (s.layer_sizes()[1:-1] != list(self.cfg.network.hidden_layers) or
-                        s.obs_names != active_obs_names(self.cfg.network.obs_mask) or
-                        s.n_act != sum(self.cfg.network.action_mask))
+                        s.obs_names != names or s.n_act != len(acts))
         if need_new:
             ensure_initial_policy(self.cfg, force=True)
             self.log("Generated new initial_policy.onnx for the current architecture")
         self.train_plots.clear()
+        self.train_plots.set_task(self.cfg.bench_rl.task if bench else "")
+        if bench:
+            self.log(f"Training the STEPPER BENCH ({self.cfg.bench_rl.task} task) - results in "
+                     f"{task_workspace(self.cfg)}")
         self.trainer.start(self.cfg, resume_path=self.resume_path, session_dir=self.loaded_session_dir)
         self.trainer.send(cmd="set_visual", on=self.cfg.viewer.mode == "grid", count=self.grid_count.value())
         if self.cfg.viewer.mode == "grid":
@@ -2543,6 +2581,10 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.log(f"Warm start done in {m['seconds']:.0f}s: cloned policy survives "
                          f"{m['mean_survival_s']:.1f}/{m['max_episode_s']:.0f}s "
                          f"(falls {m['falls']}/{m['episodes']}) - RL fine-tuning starts now")
+            elif t == "eval" and "error_unit" in m:
+                self.log(f"Evaluation @ {m['timesteps']:,} (difficulty {m['difficulty']:.2f}): stalls "
+                         f"{m['falls']}/{m['episodes']}, tracking error {m['rms_error']:.1f} {m['error_unit']} rms, "
+                         f"score {m['score']:.1f}{'  ★ new best' if m['improved'] else ''}")
             elif t == "eval":
                 self.log(f"Evaluation @ {m['timesteps']:,} (difficulty {m['difficulty']:.2f}): survival "
                          f"{m['mean_survival_s']:.1f}/{m['max_episode_s']:.0f}s, falls {m['falls']}/{m['episodes']}, "
@@ -2987,7 +3029,15 @@ def self_test(workspace: Optional[str] = None) -> int:
         if abs(sb["speed_ratio"] - 1.0) > 0.02 or sb["lost_sync"]:
             raise RuntimeError(f"stepper bench simulation failed: {sb}")
         build_jetson_package(cfg, os.path.join(ws, "exports"), os.path.join(ws, "initial_policy.onnx"))
-        print(f"[2/3] ONNX + C++ export, classical controller, {n_plugins} plugins, Jetson package OK", flush=True)
+        import bench_rl_env
+        bc = cfg.copy()
+        bc.model_type = "stepper_bench"
+        ev_b = bench_rl_env.evaluate(bench_rl_env.RampController(bc), bc, episodes=1)
+        if ev_b["falls"]:
+            raise RuntimeError(f"stepper bench RL baseline stalled: {ev_b}")
+        bench_rl_env.build_diy_kit(bc, os.path.join(ws, "exports"))
+        print(f"[2/3] ONNX + C++ export, classical controller, {n_plugins} plugins, Jetson package, bench RL kit OK",
+              flush=True)
         tc = cfg.training
         tc.n_envs, tc.vec_env, tc.n_steps, tc.batch_size, tc.n_epochs = 2, "subproc", 256, 128, 1
         tc.total_timesteps, tc.best_window_episodes = 1024, 2

@@ -38,7 +38,8 @@ from typing import Any, Dict, List, Optional, Sequence
 import numpy as np
 
 from config_and_distributions import (ACTION_CHANNELS, ALL_OBS_CHANNELS, ALL_OBS_SCALES, OBS_GROUPS, AppConfig,
-                                      active_action_indices, active_obs_indices, ensure_workspace, timestamp)
+                                      active_action_indices, active_obs_indices, ensure_workspace, is_bench_task,
+                                      timestamp)
 
 # ============================================================================
 # Policy snapshot (framework neutral)
@@ -100,6 +101,10 @@ class PolicySnapshot:
 
 
 def _io_spec(cfg: AppConfig):
+    if is_bench_task(cfg):                       # stepper bench task (bench_rl_env.py)
+        from bench_rl_env import ACTION_NAMES, obs_spec
+        names, scale = obs_spec(cfg)
+        return names, scale, list(ACTION_NAMES)
     idx = active_obs_indices(cfg.network.obs_mask)
     names = [ALL_OBS_CHANNELS[i] for i in idx]
     scale = [float(ALL_OBS_SCALES[i]) for i in idx]
@@ -107,7 +112,20 @@ def _io_spec(cfg: AppConfig):
     return names, scale, acts
 
 
+def _task_meta(cfg: AppConfig) -> dict:
+    """How to use a bench policy outside the app (stored in the .json / ONNX metadata)."""
+    if not is_bench_task(cfg):
+        return {}
+    rl = cfg.bench_rl
+    return {"task": f"stepper_bench_{rl.task}", "bench_action": rl.action, "max_step_rads": rl.max_step_rads,
+            "max_cmd_rads": rl.max_cmd_rads,
+            "usage": ("cmd = clip(prev_cmd + a * max_step_rads, +-max_cmd_rads) every 10 ms" if rl.action == "delta"
+                      else "cmd = a * max_cmd_rads")}
+
+
 def _action_scale(cfg: AppConfig) -> float:
+    if is_bench_task(cfg):
+        return cfg.bench_rl.max_cmd_rads
     return cfg.robot.stepper_holding_torque_nm if cfg.network.action_mode == "torque" else cfg.robot.stepper_max_speed_rads
 
 
@@ -134,7 +152,7 @@ def build_cold_start_snapshot(cfg: AppConfig, seed: int = 0) -> PolicySnapshot:
         bs.append((rng.normal(0, 1e-3, size=n_out)).astype(np.float32).tolist())
     return PolicySnapshot(names, scale, Ws, bs, "tanh", "clip", acts, cfg.network.action_mode, _action_scale(cfg),
                           cfg.robot.steps_per_rad, meta={"source": "cold_start", "init": cfg.network.init,
-                                                         "created": timestamp()})
+                                                         "created": timestamp(), **_task_meta(cfg)})
 
 
 # ============================================================================
@@ -233,7 +251,7 @@ def load_onnx_snapshot(path: str) -> Optional[PolicySnapshot]:
 
 def ensure_initial_policy(cfg: AppConfig, force: bool = False) -> str:
     """Cold-start rule: if no .onnx exists in the workspace, create ``initial_policy.onnx``."""
-    ws = ensure_workspace(cfg)
+    ws = ensure_workspace(cfg, task=True)
     existing = [f for f in os.listdir(ws) if f.endswith(".onnx")]
     path = os.path.join(ws, "initial_policy.onnx")
     if existing and not force:
@@ -262,7 +280,10 @@ class PolicyRunner:
         if snap is None:
             raise ValueError("No policy snapshot available")
         self.snap = snap
-        self.idx = np.array([ALL_OBS_CHANNELS.index(n) for n in snap.obs_names], dtype=np.int64)
+        if all(n in ALL_OBS_CHANNELS for n in snap.obs_names):
+            self.idx = np.array([ALL_OBS_CHANNELS.index(n) for n in snap.obs_names], dtype=np.int64)
+        else:                                    # task with its own observation layout (stepper bench)
+            self.idx = np.arange(len(snap.obs_names), dtype=np.int64)
         self.source = onnx_path or snap.meta.get("source", "snapshot")
 
     def __call__(self, obs_full_raw: np.ndarray) -> np.ndarray:
@@ -446,6 +467,7 @@ def snapshot_from_sb3(model, cfg: AppConfig, meta: Optional[dict] = None) -> Pol
     Ws = [l.weight.detach().cpu().numpy().astype(np.float32).tolist() for l in lins]
     bs = [l.bias.detach().cpu().numpy().astype(np.float32).tolist() for l in lins]
     m = {"source": f"sb3_{type(model).__name__}", "timesteps": int(model.num_timesteps), "created": timestamp()}
+    m.update(_task_meta(cfg))
     m.update(meta or {})
     return PolicySnapshot(names, scale, Ws, bs, "tanh", out_act, acts, cfg.network.action_mode, _action_scale(cfg),
                           cfg.robot.steps_per_rad, meta=m)
@@ -610,6 +632,9 @@ def behaviour_clone(model, data: Dict[str, np.ndarray], epochs: int = 25, lr: fl
 def evaluate_policy(policy_fn, cfg: AppConfig, episodes: int = 5, seed: int = 123, difficulty: float = 1.0,
                     max_seconds: Optional[float] = None) -> Dict[str, float]:
     """Run a callable on the *full raw* observation; returns survival statistics."""
+    if is_bench_task(cfg):
+        import bench_rl_env
+        return bench_rl_env.evaluate(policy_fn, cfg, episodes=episodes, seed=seed, difficulty=difficulty)
     from bb8_gym_env import BB8BalanceEnv
     c = cfg.copy()
     if max_seconds:
@@ -647,6 +672,11 @@ class SB3PolicyFn:
 
     def __init__(self, model, cfg: AppConfig):
         self.model = model
+        if is_bench_task(cfg):
+            names, scale, _ = _io_spec(cfg)
+            self.idx = np.arange(len(names))
+            self.scale = np.asarray(scale, np.float32)
+            return
         self.idx = np.array(active_obs_indices(cfg.network.obs_mask))
         self.scale = np.asarray(ALL_OBS_SCALES, np.float32)
 
@@ -763,9 +793,12 @@ def _training_loop(cfg: AppConfig, msg_q, cmd_q, pause_ev, stop_ev, resume_path,
     from stable_baselines3.common.callbacks import BaseCallback
     from stable_baselines3.common.vec_env import DummyVecEnv, SubprocVecEnv, VecMonitor
 
-    from bb8_gym_env import make_env
+    if is_bench_task(cfg):
+        from bench_rl_env import make_bench_env as make_env
+    else:
+        from bb8_gym_env import make_env
 
-    ws = ensure_workspace(cfg)
+    ws = ensure_workspace(cfg, task=True)
     session_dir = session_dir or os.path.join(ws, "sessions", f"session_{timestamp()}")
     os.makedirs(session_dir, exist_ok=True)
     ckpt_dir = os.path.join(ws, "checkpoints")
@@ -782,7 +815,11 @@ def _training_loop(cfg: AppConfig, msg_q, cmd_q, pause_ev, stop_ev, resume_path,
                                          f"session {session_dir}"})
     algo = PPO if tc.algorithm.upper() == "PPO" else SAC
     hidden = list(cfg.network.hidden_layers)
-    warm = tc.warm_start == "bc_classical" and not (resume_path and os.path.isfile(resume_path))
+    warm = tc.warm_start == "bc_classical" and not (resume_path and os.path.isfile(resume_path)) \
+        and not is_bench_task(cfg)               # the bench task is learned from scratch (no teacher needed)
+    if is_bench_task(cfg):
+        _send(msg_q, {"type": "log", "text": f"Stepper bench task '{cfg.bench_rl.task}': PPO from scratch, "
+                                             f"results in {ws}"})
     lr = tc.learning_rate * (tc.finetune_lr_scale if warm else 1.0)
     if algo is PPO:
         pk = dict(net_arch=dict(pi=hidden, vf=hidden), activation_fn=nn.Tanh, ortho_init=True,
@@ -804,7 +841,7 @@ def _training_loop(cfg: AppConfig, msg_q, cmd_q, pause_ev, stop_ev, resume_path,
         ok = snap0 is not None and load_snapshot_into_sb3(model, snap0)
         _send(msg_q, {"type": "log", "text": f"Cold-start weights from {os.path.basename(init_onnx)}: "
                                              f"{'loaded' if ok else 'architecture mismatch, using fresh init'}"})
-        if tc.warm_start == "bc_classical":
+        if warm:
             _warm_start(model, cfg, msg_q, n_threads, ws)
 
     class GovernorCallback(BaseCallback):
@@ -856,6 +893,8 @@ def _training_loop(cfg: AppConfig, msg_q, cmd_q, pause_ev, stop_ev, resume_path,
                 self.export_best(score)
 
         def _score(self, ev) -> float:
+            if "score" in ev:                    # task-specific score (stepper bench)
+                return float(ev["score"])
             return (100.0 * ev["mean_survival_s"] / max(ev["max_episode_s"], 1e-6) - 25.0 * ev["falls"]
                     - 2.0 * ev["mean_drift_m"] - 0.3 * ev["mean_max_tilt_deg"])
 
@@ -876,7 +915,8 @@ def _training_loop(cfg: AppConfig, msg_q, cmd_q, pause_ev, stop_ev, resume_path,
             w = tc.curriculum_window
             if not tc.curriculum or self.difficulty >= 1.0 or self.eps_at_level < w:
                 return
-            frac = float(np.mean(self.surv[-w:])) / max(cfg.episode.max_episode_s, 1e-6)
+            ep_len = cfg.bench_rl.episode_s if is_bench_task(cfg) else cfg.episode.max_episode_s
+            frac = float(np.mean(self.surv[-w:])) / max(ep_len, 1e-6)
             if frac >= tc.curriculum_threshold:
                 self.difficulty = min(1.0, self.difficulty + tc.curriculum_step)
                 self.training_env.env_method("set_difficulty", self.difficulty)
@@ -1032,7 +1072,7 @@ class TrainingController:
         self.cmd_q = self.ctx.Queue()
         self.pause_ev = self.ctx.Event()
         self.stop_ev = self.ctx.Event()
-        ws = ensure_workspace(cfg)
+        ws = ensure_workspace(cfg, task=True)
         self.session_dir = session_dir or os.path.join(ws, "sessions", f"session_{timestamp()}")
         self.proc = self.ctx.Process(target=training_worker_main, name="bb8-trainer", daemon=False,
                                      args=(cfg.to_dict(), self.msg_q, self.cmd_q, self.pause_ev, self.stop_ev,

@@ -1,0 +1,69 @@
+<mujoco model="validation_rig_stepper_omniwheel">
+  <compiler angle="degree" autolimits="true" inertiafromgeom="auto"/>
+  <option timestep="0.0005" integrator="implicitfast" cone="elliptic" impratio="10" noslip_iterations="0">
+    <flag multiccd="enable"/>
+  </option>
+  <size memory="64M"/>
+  <visual>
+    <global offwidth="1920" offheight="1200" azimuth="135" elevation="-22"/>
+    <quality shadowsize="4096" offsamples="8"/>
+    <headlight ambient="0.28 0.28 0.30" diffuse="0.45 0.45 0.45" specular="0.15 0.15 0.15"/>
+    <map znear="0.01" zfar="60"/>
+  </visual>
+  <asset>
+    <texture name="sky" type="skybox" builtin="gradient" rgb1="0.62 0.68 0.78" rgb2="0.10 0.11 0.14" width="512" height="512"/>
+    <texture name="grid" type="2d" builtin="checker" rgb1="0.30 0.32 0.35" rgb2="0.25 0.27 0.30" width="512" height="512" mark="edge" markrgb="0.42 0.46 0.50"/>
+    <material name="grid_mat" texture="grid" texrepeat="8 8" texuniform="true" reflectance="0.06" specular="0.2"/>
+    <material name="ground_mat" rgba="0.36 0.33 0.29 1"/>
+    <material name="wall_mat" rgba="0.45 0.47 0.52 1"/>
+    <material name="obst_mat" rgba="0.62 0.42 0.25 1"/>
+    <material name="ramp_mat" rgba="0.40 0.44 0.50 1"/>
+    <material name="ball_mat" rgba="0.94 0.93 0.89 1" specular="0.35" shininess="0.45" reflectance="0.03"/>
+    <material name="bb8_orange" rgba="0.94 0.46 0.10 1" specular="0.3" shininess="0.35"/>
+    <material name="bb8_silver" rgba="0.74 0.75 0.77 1" specular="0.9" shininess="0.85" reflectance="0.15"/>
+    <material name="bb8_grey" rgba="0.58 0.59 0.61 1" specular="0.5" shininess="0.5"/>
+    <material name="bb8_dark" rgba="0.22 0.23 0.25 1" specular="0.4" shininess="0.4"/>
+    <material name="eye_black" rgba="0.02 0.02 0.03 1" specular="1" shininess="1" reflectance="0.3"/>
+    <material name="eye_red" rgba="0.95 0.08 0.06 1" emission="0.7" specular="1" shininess="1"/>
+    <material name="head_mat" rgba="0.95 0.94 0.90 1" specular="0.45" shininess="0.55" reflectance="0.04"/>
+    <material name="metal_mat" rgba="0.55 0.57 0.60 1" specular="0.7"/>
+    <material name="motor_mat" rgba="0.12 0.12 0.13 1"/>
+    <material name="roller_mat" rgba="0.15 0.16 0.18 1"/>
+    <material name="hub_mat" rgba="0.75 0.30 0.10 1"/>
+  </asset>
+  <worldbody>
+    <light pos="1 -1 3" dir="-0.3 0.3 -1" directional="true" castshadow="true"/>
+    <geom name="ground_floor" type="plane" size="3 3 0.1" material="grid_mat" contype="1" conaffinity="5"/>
+    <geom name="stand_post" type="cylinder" fromto="0 0 0 0 0 0.3400" size="0.02" material="metal_mat" contype="0" conaffinity="0" group="1"/>
+    <geom name="stand_base" type="cylinder" size="0.18 0.01" pos="0 0 0.01" material="metal_mat" contype="0" conaffinity="0" group="1"/>
+    <body name="test_ball" pos="0 0 0.6000">
+      <joint name="test_ball_bearing" type="ball" damping="0.0005"/>
+      <inertial pos="0 0 0" mass="2.5000" diaginertia="0.096875 0.096875 0.096875"/>
+      <geom name="ball_geom" type="sphere" size="0.25000" material="ball_mat" contype="1" conaffinity="3" priority="1" condim="6"/>
+      <geom name="ball_decal" type="cylinder" size="0.0750 0.0015" pos="0.2500 0 0" zaxis="1 0 0" material="bb8_orange" contype="0" conaffinity="0" group="1" mass="0"/>
+      <geom name="ball_decal2" type="cylinder" size="0.0750 0.0015" pos="0 0.2500 0" zaxis="0 1 0" material="bb8_orange" contype="0" conaffinity="0" group="1" mass="0"/>
+    </body>
+    <body name="carriage" pos="0.143696 0 0.83915">
+      <joint name="preload_slide" type="slide" axis="0.515038 0 0.857167" stiffness="3000.0" springref="-0.002798" damping="40"/>
+      <inertial pos="0 0 0" mass="0.35" diaginertia="2e-4 2e-4 2e-4"/>
+      <geom name="carriage_rail" type="capsule" fromto="0 0 0 0.0618046 0 0.10286" size="0.006" material="metal_mat" contype="0" conaffinity="0" group="1"/>
+      <body name="wheel1" pos="0 0 0" zaxis="-0.857167 -0 0.515038">
+        <joint name="wheel1_joint" type="hinge" axis="0 0 1" armature="5.4e-06" damping="0.0005"/>
+        <inertial pos="0 0 0" mass="0.035" diaginertia="8e-6 8e-6 1.5e-5"/>
+        <geom name="wheel1_hub" type="cylinder" size="0.01653 0.01008" material="hub_mat" contype="0" conaffinity="0" group="1" mass="0"/>
+        <geom name="wheel1_marker" type="box" size="0.01566 0.002 0.01080" rgba="1 1 1 1" contype="0" conaffinity="0" group="1" mass="0"/>
+        <geom name="motor1_case" type="box" size="0.021 0.021 0.02" pos="0 0 0.036" material="motor_mat" contype="0" conaffinity="0" group="1" mass="0"/>
+        <geom name="encoder1" type="cylinder" size="0.012 0.006" pos="0 0 0.0684" rgba="0.1 0.45 0.9 1" contype="0" conaffinity="0" group="1" mass="0"/>
+        <body name="roller_0_0" pos="0.0174 0 -0.006"><joint name="roller_0_0_j" type="hinge" axis="-0 1 0" damping="0.001"/><geom name="roller_0_0_g" type="sphere" size="0.01160" mass="0.002" material="roller_mat" contype="2" conaffinity="0" solref="0.004 1" solimp="0.95 0.99 0.001" priority="4" condim="3" friction="1.0 0.005 0.0001"/></body><body name="roller_0_1" pos="0.0087 0.0150688 -0.006"><joint name="roller_0_1_j" type="hinge" axis="-0.866025 0.5 0" damping="0.001"/><geom name="roller_0_1_g" type="sphere" size="0.01160" mass="0.002" material="roller_mat" contype="2" conaffinity="0" solref="0.004 1" solimp="0.95 0.99 0.001" priority="4" condim="3" friction="1.0 0.005 0.0001"/></body><body name="roller_0_2" pos="-0.0087 0.0150688 -0.006"><joint name="roller_0_2_j" type="hinge" axis="-0.866025 -0.5 0" damping="0.001"/><geom name="roller_0_2_g" type="sphere" size="0.01160" mass="0.002" material="roller_mat" contype="2" conaffinity="0" solref="0.004 1" solimp="0.95 0.99 0.001" priority="4" condim="3" friction="1.0 0.005 0.0001"/></body><body name="roller_0_3" pos="-0.0174 2.13089e-18 -0.006"><joint name="roller_0_3_j" type="hinge" axis="-1.22465e-16 -1 0" damping="0.001"/><geom name="roller_0_3_g" type="sphere" size="0.01160" mass="0.002" material="roller_mat" contype="2" conaffinity="0" solref="0.004 1" solimp="0.95 0.99 0.001" priority="4" condim="3" friction="1.0 0.005 0.0001"/></body><body name="roller_0_4" pos="-0.0087 -0.0150688 -0.006"><joint name="roller_0_4_j" type="hinge" axis="0.866025 -0.5 0" damping="0.001"/><geom name="roller_0_4_g" type="sphere" size="0.01160" mass="0.002" material="roller_mat" contype="2" conaffinity="0" solref="0.004 1" solimp="0.95 0.99 0.001" priority="4" condim="3" friction="1.0 0.005 0.0001"/></body><body name="roller_0_5" pos="0.0087 -0.0150688 -0.006"><joint name="roller_0_5_j" type="hinge" axis="0.866025 0.5 0" damping="0.001"/><geom name="roller_0_5_g" type="sphere" size="0.01160" mass="0.002" material="roller_mat" contype="2" conaffinity="0" solref="0.004 1" solimp="0.95 0.99 0.001" priority="4" condim="3" friction="1.0 0.005 0.0001"/></body><body name="roller_1_0" pos="0.0150688 0.0087 0.006"><joint name="roller_1_0_j" type="hinge" axis="-0.5 0.866025 0" damping="0.001"/><geom name="roller_1_0_g" type="sphere" size="0.01160" mass="0.002" material="roller_mat" contype="2" conaffinity="0" solref="0.004 1" solimp="0.95 0.99 0.001" priority="4" condim="3" friction="1.0 0.005 0.0001"/></body><body name="roller_1_1" pos="1.06544e-18 0.0174 0.006"><joint name="roller_1_1_j" type="hinge" axis="-1 6.12323e-17 0" damping="0.001"/><geom name="roller_1_1_g" type="sphere" size="0.01160" mass="0.002" material="roller_mat" contype="2" conaffinity="0" solref="0.004 1" solimp="0.95 0.99 0.001" priority="4" condim="3" friction="1.0 0.005 0.0001"/></body><body name="roller_1_2" pos="-0.0150688 0.0087 0.006"><joint name="roller_1_2_j" type="hinge" axis="-0.5 -0.866025 0" damping="0.001"/><geom name="roller_1_2_g" type="sphere" size="0.01160" mass="0.002" material="roller_mat" contype="2" conaffinity="0" solref="0.004 1" solimp="0.95 0.99 0.001" priority="4" condim="3" friction="1.0 0.005 0.0001"/></body><body name="roller_1_3" pos="-0.0150688 -0.0087 0.006"><joint name="roller_1_3_j" type="hinge" axis="0.5 -0.866025 0" damping="0.001"/><geom name="roller_1_3_g" type="sphere" size="0.01160" mass="0.002" material="roller_mat" contype="2" conaffinity="0" solref="0.004 1" solimp="0.95 0.99 0.001" priority="4" condim="3" friction="1.0 0.005 0.0001"/></body><body name="roller_1_4" pos="-3.19633e-18 -0.0174 0.006"><joint name="roller_1_4_j" type="hinge" axis="1 -1.83697e-16 0" damping="0.001"/><geom name="roller_1_4_g" type="sphere" size="0.01160" mass="0.002" material="roller_mat" contype="2" conaffinity="0" solref="0.004 1" solimp="0.95 0.99 0.001" priority="4" condim="3" friction="1.0 0.005 0.0001"/></body><body name="roller_1_5" pos="0.0150688 -0.0087 0.006"><joint name="roller_1_5_j" type="hinge" axis="0.5 0.866025 0" damping="0.001"/><geom name="roller_1_5_g" type="sphere" size="0.01160" mass="0.002" material="roller_mat" contype="2" conaffinity="0" solref="0.004 1" solimp="0.95 0.99 0.001" priority="4" condim="3" friction="1.0 0.005 0.0001"/></body>
+      </body>
+    </body>
+  </worldbody>
+  <actuator>
+    <velocity name="motor1" joint="wheel1_joint" kv="0.6" ctrlrange="-45.0 45.0" forcerange="-0.41 0.41"/>
+  </actuator>
+  <sensor>
+    <jointvel name="enc1_vel" joint="wheel1_joint"/>
+    <jointpos name="enc1_pos" joint="wheel1_joint"/>
+    <actuatorfrc name="motor1_torque" actuator="motor1"/>
+  </sensor>
+</mujoco>

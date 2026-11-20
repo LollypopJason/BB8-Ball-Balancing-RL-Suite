@@ -311,6 +311,20 @@ def main():
     assert abs(win.cfg.bench.latency_s - 0.03) < 0.011
     bp.manual.setValue(50)          # manual speed goes to the (fake) hardware
     pump(app, 0.5)
+    # train-this-bench section: simulate / compare the controllers, then run one closed loop on the (fake) bench
+    bp.manual.setValue(0)
+    rg = bp.rl_group
+    rg.policy.setCurrentIndex(rg.policy.findData("ramp"))
+    rg.simulate()
+    assert "no stall" in rg.result.text(), rg.result.text()
+    rg.compare()
+    assert rg.table.rowCount() == 3 and rg.table.item(1, 1).text() == "0/8"
+    assert "No trained" in rg.table.item(0, 2).text()           # nothing trained in this workspace yet
+    win.cfg.bench_rl.episode_s = 1.5                            # short real-bench run (2 x episode)
+    rg.run_hardware()
+    assert wait_until(app, lambda: rg.hw_run is not None and not rg.hw_run.running and not rg.timer.isActive(), 40)
+    assert rg.result.text().startswith("Real bench"), rg.result.text()
+    win.cfg.bench_rl.episode_s = 8.0
     win._close_bench_link()
     proc.terminate()
     win._model_changed(1)

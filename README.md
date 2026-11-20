@@ -21,6 +21,7 @@ native Qt widget.
 5. [Domain randomisation, terrain & disturbances](#5-domain-randomisation-terrain--disturbances)
 6. [Observation / action interface (sim ⇄ hardware contract)](#6-observation--action-interface)
 7. [Training: classical teacher → behaviour cloning → PPO + curriculum](#7-training)
+   - [7b. Training the stepper bench (and your own PPO)](#7b-training-the-stepper-bench)
 8. [Export suite](#8-export-suite)
 9. [Jetson Nano deployment guide](#9-jetson-nano-deployment-guide)
    - [9b. Stepper bench: one motor + encoder](#9b-stepper-bench-one-motor--encoder)
@@ -84,6 +85,8 @@ native Qt widget.
 | `deployment_jetson/jetson_agent.py`, `robot_link.py`, `robot_panel.py` | Robot agent on the Jetson (fixed command set, access key, safety stop on disconnect), its client, and the *Robot (Jetson)* tab: upload, start/stop, prompts, live telemetry, E-STOP; plus a simulated robot on the PC |
 | `bringup_wizard.py` | Step-by-step hardware bring-up (bench → sensors → motors → first balance) with automatic test runs, PASS/CHECK and saved progress |
 | `arduino_tools.py`, `hardware_widgets.py` | Arduino port detection, sketch upload via `arduino-cli`, wiring diagrams (bench and robot) |
+| `bench_rl_env.py`, `bench_rl_panel.py` | Reinforcement-learning tasks on the stepper bench (turn to target angles / follow speeds without losing steps), baselines, closed-loop run on the real bench; the *Train this bench* section of the Stepper Bench tab |
+| `diy_ppo/` | Kit to train your own PPO on the bench: `stepper_bench.xml` (+ rig and robot XML), PPO from scratch, Stable-Baselines3 version, XML-only env |
 | `friendly_errors.py`, `render_setup.py` | Plain-language error messages; software OpenGL fallback for the 3D view |
 | `main_gui.py` | The desktop application (`--self-test` for headless verification, `--fresh` for factory defaults) |
 | `build_exe.bat`, `bb8_studio.spec` | One-click Windows `.exe` build (PyInstaller) |
@@ -395,6 +398,32 @@ use it for the first hardware tests and as the reference every RL policy has to 
 
 ---
 
+## 7b. Training the stepper bench
+
+Not only the robot can be trained: select **Stepper Bench** in the model switcher, open the *Stepper Bench* tab and
+press **Train (PPO)** in *Train this bench*. The same training worker, plots, curriculum, best-model selection and
+grid view are used; results go to `workspace/stepper_bench_rl/` and never overwrite the robot's policy.
+
+* **Tasks**: *position* - turn the shaft to random target angles (±3 turns) and stop on them; *speed* - follow a
+  jumping speed reference (0.1 s preview). The action changes the speed command by up to ±40 rad/s per 10 ms tick.
+* **Why it needs learning**: the synchronous stepper model loses steps when the command changes faster than motor +
+  load can follow (a jump from 0 to ~30 rad/s already stalls the omniwheel at low supply). A stall ends the
+  episode. Load inertia ×0.7–6, supply, friction, latency and encoder noise are randomised, so the network learns
+  an acceleration that works on a bench it cannot see.
+* **Results** (8 random benches): naive control stalls 8/8 (position) and 5/8 (speed); a hand-tuned ramp controller
+  has 0 stalls with score 67 / 95.5; PPO reaches 0 stalls and score ~74 (position, 400–600k steps, ~4 min on
+  4 cores) and ~96 (speed, ~100k steps). Longer speed training can trade an occasional stall on the heaviest
+  benches for accuracy; the app keeps the best *evaluated* network.
+* **Test it**: *Simulate episode* (plots + 3D replay, green ball = target), *Compare all three* (network vs. ramp
+  vs. naive on the same random benches) and **Run on the real bench** - the network runs on the PC and drives the
+  Arduino closed loop at 100 Hz (`V <rad/s>` commands from the encoder samples; the encoder direction is checked
+  first).
+* **Do it yourself**: *File → Export → Bench RL kit* (or the button in the tab) writes a zip with
+  `stepper_bench.xml` (motor + omniwheel with a torque-limited speed actuator and angle/speed/torque sensors), the
+  environment, `ppo_minimal.py` (PPO from scratch in ~150 lines of PyTorch), `train_sb3.py` and an XML-only env.
+  The same files are in [`diy_ppo/`](diy_ppo/README.md). The plain XML has no step loss (MuJoCo motors cannot stall);
+  the step-loss physics is in `stepper_bench.py` / `bench_rl_env.py`.
+
 ## 8. Export suite
 
 | Button | Output |
@@ -403,6 +432,7 @@ use it for the first hardware tests and as the reference every RL policy has to 
 | **Export C++ Policy (.cpp/.h)** | `bb8_policy_inference.cpp/.h`: C++11 + `<cmath>` only, weights as `static const float`, no heap. API: `bb8::compute_stepper_commands(float imu_roll_rad, float imu_pitch_rad, …, float enc1_vel_rads, …, float target_dx_m, …, float* out_motor1_step_rate, …, float* out_motor1_rads = nullptr, …)` plus `bb8::policy_forward()` and `extern "C" bb8_policy_forward_c()` (for ctypes). |
 | **Export Telemetry (.csv)** | timeline buffer (all channels) + training curves (+ the session's `training_progress.csv`). |
 | **Export Complete Experiment Bundle (.zip)** | `bb8_experiment_<timestamp>.zip`: policy (.onnx + .json), C++ (.cpp/.h), telemetry CSVs, the exact MuJoCo `.xml`, `config_snapshot.json` (every randomisation & hyper-parameter), manifest. |
+| **Bench RL kit (.zip)** | `stepper_bench.xml`, `validation_rig.xml`, `bb8_robot.xml`, the stepper-bench RL environment and PPO scripts for training your own controller outside the app ([`diy_ppo/`](diy_ppo/README.md)) |
 | **Export Jetson Deployment Package (.zip)** | everything the robot needs, ready to `scp`: runners, Arduino sketch, CMake, the RL policy (ONNX + C++), the classical controller (Python + C++ with the *same* API), `DEPLOY.md` with the exact commands, and a **`robot_hw_config.json` generated from the simulator config** (geometry, rates, limits) — wiring fields of the template (I²C, UART, GPIO, signs, currents) are preserved, so geometry can no longer get out of sync by hand-copying. |
 | **Export Episode Video (.mp4/.gif)** | renders the recorded timeline at 1280×720 / 30 fps with the current camera and trail overlay. |
 
@@ -781,7 +811,9 @@ the stepper-bench model (stall, CSV round trip, latency identification) and its 
 virtual Arduino (microstep-mismatch detection); the roller model balancing on the 50 cm ball; plain-language
 error mapping; arduino-cli board detection and auto-connect; the robot agent end to end against the simulated
 robot (access key, single client, path checks, live telemetry, an interactive test prompt, E-STOP and the
-stop-on-disconnect safety); Python 3.6 compatibility of the robot-side scripts.
+stop-on-disconnect safety); Python 3.6 compatibility of the robot-side scripts; the stepper-bench RL tasks and
+baselines, a bench training run through the real worker (separate workspace, ONNX with the action metadata), the
+DIY kit (the exported XML is a working motor model) and the trained-policy loop against the virtual Arduino.
 
 ```bash
 python tests/test_arduino_sketch.py

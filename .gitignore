@@ -9,3 +9,6 @@ deployment_jetson/build/
 dist/
 venv/
 workspace/
+diy_ppo/*.pt
+diy_ppo/sb3_bench_*.zip
+diy_ppo/workspace/

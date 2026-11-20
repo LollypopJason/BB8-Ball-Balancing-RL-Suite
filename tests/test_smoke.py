@@ -308,6 +308,8 @@ def test_stepper_bench_model():
         for ang in np.linspace(0, 2 * np.pi, 12, endpoint=False):
             sim.set_angle(ang)
             for gid in range(2, sim.model.ngeom):
+                if sim.model.geom(gid).name == "target_marker_geom":
+                    continue
                 ctr, h = sim.model.geom_aabb[gid, :3], sim.model.geom_aabb[gid, 3:]
                 R = sim.data.geom_xmat[gid].reshape(3, 3)
                 lowest = min(lowest, (sim.data.geom_xpos[gid] + R @ ctr)[2] - np.abs(R @ np.diag(h)).sum(1)[2])
@@ -462,6 +464,113 @@ def test_robot_agent_with_simulated_robot():
         link2.close()
     finally:
         RL.stop_simulated_robot(sim)
+
+
+def test_bench_rl_env_and_baselines():
+    import math
+    import bench_rl_env as B
+    for task in ("position", "speed"):
+        c = default_config()
+        c.model_type, c.bench_rl.task = "stepper_bench", task
+        env = B.StepperBenchRLEnv(c, seed=3)
+        o, info = env.reset(seed=3)
+        assert o.shape == env.observation_space.shape == (len(B.obs_spec(c)[0]),)
+        assert np.allclose(o, np.clip(info["obs_full"] * env.obs_scale, -10, 10))
+        tot = 0
+        for _ in range(env.max_steps):
+            o, r, term, trunc, info = env.step(env.action_space.sample() * 0.05)
+            tot += r
+            if term or trunc:
+                break
+        assert trunc and "episode_stats" in info and np.isfinite(tot)
+        assert env.get_render_state()["qpos"].shape == (1,)
+        naive = B.evaluate(B.NaiveController(c), c, episodes=4)
+        ramp = B.evaluate(B.RampController(c), c, episodes=4)
+        assert ramp["falls"] == 0 and naive["falls"] >= 2 and ramp["score"] > naive["score"], (task, naive, ramp)
+    # the delta action: |a| = 1 changes the command by max_step_rads per tick, capped at max_cmd_rads
+    assert B.command_from_action(c, 1.0, 50.0) == c.bench_rl.max_cmd_rads
+    assert abs(B.command_from_action(c, -0.5, 10.0) - (10.0 - 0.5 * c.bench_rl.max_step_rads)) < 1e-9
+    assert abs(B.action_from_command(c, 30.0, 10.0) - 20.0 / c.bench_rl.max_step_rads) < 1e-9
+    # green target marker sits on the wheel at the target angle
+    c.bench_rl.task = "position"
+    env = B.StepperBenchRLEnv(c)
+    p0, p1 = env.target_marker_pos(0.0), env.target_marker_pos(math.pi)
+    assert np.linalg.norm(p0 - p1) > 0.01 and p0[2] > 0
+
+
+def test_bench_rl_training_and_kit():
+    """PPO training of the bench through the app's training worker; results stay out of the robot's workspace."""
+    import zipfile
+    import bench_rl_env as B
+    import mujoco
+    c = default_config()
+    c.model_type = "stepper_bench"
+    c.workspace_dir = tempfile.mkdtemp()
+    t = c.training
+    t.n_envs, t.vec_env, t.n_steps, t.batch_size, t.n_epochs = 2, "subproc", 512, 256, 3
+    t.total_timesteps, t.eval_every_steps, t.eval_episodes = 8192, 4096, 2
+    tcn = TrainingController()
+    tcn.start(c)
+    msgs, t0 = [], time.time()
+    while time.time() - t0 < 240:
+        msgs += tcn.poll()
+        if not tcn.running and time.time() - t0 > 3:
+            break
+        time.sleep(0.2)
+    msgs += tcn.poll()
+    assert not [m for m in msgs if m["type"] == "error"], [m["trace"] for m in msgs if m["type"] == "error"]
+    evals = [m for m in msgs if m["type"] == "eval"]
+    assert evals and all("error_unit" in m for m in evals)
+    ws = os.path.join(c.workspace_dir, "stepper_bench_rl")
+    best = os.path.join(ws, "best_policy.onnx")
+    assert os.path.isfile(best) and not os.path.isfile(os.path.join(c.workspace_dir, "best_policy.onnx"))
+    runner = PolicyRunner(onnx_path=best)
+    assert runner.snap.obs_names == B.obs_spec(c)[0] and runner.snap.meta["bench_action"] == "delta"
+    ev = B.evaluate(runner, c, episodes=2)
+    assert np.isfinite(ev["score"])
+    # do-it-yourself kit: XML models + env + scripts; the bench XML is a working motor model
+    z = B.build_diy_kit(c, c.workspace_dir)
+    names = zipfile.ZipFile(z).namelist()
+    for f in ("stepper_bench.xml", "validation_rig.xml", "bb8_robot.xml", "bench_rl_env.py", "stepper_bench.py",
+              "config_and_distributions.py", "ppo_minimal.py", "train_sb3.py", "xml_env.py", "README.md",
+              "bench_config.json"):
+        assert "bench_rl_kit/" + f in names, f
+    m = mujoco.MjModel.from_xml_string(zipfile.ZipFile(z).read("bench_rl_kit/stepper_bench.xml").decode())
+    d = mujoco.MjData(m)
+    d.ctrl[0] = 20.0
+    for _ in range(200):
+        mujoco.mj_step(m, d)
+    assert abs(d.sensor("shaft_speed").data[0] - 20.0) < 1.0 and m.nmocap == 1
+
+
+def test_bench_policy_on_virtual_hardware():
+    """Closed loop PC <-> (virtual) Arduino: encoder samples -> controller -> 'V' commands."""
+    import bench_rl_env as B
+    import stepper_bench as SB
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    pf = os.path.join(tempfile.mkdtemp(), "port")
+    proc = subprocess.Popen([sys.executable, os.path.join(root, "tools", "fake_bench_arduino.py"), "--port-file", pf],
+                            stdout=subprocess.DEVNULL)
+    try:
+        t0 = time.time()
+        while not (os.path.exists(pf) and open(pf).read().strip()) and time.time() - t0 < 20:
+            time.sleep(0.1)
+        c = default_config()
+        link = SB.BenchSerial(open(pf).read().strip())
+        run = B.HardwarePolicyRun(link, B.RampController(c), c, seconds=4.0, seed=2)
+        run.start()
+        t0 = time.time()
+        while run.running and time.time() - t0 < 30:
+            time.sleep(0.05)
+        link.close()
+        assert not run.error_text and run.sign == 1.0, run.error_text
+        a = np.array(run.trace)
+        assert a[-1, 0] > 3.5
+        change = np.nonzero(np.diff(a[:, 1]))[0]                 # last sample before each new target + the end
+        before = np.concatenate([change, [len(a) - 1]])
+        assert a[before, 5].min() < 5.0, a[before]                 # the shaft reached a target within 5 deg
+    finally:
+        proc.terminate()
 
 
 if __name__ == "__main__":

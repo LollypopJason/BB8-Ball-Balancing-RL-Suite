@@ -34,7 +34,7 @@ hiddenimports += ["config_and_distributions", "mjcf_generator", "bb8_gym_env", "
                   "classical_controller", "deployment_package", "gui_addons", "plugins", "verification_examples",
                   "stepper_bench", "bench_panel", "serial", "serial.tools.list_ports",
                   "friendly_errors", "render_setup", "arduino_tools", "hardware_widgets", "robot_link",
-                  "robot_panel", "bringup_wizard", "bench_rl_env", "bench_rl_panel",
+                  "robot_panel", "bringup_wizard", "bench_rl_env", "bench_rl_panel", "bench_c_export",
                   "imageio", "imageio.v2", "imageio.plugins.ffmpeg", "imageio.plugins.pillow", "PIL",
                   "psutil", "stable_baselines3.ppo", "stable_baselines3.sac",
                   "stable_baselines3.common.vec_env.subproc_vec_env"]

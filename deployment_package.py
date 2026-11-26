@@ -112,6 +112,18 @@ def build_jetson_package(cfg: AppConfig, out_dir: str, policy_onnx: Optional[str
         f.write(_deploy_readme(cfg, hw, have_policy))
     with open(os.path.join(root, "sim_config_snapshot.json"), "w") as f:
         f.write(cfg.to_json())
+    # trained stepper-bench network (if any) as C for deployment_jetson/bench_jetson
+    try:
+        import bench_c_export as BX
+        from config_and_distributions import task_workspace
+        bc = cfg.copy()
+        bc.model_type = "stepper_bench"
+        bp = os.path.join(task_workspace(bc), "best_policy.onnx")
+        if os.path.isfile(bp):
+            snap_b = BX.load_policy(bp)
+            BX.generate_bench_policy_c(snap_b, BX.cfg_for_snapshot(snap_b, bc), os.path.join(root, "bench_jetson"))
+    except Exception:
+        pass                         # the robot package does not depend on the bench
     import secrets
     with open(os.path.join(root, "agent_token.txt"), "w") as f:
         f.write((agent_token or secrets.token_urlsafe(9)) + "\n")

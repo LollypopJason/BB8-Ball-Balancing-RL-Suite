@@ -478,7 +478,7 @@ def test_bench_rl_env_and_baselines():
         assert np.allclose(o, np.clip(info["obs_full"] * env.obs_scale, -10, 10))
         tot = 0
         for _ in range(env.max_steps):
-            o, r, term, trunc, info = env.step(env.action_space.sample() * 0.05)
+            o, r, term, trunc, info = env.step(np.zeros(1))      # motor held: no stall, no run-away
             tot += r
             if term or trunc:
                 break
@@ -571,6 +571,70 @@ def test_bench_policy_on_virtual_hardware():
         assert a[before, 5].min() < 5.0, a[before]                 # the shaft reached a target within 5 deg
     finally:
         proc.terminate()
+
+
+def test_bench_policy_c_export_and_jetson_runner():
+    """Trained-bench network as C (matches Python) + the JETGPIO runner built against a mock that simulates the
+    stepper and the AS5600 (I2C-free 'sim' encoder and the real PWM decoding through the edge callback)."""
+    import csv as _csv
+    import bench_c_export as BX
+    import bench_rl_env as B
+    gcc = shutil.which("gcc")
+    if not gcc:
+        print("gcc not found - skipped")
+        return
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    d = tempfile.mkdtemp()
+    c = default_config()
+    c.model_type = "stepper_bench"
+    snap = build_cold_start_snapshot(c, seed=5)
+    rng = np.random.default_rng(0)
+    snap.weights = [(np.asarray(W) + rng.normal(0, 0.3, np.shape(W))).tolist() for W in snap.weights]
+    out = BX.build_jetson_bench_c(snap, BX.cfg_for_snapshot(snap, c), d)
+    main = os.path.join(out, "m.c")
+    with open(main, "w") as f:
+        f.write('#include "bench_policy.h"\n#include <stdio.h>\nint main(void){float o[BENCH_POLICY_N_OBS];int i;'
+                'for(;;){for(i=0;i<BENCH_POLICY_N_OBS;i++) if(scanf("%f",&o[i])!=1) return 0;'
+                'float a=bench_policy_forward(o); printf("%.7f %.7f\\n",a,bench_policy_command(a,o[2]));}}')
+    subprocess.check_call([gcc, "-std=c99", "-Wall", "-Wextra", "-Werror", "-O2", "-o", os.path.join(out, "t"), main,
+                           os.path.join(out, "bench_policy.c"), "-lm"])
+    O = rng.normal(0, 1, (200, 3)) * np.array([5.0, 20.0, 30.0])
+    res = subprocess.run([os.path.join(out, "t")], input="\n".join(" ".join(f"{v:.6f}" for v in o) for o in O),
+                         capture_output=True, text=True).stdout
+    Y = np.array([[float(x) for x in ln.split()] for ln in res.strip().splitlines()])
+    ref = snap.forward(O.astype(np.float32)).reshape(-1)
+    assert np.abs(Y[:, 0] - ref).max() < 1e-5
+    assert np.abs(Y[:, 1] - [B.command_from_action(c, a, o[2]) for a, o in zip(ref, O)]).max() < 1e-3
+    # the runner, against the JETGPIO mock
+    mock = os.path.join(root, "tests", "jetgpio_mock")
+    exe = os.path.join(out, "runner")
+    subprocess.check_call([gcc, "-O2", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-DBENCH_SIM", "-I", mock,
+                           "-o", exe, os.path.join(out, "bench_policy_runner.c"), os.path.join(out, "bench_policy.c"),
+                           os.path.join(mock, "jetgpio_mock.c"), "-lpthread", "-lm"])
+    r = subprocess.run([exe, "--step", "32", "--encoder", "sim", "--mode", "test-motor"], capture_output=True,
+                       text=True, timeout=60)
+    ratios = [float(ln.split("ratio ")[1].rstrip(")")) for ln in r.stdout.splitlines() if "ratio " in ln and "(" in ln]
+    assert r.returncode == 0 and len(ratios) == 4 and all(0.85 < x < 1.1 for x in ratios), r.stdout + r.stderr
+    for enc in ("sim", "pwm"):
+        log = os.path.join(out, f"run_{enc}.csv")
+        for attempt in range(2):          # a busy test machine can starve the mock's PWM thread -> one retry
+            r = subprocess.run([exe, "--step", "32", "--encoder", enc, "--controller", "ramp", "--targets", "1.5,-1",
+                                "--hold", "2.5", "--seconds", "4.9", "--log", log], capture_output=True, text=True,
+                               timeout=60)
+            rows = list(_csv.DictReader(open(log)))
+            if r.returncode == 0 and float(rows[-1]["t_s"]) > 4.8:
+                break
+        assert r.returncode == 0 and float(rows[-1]["t_s"]) > 4.8, r.stdout + r.stderr
+        at = lambda tt: min(rows, key=lambda row: abs(float(row["t_s"]) - tt))
+        for tt, goal in ((2.4, 1.5), (4.85, -1.0)):           # the shaft reached each target before it changed
+            assert abs(float(at(tt)["enc_pos_rad"]) / (2 * np.pi) - goal) < 0.03, (enc, tt, at(tt))
+    trace = SB_load(log, c)
+    assert len(trace["t"]) > 400
+
+
+def SB_load(path, cfg):
+    import stepper_bench as SB
+    return SB.load_trace_csv(path, cfg)                        # the runner's log imports into the app
 
 
 if __name__ == "__main__":

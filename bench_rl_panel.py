@@ -66,6 +66,11 @@ class BenchRLGroup(QtWidgets.QGroupBox):
         kit.setToolTip("stepper_bench.xml + the environment + PPO from scratch + Stable-Baselines3 script (.zip)")
         kit.clicked.connect(self.mw.export_bench_kit)
         row.addWidget(kit)
+        jc = QtWidgets.QPushButton("Export for the Jetson (C)…")
+        jc.setToolTip("The trained network as plain C + a JETGPIO program that runs it closed loop on the Jetson Nano "
+                      "(TMC2208 STEP/DIR + AS5600)")
+        jc.clicked.connect(self.mw.export_bench_jetson_c)
+        row.addWidget(jc)
         v.addLayout(row)
         # ---- test
         f = QtWidgets.QFormLayout()

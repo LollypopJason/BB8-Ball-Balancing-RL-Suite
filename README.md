@@ -86,6 +86,7 @@ native Qt widget.
 | `bringup_wizard.py` | Step-by-step hardware bring-up (bench → sensors → motors → first balance) with automatic test runs, PASS/CHECK and saved progress |
 | `arduino_tools.py`, `hardware_widgets.py` | Arduino port detection, sketch upload via `arduino-cli`, wiring diagrams (bench and robot) |
 | `bench_rl_env.py`, `bench_rl_panel.py` | Reinforcement-learning tasks on the stepper bench (turn to target angles / follow speeds without losing steps), baselines, closed-loop run on the real bench; the *Train this bench* section of the Stepper Bench tab |
+| `bench_c_export.py`, `deployment_jetson/bench_jetson/` | Trained bench network as plain C + a JETGPIO program that runs it closed loop on the Jetson Nano (TMC2208 STEP/DIR, AS5600 over I²C or PWM) |
 | `diy_ppo/` | Kit to train your own PPO on the bench: `stepper_bench.xml` (+ rig and robot XML), PPO from scratch, Stable-Baselines3 version, XML-only env |
 | `friendly_errors.py`, `render_setup.py` | Plain-language error messages; software OpenGL fallback for the 3D view |
 | `main_gui.py` | The desktop application (`--self-test` for headless verification, `--fresh` for factory defaults) |
@@ -418,6 +419,11 @@ grid view are used; results go to `workspace/stepper_bench_rl/` and never overwr
   vs. naive on the same random benches) and **Run on the real bench** - the network runs on the PC and drives the
   Arduino closed loop at 100 Hz (`V <rad/s>` commands from the encoder samples; the encoder direction is checked
   first).
+* **On the Jetson Nano** (no Arduino): **Export for the Jetson (C)…** writes the network as plain C
+  (`bench_policy.c/.h`, checked against Python to 1e-6) plus `bench_policy_runner.c`, which drives the TMC2208
+  through JETGPIO (STEP/DIR/EN, software step generator on its own core) and reads the AS5600 over I²C (or its PWM
+  pin) at 100 Hz, with encoder/motor test modes, stall and run-away stops and a log the app can import. See
+  [`deployment_jetson/bench_jetson/README.md`](deployment_jetson/bench_jetson/README.md).
 * **Do it yourself**: *File → Export → Bench RL kit* (or the button in the tab) writes a zip with
   `stepper_bench.xml` (motor + omniwheel with a torque-limited speed actuator and angle/speed/torque sensors), the
   environment, `ppo_minimal.py` (PPO from scratch in ~150 lines of PyTorch), `train_sb3.py` and an XML-only env.
@@ -813,7 +819,9 @@ error mapping; arduino-cli board detection and auto-connect; the robot agent end
 robot (access key, single client, path checks, live telemetry, an interactive test prompt, E-STOP and the
 stop-on-disconnect safety); Python 3.6 compatibility of the robot-side scripts; the stepper-bench RL tasks and
 baselines, a bench training run through the real worker (separate workspace, ONNX with the action metadata), the
-DIY kit (the exported XML is a working motor model) and the trained-policy loop against the virtual Arduino.
+DIY kit (the exported XML is a working motor model) and the trained-policy loop against the virtual Arduino;
+the bench network exported as C (compared with Python) and the Jetson runner compiled against a JETGPIO mock that
+simulates the stepper and the AS5600 PWM output (motor test, closed loop with the I²C-free and the PWM encoder).
 
 ```bash
 python tests/test_arduino_sketch.py

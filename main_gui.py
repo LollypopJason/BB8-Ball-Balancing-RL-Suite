@@ -960,6 +960,7 @@ class MainWindow(QtWidgets.QMainWindow):
                          ("Telemetry (.csv)", self.export_csv), ("Experiment bundle (.zip)", self.export_bundle),
                          ("Jetson deployment package (.zip)", self.export_jetson_package),
                          ("Bench RL kit: XML + env + PPO scripts (.zip)", self.export_bench_kit),
+                         ("Bench policy for the Jetson (C + JETGPIO runner)", self.export_bench_jetson_c),
                          ("Episode video (.mp4 / .gif)", self.export_video), ("Screenshot (.png)", self.screenshot)):
             ex.addAction(A(text, fn))
         m.addSeparator()
@@ -1197,6 +1198,44 @@ class MainWindow(QtWidgets.QMainWindow):
             dlg.close()
             if was_running:
                 self.toggle_sim()
+
+    def export_bench_jetson_c(self):
+        """Trained bench network as plain C + the JETGPIO runner (deployment_jetson/bench_jetson)."""
+        import bench_c_export as BX
+        from rl_onnx_cpp_engine import build_cold_start_snapshot
+        bc = self.cfg.copy()
+        bc.model_type = "stepper_bench"
+        pol = os.path.join(task_workspace(bc), "best_policy.onnx")
+        try:
+            if os.path.isfile(pol):
+                snap = BX.load_policy(pol)
+                what = f"your trained network ({pol})"
+            else:
+                if QtWidgets.QMessageBox.question(
+                        self, "No trained bench network",
+                        "No trained bench network yet. Export with an untrained placeholder network? The runner then "
+                        "only makes sense with --controller ramp (the hand-written baseline).") \
+                        != QtWidgets.QMessageBox.Yes:
+                    return
+                snap = build_cold_start_snapshot(bc)
+                what = "an UNTRAINED placeholder network (use --controller ramp)"
+            ec = BX.cfg_for_snapshot(snap, bc)
+            out = QtWidgets.QFileDialog.getExistingDirectory(self, "Output folder",
+                                                             os.path.join(os.path.abspath(self.cfg.workspace_dir),
+                                                                          "exports"))
+            if not out:
+                return
+            d = BX.build_jetson_bench_c(snap, ec, out)
+        except Exception as e:
+            self.error(e, "exporting the bench policy as C")
+            return
+        self.log(f"Bench policy (C) -> {d}")
+        QtWidgets.QMessageBox.information(
+            self, "Exported for the Jetson",
+            f"{d}\n\nContains {what} as bench_policy.c/.h ({ec.bench_rl.task} task, trained for "
+            f"{ec.bench.microsteps} microsteps), bench_policy_runner.c, Makefile and README.md.\n\nOn the Jetson: "
+            f"make, then sudo ./bench_policy_runner --mode test-encoder, --mode test-motor, and finally the "
+            f"network (see README.md).")
 
     def export_bench_kit(self):
         """Everything to train your own PPO on the stepper bench outside the app (see diy_ppo/README.md)."""

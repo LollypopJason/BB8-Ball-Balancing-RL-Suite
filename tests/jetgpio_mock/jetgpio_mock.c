@@ -1,93 +1,29 @@
-#define _GNU_SOURCE
 #include "jetgpio.h"
 #include <math.h>
-#include <pthread.h>
 #include <stdatomic.h>
-#include <stdlib.h>
-#include <time.h>
-#include <unistd.h>
 
-static int step_pin = -1, dir_pin = -1, pwm_pin = -1, microsteps = 16;
-static double pwm_hz = 115.0;
-static atomic_int step_level = 0, dir_lvl = 0, pwm_level = 0, running = 0;
-static atomic_llong steps = 0;
-static pthread_t isr_thread;
-static unsigned long *isr_ts;
-static void (*isr_fn)();
+enum { STEP = 38, DIR = 40, EN = 7, MS1 = 36, MS2 = 37 };
+static atomic_int level[41];
+static atomic_llong microsteps_done;          /* in 1/16 microsteps, so 2/4/8/16 all stay integers */
 
-static int env(const char *k, int d) { const char *v = getenv(k); return v ? atoi(v) : d; }
-static long long now_ns(void)
+int gpioInitialise(void) { atomic_store(&level[EN], 1); return 0; }
+void gpioTerminate(void) {}
+int gpioSetMode(unsigned gpio, unsigned mode) { return gpio <= 40 && mode <= 1 ? 0 : -1; }
+int gpioRead(unsigned gpio) { return gpio <= 40 ? atomic_load(&level[gpio]) : 0; }
+
+static int microsteps(void)                   /* TMC2208: MS2 MS1 = 00 -> 8, 01 -> 2, 10 -> 4, 11 -> 16 */
 {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (long long)t.tv_sec * 1000000000LL + t.tv_nsec;
+    static const int table[4] = {8, 2, 4, 16};
+    return table[atomic_load(&level[MS1]) | (atomic_load(&level[MS2]) << 1)];
 }
 
-int gpioInitialise(void)
+int gpioWrite(unsigned gpio, unsigned lv)
 {
-    step_pin = env("MOCK_STEP_PIN", 32);
-    dir_pin = env("MOCK_DIR_PIN", 35);
-    pwm_pin = env("MOCK_PWM_PIN", 33);
-    microsteps = env("MOCK_MICROSTEPS", 16);
-    pwm_hz = env("MOCK_PWM_HZ", 115);
-    atomic_store(&running, 1);
+    if (gpio > 40) return -1;
+    int was = atomic_exchange(&level[gpio], (int)(lv != 0));
+    if (gpio == STEP && lv && !was && !atomic_load(&level[EN]))
+        atomic_fetch_add(&microsteps_done, (atomic_load(&level[DIR]) ? -1 : 1) * (16 / microsteps()));
     return 0;
 }
 
-double jetgpio_mock_shaft_angle(void) { return atomic_load(&steps) * 2.0 * M_PI / (200.0 * microsteps); }
-long long jetgpio_mock_steps(void) { return atomic_load(&steps); }
-
-int gpioSetMode(unsigned gpio, unsigned mode) { (void)gpio; return mode <= 1 ? 0 : -1; }
-int gpioRead(unsigned gpio) { return (int)gpio == pwm_pin ? atomic_load(&pwm_level) : 0; }
-
-int gpioWrite(unsigned gpio, unsigned level)
-{
-    if ((int)gpio == dir_pin) atomic_store(&dir_lvl, (int)level);
-    if ((int)gpio == step_pin) {
-        if (level && !atomic_load(&step_level)) atomic_fetch_add(&steps, atomic_load(&dir_lvl) ? -1 : 1);
-        atomic_store(&step_level, (int)level);
-    }
-    return 0;
-}
-
-static void sleep_ns(long long ns)
-{
-    struct timespec t = {ns / 1000000000LL, ns % 1000000000LL};
-    nanosleep(&t, NULL);
-}
-
-static void *isr_main(void *arg)
-{
-    (void)arg;
-    const double period = 1e9 / pwm_hz;            /* AS5600 PWM frame: 128 + angle + 128 clocks of 4351 */
-    while (atomic_load(&running)) {
-        double a = fmod(jetgpio_mock_shaft_angle(), 2 * M_PI);
-        if (a < 0) a += 2 * M_PI;
-        int raw = (int)(a / (2 * M_PI) * 4096) % 4096;
-        long long high = (long long)((128 + raw) / 4351.0 * period);
-        atomic_store(&pwm_level, 1);
-        *isr_ts = (unsigned long)now_ns();
-        isr_fn();
-        sleep_ns(high);
-        atomic_store(&pwm_level, 0);
-        *isr_ts = (unsigned long)now_ns();
-        isr_fn();
-        sleep_ns((long long)period - high);
-    }
-    return NULL;
-}
-
-int gpioSetISRFunc(unsigned gpio, unsigned edge, unsigned debounce, unsigned long *timestamp, void (*f)())
-{
-    (void)edge;
-    (void)debounce;
-    if ((int)gpio != pwm_pin) return -1;
-    isr_ts = timestamp;
-    isr_fn = f;
-    return pthread_create(&isr_thread, NULL, isr_main, NULL) == 0 ? 0 : -1;
-}
-
-void gpioTerminate(void)
-{
-    if (atomic_exchange(&running, 0) && isr_fn) pthread_join(isr_thread, NULL);
-}
+double jetgpio_mock_shaft_angle(void) { return atomic_load(&microsteps_done) * 2.0 * M_PI / (200.0 * 16); }

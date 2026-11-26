@@ -1234,8 +1234,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self, "Exported for the Jetson",
             f"{d}\n\nContains {what} as bench_policy.c/.h ({ec.bench_rl.task} task, trained for "
             f"{ec.bench.microsteps} microsteps), bench_policy_runner.c, Makefile and README.md.\n\nOn the Jetson: "
-            f"make, then sudo ./bench_policy_runner --mode test-encoder, --mode test-motor, and finally the "
-            f"network (see README.md).")
+            f"make, then sudo ./bench_policy_runner --mode test-encoder, sudo ./bench_policy_runner --mode "
+            f"test-motor, and sudo ./bench_policy_runner (see README.md).")
 
     def export_bench_kit(self):
         """Everything to train your own PPO on the stepper bench outside the app (see diy_ppo/README.md)."""

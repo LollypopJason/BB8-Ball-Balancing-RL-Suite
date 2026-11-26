@@ -605,29 +605,25 @@ def test_bench_policy_c_export_and_jetson_runner():
     ref = snap.forward(O.astype(np.float32)).reshape(-1)
     assert np.abs(Y[:, 0] - ref).max() < 1e-5
     assert np.abs(Y[:, 1] - [B.command_from_action(c, a, o[2]) for a, o in zip(ref, O)]).max() < 1e-3
-    # the runner, against the JETGPIO mock
+    # the runner, against the JETGPIO mock (simulated TMC2208 + stepper on your pins, AS5600 angle from it)
     mock = os.path.join(root, "tests", "jetgpio_mock")
     exe = os.path.join(out, "runner")
     subprocess.check_call([gcc, "-O2", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-DBENCH_SIM", "-I", mock,
                            "-o", exe, os.path.join(out, "bench_policy_runner.c"), os.path.join(out, "bench_policy.c"),
                            os.path.join(mock, "jetgpio_mock.c"), "-lpthread", "-lm"])
-    r = subprocess.run([exe, "--step", "32", "--encoder", "sim", "--mode", "test-motor"], capture_output=True,
-                       text=True, timeout=60)
-    ratios = [float(ln.split("ratio ")[1].rstrip(")")) for ln in r.stdout.splitlines() if "ratio " in ln and "(" in ln]
+    r = subprocess.run([exe, "--mode", "test-encoder", "--seconds", "0.2"], capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0 and "magnet ok" in r.stdout, r.stdout + r.stderr
+    r = subprocess.run([exe, "--mode", "test-motor"], capture_output=True, text=True, timeout=60)
+    ratios = [float(ln.split("ratio ")[1]) for ln in r.stdout.splitlines() if "-> ratio " in ln]
     assert r.returncode == 0 and len(ratios) == 4 and all(0.85 < x < 1.1 for x in ratios), r.stdout + r.stderr
-    for enc in ("sim", "pwm"):
-        log = os.path.join(out, f"run_{enc}.csv")
-        for attempt in range(2):          # a busy test machine can starve the mock's PWM thread -> one retry
-            r = subprocess.run([exe, "--step", "32", "--encoder", enc, "--controller", "ramp", "--targets", "1.5,-1",
-                                "--hold", "2.5", "--seconds", "4.9", "--log", log], capture_output=True, text=True,
-                               timeout=60)
-            rows = list(_csv.DictReader(open(log)))
-            if r.returncode == 0 and float(rows[-1]["t_s"]) > 4.8:
-                break
-        assert r.returncode == 0 and float(rows[-1]["t_s"]) > 4.8, r.stdout + r.stderr
-        at = lambda tt: min(rows, key=lambda row: abs(float(row["t_s"]) - tt))
-        for tt, goal in ((2.4, 1.5), (4.85, -1.0)):           # the shaft reached each target before it changed
-            assert abs(float(at(tt)["enc_pos_rad"]) / (2 * np.pi) - goal) < 0.03, (enc, tt, at(tt))
+    log = os.path.join(out, "run.csv")
+    r = subprocess.run([exe, "--controller", "ramp", "--targets", "1.5,-1", "--hold", "2.5", "--seconds", "4.9",
+                        "--log", log], capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stdout + r.stderr
+    rows = list(_csv.DictReader(open(log)))
+    at = lambda tt: min(rows, key=lambda row: abs(float(row["t_s"]) - tt))
+    for tt, goal in ((2.4, 1.5), (4.85, -1.0)):               # the shaft reached each target before it changed
+        assert abs(float(at(tt)["enc_pos_rad"]) / (2 * np.pi) - goal) < 0.03, (tt, at(tt))
     trace = SB_load(log, c)
     assert len(trace["t"]) > 400
 

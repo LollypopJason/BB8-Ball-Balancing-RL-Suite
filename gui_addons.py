@@ -42,6 +42,10 @@ TOOLTIPS: Dict[str, str] = {
     "RobotGeometryConfig.head_mass_kg": "Total head mass incl. motors, wheels, Jetson, battery (geometry/inertia).",
     "RobotGeometryConfig.head_cog_height_m": "Height of the head's centre of gravity above the TOP of the ball. "
                                              "The most important balancing parameter - measure it (Tools -> verification).",
+    "RobotGeometryConfig.head_cog_offset_x_m": "Nominal forward/back (+X = front/eye side) offset of the head unit's "
+                                               "centre of mass relative to the vertical axis of the ball [m].",
+    "RobotGeometryConfig.head_cog_offset_y_m": "Nominal left/right (+Y = left) offset of the head unit's "
+                                               "centre of mass relative to the vertical axis of the ball [m].",
     "RobotGeometryConfig.head_radius_m": "Visual head dome radius.",
     "RobotGeometryConfig.imu_height_m": "Height of the Arduino IMU above the ball top (affects measured acceleration).",
     "RobotGeometryConfig.stepper_holding_torque_nm": "Datasheet holding torque (JK42HS40-1704-83AF: 0.41 N*m).",
@@ -63,6 +67,7 @@ TOOLTIPS: Dict[str, str] = {
     "TerrainConfig.bumps_stairs": "Cable-like bumps and small steps.",
     "TerrainConfig.arena_half_size_m": "Half the side length of the arena.",
     "TerrainConfig.rough_amplitude_m": "Peak-to-peak height of the rough floor.",
+    "TerrainConfig.ground_tilt_deg": "Random floor slope angle per episode (0 = perfectly flat ground).",
     "TerrainConfig.ramp_slope_deg": "Slope of the ramps.",
     "TerrainConfig.bump_height_m": "Height of the speed bumps.",
     "TerrainConfig.stair_step_m": "Height of one stair step.",
@@ -214,6 +219,11 @@ class Overlays:
             _add_geom(scn, mujoco.mjtGeom.mjGEOM_SPHERE, [0.018, 0, 0], com, np.eye(3), (1, 1, 0.1, 1))
             _add_connector(scn, mujoco.mjtGeom.mjGEOM_LINE, 2, com, [com[0], com[1], 0.002], (1, 1, 0.1, 0.9))
             _add_connector(scn, mujoco.mjtGeom.mjGEOM_LINE, 2, ball_c, head_c, (1, 0.1, 0.9, 0.8))
+            # vertical reference axis through ball centre + horizontal offset segment to head CoG
+            axis_top = np.array([ball_c[0], ball_c[1], float(head_c[2])])
+            _add_connector(scn, mujoco.mjtGeom.mjGEOM_LINE, 2, ball_c, axis_top, (0.3, 0.85, 1.0, 0.7))
+            if float(np.linalg.norm(head_c[:2] - ball_c[:2])) > 0.002:
+                _add_connector(scn, mujoco.mjtGeom.mjGEOM_CAPSULE, 0.005, axis_top, head_c, (1.0, 0.55, 0.1, 0.95))
         if f.get("velocity"):
             v = data.qvel[env.ball_dadr:env.ball_dadr + 3].copy()
             v[2] = 0

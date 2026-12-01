@@ -459,6 +459,8 @@ def generate_bb8_xml(cfg: AppConfig, structural: Optional[StructuralSample] = No
     rh, hh = 0.75 * Rh, 0.14
     ih = (head_body_mass * (3 * rh ** 2 + hh ** 2) / 12, head_body_mass * (3 * rh ** 2 + hh ** 2) / 12,
           head_body_mass * rh ** 2 / 2)
+    cog_x = rc.head_cog_offset_x_m
+    cog_y = rc.head_cog_offset_y_m
     cog_z = R + rc.head_cog_height_m
 
     # --- wheel bodies --------------------------------------------------------
@@ -555,9 +557,9 @@ def generate_bb8_xml(cfg: AppConfig, structural: Optional[StructuralSample] = No
                   else '<joint name="head_ball_joint" type="ball" damping="0.0002"/>')
     head_inner = f"""
         {head_joint}
-        <inertial pos="0 0 {cog_z:.5f}" mass="{head_body_mass:.4f}" diaginertia="{_v(ih)}"/>
+        <inertial pos="{cog_x:.5f} {cog_y:.5f} {cog_z:.5f}" mass="{head_body_mass:.4f}" diaginertia="{_v(ih)}"/>
         <site name="imu" pos="0 0 {R + rc.imu_height_m:.5f}" size="0.012" rgba="0.1 0.8 0.2 1" group="2"/>
-        <site name="head_cog" pos="0 0 {cog_z:.5f}" size="0.01" rgba="1 0 1 1" group="3"/>
+        <site name="head_cog" pos="{cog_x:.5f} {cog_y:.5f} {cog_z:.5f}" size="0.01" rgba="1 0 1 1" group="3"/>
         <geom name="head_plate" type="cylinder" size="{Rh * 0.97:.4f} 0.005" pos="0 0 {plate_z:.4f}" material="bb8_dark" {HEAD_CT} mass="0"/>
         <geom name="head_collar" type="cylinder" size="{Rh:.4f} {collar_h / 2:.4f}" pos="0 0 {plate_z + collar_h / 2:.4f}" material="head_mat" {HEAD_CT} mass="0"/>
         <geom name="head_rim" type="cylinder" size="{Rh * 1.02:.4f} 0.004" pos="0 0 {plate_z + 0.004:.4f}" material="bb8_silver" {VIS} mass="0"/>

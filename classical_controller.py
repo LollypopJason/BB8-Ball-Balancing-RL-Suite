@@ -82,6 +82,8 @@ class ControllerParams:
     gyro_feedforward: bool = True   # add measured head rotation so the ball follows v_cmd exactly
     hold_position: bool = True      # integrate odometry to hold the start point when no target is set
     memoryless_lead_s: float = 0.0  # >0: v_cmd = v_measured + a*lead (stateless -> exactly learnable by an MLP)
+    tilt_offset_x: float = 0.0      # equilibrium pitch [rad] for offset head CoM along +X
+    tilt_offset_y: float = 0.0      # equilibrium (-roll) [rad] for offset head CoM along +Y
 
     def resolved(self) -> "ControllerParams":
         out = ControllerParams(**asdict(self))
@@ -143,7 +145,7 @@ class ClassicalBalanceController:
         n = np.linalg.norm(err)
         if n > p.pos_err_max:
             err *= p.pos_err_max / n
-        tilt = np.array([pitch, -roll])                   # axis x <- pitch, axis y <- -roll
+        tilt = np.array([pitch - p.tilt_offset_x, -roll - p.tilt_offset_y])  # axis x <- pitch, axis y <- -roll
         rate = np.array([gyro[1], -gyro[0]])
         self.integ = np.clip(self.integ + err * self.dt, -p.int_max, p.int_max)
         a = p.k_tilt * tilt + p.k_rate * rate + p.k_vel * v + p.k_pos * err + p.k_int * self.integ
@@ -181,10 +183,17 @@ class ClassicalBalanceController:
 
 
 def controller_from_config(cfg, params: Optional[ControllerParams] = None) -> ClassicalBalanceController:
-    """Build from an AppConfig (simulator side)."""
+    """Build from an AppConfig (simulator side), automatically compensating for nominal head CoM offset."""
     rc = cfg.robot
+    p = ControllerParams(**asdict(params)) if params is not None else ControllerParams()
+    dx = float(getattr(rc, "head_cog_offset_x_m", 0.0))
+    dy = float(getattr(rc, "head_cog_offset_y_m", 0.0))
+    if (dx != 0.0 or dy != 0.0) and p.tilt_offset_x == 0.0 and p.tilt_offset_y == 0.0:
+        l = max(rc.ball_radius_m + rc.head_cog_height_m, 1e-4)
+        p.tilt_offset_x = -math.atan2(dx, l)
+        p.tilt_offset_y = -math.atan2(dy, l)
     return ClassicalBalanceController(rc.ball_radius_m, rc.wheel_radius_m, rc.zenith_angle_deg, rc.wheel_azimuths_deg,
-                                      rc.stepper_max_speed_rads, rc.frame_skip * rc.sim_timestep_s, params)
+                                      rc.stepper_max_speed_rads, rc.frame_skip * rc.sim_timestep_s, p)
 
 
 
@@ -242,6 +251,7 @@ const float kR = {f(ctrl.R)}, kDt = {f(ctrl.dt)}, kMaxW = {f(ctrl.max_w)};
 const float kTilt = {f(p.k_tilt)}, kRate = {f(p.k_rate)}, kVel = {f(p.k_vel)}, kPos = {f(p.k_pos)};
 const float kVmax = {f(p.v_max)}, kAmax = {f(p.a_max)}, kPosErrMax = {f(p.pos_err_max)}, kYaw = {f(p.k_yaw)};
 const float kInt = {f(p.k_int)}, kIntMax = {f(p.int_max)};
+const float kTiltOffX = {f(p.tilt_offset_x)}, kTiltOffY = {f(p.tilt_offset_y)};
 const bool kGyroFF = {str(p.gyro_feedforward).lower()}, kHold = {str(p.hold_position).lower()};
 float g_v[2] = {{0, 0}}, g_pos[2] = {{0, 0}}, g_int[2] = {{0, 0}}, g_yaw0 = 0.f; bool g_init = false;
 inline float clampf(float x, float lo, float hi) {{ return x < lo ? lo : (x > hi ? hi : x); }}
@@ -264,8 +274,8 @@ void policy_forward(const float* o, float* out) {{
     if (n > kPosErrMax) {{ ex *= kPosErrMax / n; ey *= kPosErrMax / n; }}
     g_int[0] = clampf(g_int[0] + ex * kDt, -kIntMax, kIntMax);
     g_int[1] = clampf(g_int[1] + ey * kDt, -kIntMax, kIntMax);
-    const float ax = clampf(kTilt * pitch + kRate * gy + kVel * vx + kPos * ex + kInt * g_int[0], -kAmax, kAmax);
-    const float ay = clampf(-kTilt * roll - kRate * gx + kVel * vy + kPos * ey + kInt * g_int[1], -kAmax, kAmax);
+    const float ax = clampf(kTilt * (pitch - kTiltOffX) + kRate * gy + kVel * vx + kPos * ex + kInt * g_int[0], -kAmax, kAmax);
+    const float ay = clampf(kTilt * (-roll - kTiltOffY) - kRate * gx + kVel * vy + kPos * ey + kInt * g_int[1], -kAmax, kAmax);
     g_v[0] = clampf(g_v[0] + ax * kDt, -kVmax, kVmax);
     g_v[1] = clampf(g_v[1] + ay * kDt, -kVmax, kVmax);
     float w[3] = {{kGyroFF ? gx : 0.f, kGyroFF ? gy : 0.f, kYaw > 0.f ? gz - kYaw * yaw : 0.f}};

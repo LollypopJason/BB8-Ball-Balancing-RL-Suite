@@ -184,6 +184,8 @@ class RobotGeometryConfig:
     head_mass_kg: float = 2.2
     head_radius_m: float = 0.15              # head dome radius (30 cm head, BB-8 proportions)
     head_cog_height_m: float = 0.085         # CoG height above the top of the ball
+    head_cog_offset_x_m: float = 0.0         # nominal head CoM offset along +X (forward) [m]
+    head_cog_offset_y_m: float = 0.0         # nominal head CoM offset along +Y (left) [m]
     imu_height_m: float = 0.06               # IMU site height above top of the ball
     stepper_holding_torque_nm: float = STEPPER_HOLDING_TORQUE_NM
     stepper_rotor_inertia: float = STEPPER_ROTOR_INERTIA_KGM2
@@ -199,6 +201,17 @@ class RobotGeometryConfig:
     @property
     def wheel_radius_m(self) -> float:
         return 0.5 * self.wheel_diameter_m
+
+    @property
+    def head_cog_offset_radius_m(self) -> float:
+        return math.hypot(self.head_cog_offset_x_m, self.head_cog_offset_y_m)
+
+    def head_cog_equilibrium_tilt_rad(self) -> tuple:
+        """Static equilibrium (pitch_eq, roll_eq) [rad] so the offset head CoM sits above the ball centre."""
+        l = max(self.ball_radius_m + self.head_cog_height_m, 1e-4)
+        pitch_eq = -math.atan2(self.head_cog_offset_x_m, l)
+        roll_eq = math.atan2(self.head_cog_offset_y_m, l)
+        return pitch_eq, roll_eq
 
     @property
     def sim_timestep_s(self) -> float:
@@ -294,6 +307,7 @@ class TerrainConfig:
     ramp_slope_deg: float = 6.0
     bump_height_m: float = 0.012
     stair_step_m: float = 0.012
+    ground_tilt_deg: DP = _c(0.0, "deg", 0.0, 20.0)   # random floor slope per episode (ground flatness)
     layout_seed: int = 7
 
 
@@ -642,6 +656,93 @@ def apply_ideal_preset(cfg: AppConfig) -> AppConfig:
         v = dp.nominal()
         dp.mode, dp.value = "constant", v
     out.terrain.off_ideal_nominal = True
+    out.terrain.rough_heightfield = False
+    out.terrain.variable_grip = False
+    out.terrain.ramps = False
+    out.terrain.bumps_stairs = False
+    out.terrain.ground_tilt_deg = DP.const(0.0, "deg", 0.0, 20.0)
+    out.disturbance.enabled = False
+    return out
+
+
+ROBUSTNESS_PRESETS = ("ideal", "mild", "real_world", "aggressive")
+
+
+def apply_robustness_preset(cfg: AppConfig, preset: str) -> AppConfig:
+    """Return a copy of ``cfg`` configured for a named robustness tier.
+
+    Preserves structural robot geometry (including nominal head CoM offset) and
+    adjusts domain randomisation, ground flatness, head CoM uncertainty, and pushes.
+    """
+    p = preset.lower().strip()
+    if p == "ideal":
+        return apply_ideal_preset(cfg)
+    out = cfg.copy()
+    r = out.randomization
+    t = out.terrain
+    d = out.disturbance
+    t.off_ideal_nominal = False
+    if p == "mild":
+        r.ball.mass_kg = DP.uniform(2.2, 2.8, "kg", 0.05, 20)
+        r.ball.sliding_grip = DP.uniform(0.8, 1.05, "mu", 0.05, 3)
+        r.ball.non_sphericity = DP.const(0.0, "frac", 0.0, 0.1)
+        r.ball.dent_depth_m = DP.const(0.0, "m", 0.0, 0.02)
+        r.ball.com_offset_m = DP.uniform(0.0, 0.003, "m", 0.0, 0.03)
+        r.head.mass_kg = DP.uniform(max(0.2, out.robot.head_mass_kg * 0.92), out.robot.head_mass_kg * 1.08, "kg", 0.2, 20)
+        r.head.cog_dx_m = DP.normal(0.0, 0.004, "m", -0.05, 0.05)
+        r.head.cog_dy_m = DP.normal(0.0, 0.004, "m", -0.05, 0.05)
+        r.head.cog_dz_m = DP.normal(0.0, 0.005, "m", -0.08, 0.08)
+        r.actuators.voltage_torque_scale = DP.uniform(0.90, 1.0, "x", 0.1, 1.5)
+        r.actuators.deadband_rads = DP.uniform(0.0, 0.05, "rad/s", 0.0, 2.0)
+        r.actuators.latency_steps = DP.const(1.0, "ctrl steps", 0, 10)
+        t.ground_tilt_deg = DP.uniform(0.0, 2.0, "deg", 0.0, 20.0)
+        t.rough_heightfield = False
+        t.variable_grip = False
+        d.enabled = False
+    elif p == "real_world":
+        r.ball.mass_kg = DP.uniform(2.0, 3.0, "kg", 0.05, 20)
+        r.ball.sliding_grip = DP.uniform(0.65, 1.15, "mu", 0.05, 3)
+        r.ball.non_sphericity = DP.uniform(0.0, 0.008, "frac", 0.0, 0.1)
+        r.ball.dent_depth_m = DP.uniform(0.0, 0.002, "m", 0.0, 0.02)
+        r.ball.com_offset_m = DP.uniform(0.0, 0.008, "m", 0.0, 0.03)
+        r.head.mass_kg = DP.uniform(max(0.2, out.robot.head_mass_kg * 0.85), out.robot.head_mass_kg * 1.15, "kg", 0.2, 20)
+        r.head.cog_dx_m = DP.normal(0.0, 0.010, "m", -0.05, 0.05)
+        r.head.cog_dy_m = DP.normal(0.0, 0.010, "m", -0.05, 0.05)
+        r.head.cog_dz_m = DP.normal(0.0, 0.010, "m", -0.08, 0.08)
+        r.actuators.voltage_torque_scale = DP.uniform(0.80, 1.05, "x", 0.1, 1.5)
+        r.actuators.deadband_rads = DP.uniform(0.0, 0.10, "rad/s", 0.0, 2.0)
+        r.actuators.latency_steps = DP.uniform(0.0, 2.0, "ctrl steps", 0, 10)
+        r.imu.orient_noise_std_rad = DP.uniform(0.002, 0.008, "rad", 0, 0.2)
+        r.imu.gyro_noise_std_rads = DP.uniform(0.005, 0.025, "rad/s", 0, 1)
+        t.ground_tilt_deg = DP.uniform(0.0, 4.0, "deg", 0.0, 20.0)
+        t.rough_heightfield = True
+        t.rough_amplitude_m = 0.008
+        t.variable_grip = True
+        d.enabled = True
+        d.magnitude_n = DP.uniform(1.5, 5.0, "N", 0.0, 500)
+        d.interval_s = DP.uniform(3.0, 6.0, "s", 0.05, 600)
+    elif p == "aggressive":
+        r.ball.mass_kg = DP.uniform(1.7, 3.4, "kg", 0.05, 20)
+        r.ball.sliding_grip = DP.uniform(0.50, 1.25, "mu", 0.05, 3)
+        r.ball.non_sphericity = DP.uniform(0.0, 0.015, "frac", 0.0, 0.1)
+        r.ball.dent_depth_m = DP.uniform(0.0, 0.004, "m", 0.0, 0.02)
+        r.ball.com_offset_m = DP.uniform(0.0, 0.015, "m", 0.0, 0.03)
+        r.head.mass_kg = DP.uniform(max(0.2, out.robot.head_mass_kg * 0.78), out.robot.head_mass_kg * 1.25, "kg", 0.2, 20)
+        r.head.cog_dx_m = DP.normal(0.0, 0.018, "m", -0.05, 0.05)
+        r.head.cog_dy_m = DP.normal(0.0, 0.018, "m", -0.05, 0.05)
+        r.head.cog_dz_m = DP.normal(0.0, 0.015, "m", -0.08, 0.08)
+        r.actuators.voltage_torque_scale = DP.uniform(0.72, 1.08, "x", 0.1, 1.5)
+        r.actuators.deadband_rads = DP.uniform(0.0, 0.16, "rad/s", 0.0, 2.0)
+        r.actuators.latency_steps = DP.uniform(0.0, 3.0, "ctrl steps", 0, 10)
+        r.imu.orient_noise_std_rad = DP.uniform(0.004, 0.014, "rad", 0, 0.2)
+        r.imu.gyro_noise_std_rads = DP.uniform(0.01, 0.04, "rad/s", 0, 1)
+        t.ground_tilt_deg = DP.uniform(0.0, 7.0, "deg", 0.0, 20.0)
+        t.rough_heightfield = True
+        t.rough_amplitude_m = 0.014
+        t.variable_grip = True
+        d.enabled = True
+        d.magnitude_n = DP.uniform(3.0, 10.0, "N", 0.0, 500)
+        d.interval_s = DP.uniform(2.0, 4.5, "s", 0.05, 600)
     return out
 
 
@@ -662,7 +763,7 @@ def task_workspace(cfg: AppConfig) -> str:
 
 def ensure_workspace(cfg: AppConfig, task: bool = False) -> str:
     ws = task_workspace(cfg) if task else os.path.abspath(cfg.workspace_dir)
-    for sub in ("", "checkpoints", "sessions", "exports", "telemetry"):
+    for sub in ("", "checkpoints", "sessions", "exports", "telemetry", "wizard_sessions"):
         os.makedirs(os.path.join(ws, sub), exist_ok=True)
     return ws
 
@@ -699,59 +800,94 @@ def create_experiment_bundle(out_dir: str, cfg: AppConfig, files: Dict[str, Opti
 # ============================================================================
 THEMES: Dict[str, Dict[str, str]] = {
     "dark": {
-        "bg": "#14171c", "panel": "#1c2028", "panel2": "#232833", "border": "#323946",
-        "text": "#d9dee7", "muted": "#8b95a7", "accent": "#ff8a1f", "accent2": "#2fa4ff",
-        "danger": "#e5484d", "ok": "#3ccf7e", "plot_bg": "#101318", "plot_fg": "#aab3c2",
+        "bg": "#111419", "panel": "#181d25", "panel2": "#202632", "hover": "#283040", "border": "#2e3748",
+        "text": "#e2e7f0", "muted": "#8b97ab", "accent": "#ff8a1f", "accent2": "#35a7ff",
+        "danger": "#e5484d", "ok": "#3ccf7e", "plot_bg": "#0e1116", "plot_fg": "#aab3c2",
     },
     "light": {
-        "bg": "#f3f4f6", "panel": "#ffffff", "panel2": "#eceef2", "border": "#c9ced8",
-        "text": "#1d2330", "muted": "#5d6778", "accent": "#d96800", "accent2": "#0b6bcb",
+        "bg": "#f2f4f8", "panel": "#ffffff", "panel2": "#eaedf3", "hover": "#dfe5ef", "border": "#cbd2de",
+        "text": "#1a2232", "muted": "#5a667a", "accent": "#d96800", "accent2": "#0b6bcb",
         "danger": "#c62828", "ok": "#1b8a4b", "plot_bg": "#ffffff", "plot_fg": "#333a46",
     },
 }
-PLOT_PENS = ["#ff8a1f", "#2fa4ff", "#3ccf7e", "#e5484d", "#b07cff", "#f5d142", "#38d9d9", "#ff5fa2"]
+PLOT_PENS = ["#ff8a1f", "#35a7ff", "#3ccf7e", "#e5484d", "#b07cff", "#f5d142", "#38d9d9", "#ff5fa2"]
 
 
 def make_stylesheet(theme: str = "dark") -> str:
     t = THEMES.get(theme, THEMES["dark"])
     return f"""
     QWidget {{ background-color: {t['bg']}; color: {t['text']}; font-size: 12px; }}
-    QMainWindow::separator {{ background: {t['border']}; width: 3px; height: 3px; }}
+    QMainWindow::separator {{ background: {t['border']}; width: 2px; height: 2px; }}
+    QMenuBar {{ background: {t['panel']}; border-bottom: 1px solid {t['border']}; padding: 2px 4px; }}
+    QMenuBar::item {{ padding: 4px 8px; border-radius: 4px; }}
+    QMenuBar::item:selected {{ background: {t['hover']}; }}
+    QMenu {{ background: {t['panel']}; border: 1px solid {t['border']}; padding: 4px; }}
+    QMenu::item {{ padding: 5px 22px 5px 12px; border-radius: 4px; }}
+    QMenu::item:selected {{ background: {t['accent2']}; color: white; }}
     QDockWidget {{ titlebar-close-icon: none; }}
-    QDockWidget::title {{ background: {t['panel2']}; padding: 4px; font-weight: 600; }}
-    QToolBar {{ background: {t['panel']}; border-bottom: 1px solid {t['border']}; spacing: 6px; padding: 3px; }}
-    QToolButton {{ padding: 3px 8px; border-radius: 4px; }}
+    QDockWidget::title {{ background: {t['panel2']}; padding: 6px 8px; font-weight: 600;
+                          border-bottom: 1px solid {t['border']}; }}
+    QToolBar {{ background: {t['panel']}; border-bottom: 1px solid {t['border']}; spacing: 6px; padding: 4px 6px; }}
+    QToolButton {{ padding: 4px 9px; border-radius: 5px; border: 1px solid transparent; }}
     QToolButton:checked {{ background: {t['accent2']}; color: white; font-weight: 600; }}
-    QToolButton:hover {{ border: 1px solid {t['accent2']}; }}
-    QStatusBar {{ background: {t['panel']}; color: {t['muted']}; }}
-    QGroupBox {{ border: 1px solid {t['border']}; border-radius: 6px; margin-top: 10px; padding: 6px;
+    QToolButton:hover {{ background: {t['hover']}; border: 1px solid {t['accent2']}; }}
+    QStatusBar {{ background: {t['panel']}; color: {t['muted']}; border-top: 1px solid {t['border']}; }}
+    QGroupBox {{ border: 1px solid {t['border']}; border-radius: 8px; margin-top: 12px; padding: 10px 8px 8px 8px;
                  background: {t['panel']}; }}
-    QGroupBox::title {{ subcontrol-origin: margin; left: 8px; padding: 0 4px; color: {t['accent']};
-                        font-weight: 600; }}
-    QPushButton {{ background: {t['panel2']}; border: 1px solid {t['border']}; border-radius: 5px;
-                   padding: 4px 10px; }}
-    QPushButton:hover {{ border-color: {t['accent2']}; }}
-    QPushButton:pressed, QPushButton:checked {{ background: {t['accent2']}; color: white; }}
+    QGroupBox::title {{ subcontrol-origin: margin; left: 10px; padding: 0 6px; color: {t['accent']};
+                        font-weight: 600; background: {t['panel']}; }}
+    QPushButton {{ background: {t['panel2']}; border: 1px solid {t['border']}; border-radius: 6px;
+                   padding: 5px 11px; }}
+    QPushButton:hover {{ background: {t['hover']}; border-color: {t['accent2']}; }}
+    QPushButton:pressed, QPushButton:checked {{ background: {t['accent2']}; color: white; border-color: {t['accent2']}; }}
+    QPushButton:disabled {{ opacity: 0.45; color: {t['muted']}; }}
     QPushButton#danger {{ background: {t['danger']}; color: white; font-weight: 700; border: none; }}
-    QPushButton#accent {{ background: {t['accent']}; color: black; font-weight: 700; border: none; }}
+    QPushButton#danger:hover {{ background: #f0595e; }}
+    QPushButton#accent {{ background: {t['accent']}; color: #111419; font-weight: 700; border: none; }}
+    QPushButton#accent:hover {{ background: #ff9c40; }}
+    QPushButton#primary {{ background: {t['accent2']}; color: white; font-weight: 600; border: none; }}
+    QPushButton#primary:hover {{ background: #4cb4ff; }}
+    QPushButton#success {{ background: {t['ok']}; color: #0e1612; font-weight: 700; border: none; }}
+    QPushButton#pill {{ background: {t['panel2']}; border: 1px solid {t['border']}; border-radius: 11px;
+                        padding: 2px 9px; font-size: 11px; }}
+    QPushButton#pill:checked {{ background: {t['accent2']}; color: white; border-color: {t['accent2']}; }}
     QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox, QPlainTextEdit, QTextEdit {{
-        background: {t['panel2']}; border: 1px solid {t['border']}; border-radius: 4px; padding: 2px 4px;
+        background: {t['panel2']}; border: 1px solid {t['border']}; border-radius: 5px; padding: 3px 6px;
         selection-background-color: {t['accent2']}; }}
-    QComboBox QAbstractItemView {{ background: {t['panel2']}; selection-background-color: {t['accent2']}; }}
-    QTabWidget::pane {{ border: 1px solid {t['border']}; }}
-    QTabBar::tab {{ background: {t['panel2']}; padding: 5px 9px; border: 1px solid {t['border']};
-                    border-bottom: none; }}
-    QTabBar::tab:selected {{ background: {t['panel']}; color: {t['accent']}; }}
+    QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus {{
+        border: 1px solid {t['accent2']}; }}
+    QComboBox QAbstractItemView {{ background: {t['panel2']}; border: 1px solid {t['border']};
+                                   selection-background-color: {t['accent2']}; }}
+    QTabWidget::pane {{ border: 1px solid {t['border']}; border-radius: 4px; background: {t['bg']}; }}
+    QTabBar::tab {{ background: {t['panel2']}; padding: 6px 11px; border: 1px solid {t['border']};
+                    border-bottom: none; border-top-left-radius: 5px; border-top-right-radius: 5px;
+                    margin-right: 2px; color: {t['muted']}; }}
+    QTabBar::tab:hover {{ color: {t['text']}; background: {t['hover']}; }}
+    QTabBar::tab:selected {{ background: {t['panel']}; color: {t['accent']}; font-weight: 600; }}
     QTreeWidget, QTableWidget, QListWidget {{ background: {t['panel']}; border: 1px solid {t['border']};
-                    alternate-background-color: {t['panel2']}; }}
-    QHeaderView::section {{ background: {t['panel2']}; border: none; padding: 3px; }}
-    QSlider::groove:horizontal {{ height: 6px; background: {t['panel2']}; border-radius: 3px; }}
+                    border-radius: 5px; alternate-background-color: {t['panel2']}; }}
+    QListWidget::item {{ padding: 5px 7px; border-radius: 4px; }}
+    QListWidget::item:selected {{ background: {t['accent2']}; color: white; }}
+    QHeaderView::section {{ background: {t['panel2']}; border: none; padding: 5px; font-weight: 600; }}
+    QSlider::groove:horizontal {{ height: 6px; background: {t['panel2']}; border-radius: 3px;
+                                  border: 1px solid {t['border']}; }}
+    QSlider::sub-page:horizontal {{ background: {t['accent2']}; border-radius: 3px; }}
     QSlider::handle:horizontal {{ background: {t['accent']}; width: 14px; margin: -5px 0; border-radius: 7px; }}
-    QProgressBar {{ border: 1px solid {t['border']}; border-radius: 4px; text-align: center; }}
-    QProgressBar::chunk {{ background: {t['accent2']}; }}
+    QProgressBar {{ border: 1px solid {t['border']}; border-radius: 5px; text-align: center;
+                    background: {t['panel2']}; min-height: 16px; }}
+    QProgressBar::chunk {{ background: {t['accent2']}; border-radius: 4px; }}
     QLabel#muted {{ color: {t['muted']}; }}
+    QLabel#badge {{ background: {t['panel2']}; border: 1px solid {t['border']}; border-radius: 10px;
+                    padding: 2px 9px; font-size: 11px; font-weight: 600; color: {t['accent']}; }}
+    QLabel#badgeOk {{ background: {t['panel2']}; border: 1px solid {t['ok']}; border-radius: 10px;
+                      padding: 2px 9px; font-size: 11px; font-weight: 600; color: {t['ok']}; }}
+    QFrame#card {{ background: {t['panel']}; border: 1px solid {t['border']}; border-radius: 8px; }}
     QScrollArea {{ border: none; }}
-    QCheckBox::indicator {{ width: 14px; height: 14px; }}
+    QScrollBar:vertical {{ background: {t['bg']}; width: 10px; margin: 0; }}
+    QScrollBar::handle:vertical {{ background: {t['border']}; min-height: 24px; border-radius: 5px; margin: 2px; }}
+    QScrollBar::handle:vertical:hover {{ background: {t['muted']}; }}
+    QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
+    QCheckBox::indicator {{ width: 15px; height: 15px; border-radius: 3px; }}
     """
 
 

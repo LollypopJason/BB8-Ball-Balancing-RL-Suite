@@ -54,9 +54,9 @@ import mujoco
 import pyqtgraph as pg
 
 from config_and_distributions import (APP_NAME, APP_VERSION, DIST_MODES, OBS_GROUPS, PLOT_PENS, THEMES, AppConfig,
-                                      DistributionParameter, apply_ideal_preset, create_experiment_bundle,
-                                      default_config, ensure_workspace, is_bench_task, make_stylesheet,
-                                      task_workspace, timestamp)
+                                      DistributionParameter, apply_ideal_preset, apply_robustness_preset,
+                                      create_experiment_bundle, default_config, ensure_workspace, is_bench_task,
+                                      make_stylesheet, task_workspace, timestamp)
 from bb8_gym_env import BB8BalanceEnv, ValidationRigSim, quat_to_rpy, rpy_to_quat, wrap_pi
 from mjcf_generator import import_custom_model, list_model_tree
 from classical_controller import controller_from_config
@@ -904,7 +904,9 @@ class MainWindow(QtWidgets.QMainWindow):
             self.stack.addWidget(w)
         central = QtWidgets.QWidget()
         cl = QtWidgets.QVBoxLayout(central)
-        cl.setContentsMargins(2, 2, 2, 2)
+        cl.setContentsMargins(4, 4, 4, 4)
+        cl.setSpacing(4)
+        cl.addWidget(self._build_viewport_bar())
         cl.addWidget(self.stack, 1)
         cl.addWidget(self._build_timeline())
         self.setCentralWidget(central)
@@ -952,6 +954,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.recent_menu = m.addMenu("Recent presets")
         self._update_recent_menu()
         m.addSeparator()
+        m.addAction(A("🧭 &Setup && Training Wizard…", self.open_setup_wizard, "Ctrl+Shift+W",
+                      "Step-by-step guided setup, Head CoM offset, robustness criteria, training & export"))
+        m.addAction(A("Load wizard session…", self.load_wizard_session_dialog))
         m.addAction(A("Load training session…", self.load_session_dialog))
         m.addAction(A("Save training session…", self.save_session_dialog))
         m.addSeparator()
@@ -992,6 +997,8 @@ class MainWindow(QtWidgets.QMainWindow):
         v.addAction(self.software_action)
         v.addAction(A("Reset window layout", lambda: self.restoreState(self._default_state)))
         t = mb.addMenu("&Tools")
+        t.addAction(A("🧭 &Setup && Training Wizard…", self.open_setup_wizard, None,
+                      "Guided step-by-step robot setup, Head CoM offset, robustness criteria & training"))
         t.addAction(A("Hardware &bring-up wizard…", self.open_bringup_wizard, "Ctrl+B",
                       "Step by step from the first motor test to the first balance on the real robot"))
         t.addAction(A("Real-world &verification examples…", self.open_verification, None,
@@ -1027,6 +1034,18 @@ class MainWindow(QtWidgets.QMainWindow):
         self.overlays.flags[key] = on
         if key == "contacts":
             self.overlays.apply_option_flags(self.viewport.opt)
+        if hasattr(self, "overlay_pills") and key in self.overlay_pills:
+            b = self.overlay_pills[key]
+            if b.isChecked() != on:
+                b.blockSignals(True)
+                b.setChecked(on)
+                b.blockSignals(False)
+        if hasattr(self, "overlay_actions") and key in self.overlay_actions:
+            a = self.overlay_actions[key]
+            if a.isChecked() != on:
+                a.blockSignals(True)
+                a.setChecked(on)
+                a.blockSignals(False)
         self.viewport.render_now()
 
     def _html_dialog(self, title: str, html: str):
@@ -1319,6 +1338,12 @@ class MainWindow(QtWidgets.QMainWindow):
         tb.addAction(self.play_act)
         tb.addAction(QtGui.QAction("⟲ Reset Episode", self, triggered=self.reset_episode))
         tb.addAction(QtGui.QAction("➜ Push", self, triggered=self.manual_push, toolTip="Apply a random push to the head"))
+        tb.addSeparator()
+        wiz_btn = QtWidgets.QPushButton("🧭 Setup && Training Wizard")
+        wiz_btn.setObjectName("accent")
+        wiz_btn.setToolTip("Guided step-by-step setup: robot geometry, Head CoM offset, robustness criteria, training & export (Ctrl+Shift+W)")
+        wiz_btn.clicked.connect(self.open_setup_wizard)
+        tb.addWidget(wiz_btn)
         self.addToolBarBreak()
         tb = self.addToolBar("Resources")
         tb.setObjectName("ResourcesToolbar")
@@ -1348,6 +1373,67 @@ class MainWindow(QtWidgets.QMainWindow):
         kill.setObjectName("danger")
         kill.clicked.connect(self.emergency_reset)
         tb.addWidget(kill)
+
+    def _build_viewport_bar(self) -> QtWidgets.QWidget:
+        """Compact quick-access bar above the 3D viewport: camera presets, overlay pills, status badges."""
+        bar = QtWidgets.QFrame()
+        bar.setObjectName("card")
+        lay = QtWidgets.QHBoxLayout(bar)
+        lay.setContentsMargins(8, 4, 8, 4)
+        lay.setSpacing(6)
+        lay.addWidget(QtWidgets.QLabel("📷"))
+        self.cam_combo = QtWidgets.QComboBox()
+        self.cam_combo.addItems(list(CAMERA_PRESETS.keys()))
+        self.cam_combo.setToolTip("Switch 3D camera angle (Alt+1..6)")
+        self.cam_combo.activated.connect(lambda i: apply_camera_preset(self.viewport, self.cam_combo.itemText(i)))
+        lay.addWidget(self.cam_combo)
+
+        sep = QtWidgets.QFrame()
+        sep.setFrameShape(QtWidgets.QFrame.VLine)
+        lay.addWidget(sep)
+
+        self.overlay_pills: Dict[str, QtWidgets.QPushButton] = {}
+        for key, lbl, tip in (
+            ("cog", "CoG", "Show Head CoM, vertical ball axis & offset vector"),
+            ("trail", "Trail", "Show ball path trail"),
+            ("push", "Push", "Show push / wind force arrows"),
+            ("velocity", "Vel", "Show ball velocity arrow"),
+            ("contacts", "Contacts", "Show contact points & forces"),
+        ):
+            b = QtWidgets.QPushButton(lbl)
+            b.setObjectName("pill")
+            b.setCheckable(True)
+            b.setChecked(self.overlays.flags.get(key, False))
+            b.setToolTip(tip)
+            b.toggled.connect(lambda on, k=key: self._set_overlay(k, on))
+            self.overlay_pills[key] = b
+            lay.addWidget(b)
+
+        lay.addStretch(1)
+        self.lbl_com_badge = QtWidgets.QLabel("CoM: centered")
+        self.lbl_com_badge.setObjectName("badge")
+        self.lbl_com_badge.setToolTip("Nominal head unit centre-of-mass offset from ball vertical axis")
+        lay.addWidget(self.lbl_com_badge)
+
+        self.lbl_policy_badge = QtWidgets.QLabel("Policy: classical")
+        self.lbl_policy_badge.setObjectName("badgeOk")
+        self.lbl_policy_badge.setToolTip("Active controller driving the 3D viewport")
+        lay.addWidget(self.lbl_policy_badge)
+        self.update_viewport_badges()
+        return bar
+
+    def update_viewport_badges(self) -> None:
+        rc = self.cfg.robot
+        if hasattr(self, "lbl_com_badge"):
+            r_mm = rc.head_cog_offset_radius_m * 1000.0
+            if r_mm > 0.05:
+                self.lbl_com_badge.setText(
+                    f"Head CoM: ({rc.head_cog_offset_x_m*1000:+.0f}, {rc.head_cog_offset_y_m*1000:+.0f}) mm"
+                )
+            else:
+                self.lbl_com_badge.setText("Head CoM: centered")
+        if hasattr(self, "lbl_policy_badge"):
+            self.lbl_policy_badge.setText(f"Policy: {getattr(self, 'policy_source', 'zero')}")
 
     def _build_timeline(self) -> QtWidgets.QWidget:
         w = QtWidgets.QWidget()
@@ -1379,6 +1465,22 @@ class MainWindow(QtWidgets.QMainWindow):
 
     # ---------------------------------------------------- configuration tabs
     def _build_config_tabs(self):
+        container = QtWidgets.QWidget()
+        clay = QtWidgets.QVBoxLayout(container)
+        clay.setContentsMargins(4, 4, 4, 4)
+        clay.setSpacing(4)
+
+        sbar = QtWidgets.QHBoxLayout()
+        self.cfg_search = QtWidgets.QLineEdit()
+        self.cfg_search.setPlaceholderText("🔍 Find setting across tabs (e.g. CoM, slope, latency, torque)…")
+        self.cfg_search.setClearButtonEnabled(True)
+        self.cfg_search.textChanged.connect(self._filter_config_params)
+        sbar.addWidget(self.cfg_search, 1)
+        self.cfg_search_lbl = QtWidgets.QLabel("")
+        self.cfg_search_lbl.setObjectName("muted")
+        sbar.addWidget(self.cfg_search_lbl)
+        clay.addLayout(sbar)
+
         self.cfg_tabs = QtWidgets.QTabWidget()
         self.cfg_tabs.addTab(self._resettable(self._tab_robot(), ["robot"]), "Robot")
         self.cfg_tabs.addTab(self._resettable(self._tab_randomization(), ["randomization"]), "Randomization")
@@ -1389,7 +1491,37 @@ class MainWindow(QtWidgets.QMainWindow):
         self._bench_tab = self._resettable(self.bench_panel, ["bench"])
         self.cfg_tabs.addTab(self._bench_tab, "Stepper Bench")
         self.cfg_tabs.addTab(self._tab_inspector(), "Inspector")
-        self.left_dock.setWidget(self.cfg_tabs)
+        clay.addWidget(self.cfg_tabs, 1)
+        self.left_dock.setWidget(container)
+
+    def _filter_config_params(self, text: str) -> None:
+        q = text.strip().lower()
+        if not q:
+            for i in range(self.cfg_tabs.count()):
+                for gb in self.cfg_tabs.widget(i).findChildren(QtWidgets.QGroupBox):
+                    gb.setVisible(True)
+            self.cfg_search_lbl.setText("")
+            return
+        first_tab, matches = None, 0
+        for i in range(self.cfg_tabs.count()):
+            tab_w = self.cfg_tabs.widget(i)
+            tab_hit = False
+            for gb in tab_w.findChildren(QtWidgets.QGroupBox):
+                hay = gb.title().lower() + " " + " ".join(
+                    lbl.text().lower() for lbl in gb.findChildren(QtWidgets.QLabel)
+                ) + " " + " ".join(
+                    cb.text().lower() for cb in gb.findChildren(QtWidgets.QCheckBox)
+                )
+                hit = q in hay
+                gb.setVisible(hit)
+                if hit:
+                    tab_hit = True
+                    matches += 1
+            if tab_hit and first_tab is None:
+                first_tab = i
+        if first_tab is not None:
+            self.cfg_tabs.setCurrentIndex(first_tab)
+        self.cfg_search_lbl.setText(f"{matches} group{'s' if matches != 1 else ''}")
 
     def _resettable(self, widget: QtWidgets.QWidget, sections: List[str]) -> QtWidgets.QWidget:
         """Wrap a config tab with a 'reset this tab' bar."""
@@ -1502,6 +1634,26 @@ class MainWindow(QtWidgets.QMainWindow):
         f.addRow("Ball mesh subdivisions", self._bind(rc, "ball_mesh_subdivisions", ispin(rc.ball_mesh_subdivisions, 1, 5), "rebuild"))
         f.addRow("Head mass (geometry)", self._bind(rc, "head_mass_kg", fspin(rc.head_mass_kg, 0.2, 20, 0.05, 3, "kg"), "rebuild"))
         f.addRow("Head CoG above ball top", self._bind(rc, "head_cog_height_m", fspin(rc.head_cog_height_m, 0.0, 0.5, 0.005, 4, "m"), "rebuild"))
+        self.head_com_eq_lbl = QtWidgets.QLabel()
+        self.head_com_eq_lbl.setObjectName("muted")
+        self.head_com_eq_lbl.setWordWrap(True)
+
+        def _refresh_com_eq():
+            peq, req = rc.head_cog_equilibrium_tilt_rad()
+            r_mm = rc.head_cog_offset_radius_m * 1000.0
+            self.head_com_eq_lbl.setText(
+                f"Offset |d| = {r_mm:.1f} mm → balance lean: pitch {math.degrees(peq):+.2f}°, roll {math.degrees(req):+.2f}°"
+            )
+            self.update_viewport_badges()
+
+        sp_cx = self._bind(rc, "head_cog_offset_x_m", fspin(rc.head_cog_offset_x_m, -0.08, 0.08, 0.002, 4, "m"), "rebuild")
+        sp_cy = self._bind(rc, "head_cog_offset_y_m", fspin(rc.head_cog_offset_y_m, -0.08, 0.08, 0.002, 4, "m"), "rebuild")
+        sp_cx.valueChanged.connect(lambda _v: _refresh_com_eq())
+        sp_cy.valueChanged.connect(lambda _v: _refresh_com_eq())
+        f.addRow("Head CoM offset X (+front)", sp_cx)
+        f.addRow("Head CoM offset Y (+left)", sp_cy)
+        _refresh_com_eq()
+        f.addRow("CoM equilibrium", self.head_com_eq_lbl)
         f.addRow("Head dome radius", self._bind(rc, "head_radius_m", fspin(rc.head_radius_m, 0.05, 0.4, 0.005, 3, "m"), "rebuild"))
         f.addRow("IMU height above ball top", self._bind(rc, "imu_height_m", fspin(rc.imu_height_m, 0, 0.4, 0.005, 3, "m"), "rebuild"))
         v.addWidget(g)
@@ -1547,6 +1699,13 @@ class MainWindow(QtWidgets.QMainWindow):
         note.setWordWrap(True)
         note.setObjectName("muted")
         v.addWidget(note)
+        pg = QtWidgets.QGroupBox("Quick robustness presets")
+        pl = QtWidgets.QHBoxLayout(pg)
+        for key, lbl in (("ideal", "Ideal"), ("mild", "Mild"), ("real_world", "Real-World ★"), ("aggressive", "Aggressive")):
+            b = QtWidgets.QPushButton(lbl)
+            b.clicked.connect(lambda _=False, k=key: self.apply_robustness_tier(k))
+            pl.addWidget(b)
+        v.addWidget(pg)
         g = QtWidgets.QGroupBox("Ball")
         f = QtWidgets.QFormLayout(g)
         self._dp_row(f, "Mass", r.ball.mass_kg)
@@ -1612,6 +1771,7 @@ class MainWindow(QtWidgets.QMainWindow):
             cb.setChecked(getattr(t, attr))
             f.addRow(self._bind(t, attr, cb, "reset" if attr == "off_ideal_nominal" else "rebuild"))
         f.addRow("Arena half-size", self._bind(t, "arena_half_size_m", fspin(t.arena_half_size_m, 1, 20, 0.5, 1, "m"), "rebuild"))
+        self._dp_row(f, "Ground slope / flatness", t.ground_tilt_deg, decimals=2)
         self._dp_row(f, "Ground grip factor", t.tile_grip_factor)
         f.addRow("Rough amplitude", self._bind(t, "rough_amplitude_m", fspin(t.rough_amplitude_m, 0.001, 0.1, 0.002, 4, "m"), "rebuild"))
         f.addRow("Ramp slope", self._bind(t, "ramp_slope_deg", fspin(t.ramp_slope_deg, 1, 25, 0.5, 1, "deg"), "rebuild"))
@@ -2510,6 +2670,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.policy_source = source
             if hasattr(self.policy, "reset"):
                 self.policy.reset()
+            self.update_viewport_badges()
             src = getattr(self.policy, "source", type(self.policy).__name__) if self.policy is not None else ""
             self.log(f"Viewport policy: {source}" + (f" ({src})" if src else ""))
         except Exception as e:
@@ -2931,6 +3092,33 @@ class MainWindow(QtWidgets.QMainWindow):
         if now - m["t_plot"] > 0.1:
             m["t_plot"] = now
             self.telemetry.refresh(self.recorder.arrays(), live=True)
+
+    def open_setup_wizard(self, session_path: Optional[str] = None):
+        from setup_wizard import SetupTrainingWizard, WizardSession
+        if session_path and os.path.isfile(session_path):
+            sess = WizardSession.load(session_path)
+            self._setup_wizard = SetupTrainingWizard(self, session=sess, session_path=session_path)
+        elif getattr(self, "_setup_wizard", None) is None:
+            self._setup_wizard = SetupTrainingWizard(self)
+        self._setup_wizard.show()
+        self._setup_wizard.raise_()
+        self._setup_wizard.activateWindow()
+
+    def load_wizard_session_dialog(self):
+        from setup_wizard import wizard_sessions_dir
+        d = wizard_sessions_dir(self.cfg)
+        p, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self, "Load Wizard Session", d, "BB-8 Wizard Session (*.bb8wizard.json *.json)"
+        )
+        if p:
+            self.open_setup_wizard(session_path=p)
+
+    def apply_robustness_tier(self, tier: str):
+        self.cfg = apply_robustness_preset(self.cfg, tier)
+        self._rebuild_config_ui()
+        self.rebuild_sim()
+        self.update_viewport_badges()
+        self.log(f"Applied robustness preset: {tier}")
 
     def open_bringup_wizard(self):
         from bringup_wizard import BringupWizard

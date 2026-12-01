@@ -151,6 +151,7 @@ class BB8BalanceEnv(gym.Env):
         self.torque_mode = self.cfg.network.action_mode == "torque"
         self.ground_gids = [g for g in range(m.ngeom)
                             if (mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_GEOM, g) or "").startswith("ground_")]
+        self.floor_gid = nid(mujoco.mjtObj.mjOBJ_GEOM, "ground_floor")
         self.roller_gids = set(g for g in range(m.ngeom)
                                if "_roller_" in (mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_GEOM, g) or ""))
         self.wheel_jids = [nid(mujoco.mjtObj.mjOBJ_JOINT, f"wheel{i}_joint") for i in (1, 2, 3)]
@@ -206,6 +207,8 @@ class BB8BalanceEnv(gym.Env):
             "latency": int(round(d(r.actuators.latency_steps))), "kv_scale": d(r.actuators.kv_scale),
             "imu": {k: d(getattr(r.imu, k)) for k in r.imu.__dataclass_fields__},
             "tile_grip": {},
+            "ground_tilt_rad": math.radians(d(self.cfg.terrain.ground_tilt_deg)),
+            "ground_tilt_az": float(rng.uniform(0.0, 2.0 * math.pi)),
         }
         com_dir = rng.normal(size=3)
         p["ball_com_vec"] = p["ball_com_off"] * com_dir / (np.linalg.norm(com_dir) + 1e-9)
@@ -226,6 +229,15 @@ class BB8BalanceEnv(gym.Env):
         for g in self.ground_gids:
             f = p["tile_grip"].get(g, 1.0)
             m.geom_friction[g] = [p["ball_slide"] * f, p["ball_torsion"], p["ball_roll"] * f]
+        if self.floor_gid >= 0:
+            gt = float(p.get("ground_tilt_rad", 0.0))
+            if abs(gt) > 1e-6:
+                az = float(p.get("ground_tilt_az", 0.0))
+                q_floor = np.zeros(4)
+                mujoco.mju_axisAngle2Quat(q_floor, np.array([math.cos(az), math.sin(az), 0.0]), gt)
+                m.geom_quat[self.floor_gid] = q_floor
+            else:
+                m.geom_quat[self.floor_gid] = [1.0, 0.0, 0.0, 0.0]
         m.geom_friction[self.ball_gid] = [p["ball_slide"], p["ball_torsion"], p["ball_roll"]]
         # head
         hm = max(0.1, p["head_mass"] - self.wheel_mass_total)
@@ -311,10 +323,10 @@ class BB8BalanceEnv(gym.Env):
                 top = c00 * (1 - fx) + c10 * fx
                 bot = c01 * (1 - fx) + c11 * fx
                 z += amp * (top * (1 - fy[:, None]) + bot * fy[:, None])
-            # flatten the spawn area so the robot starts level
+            # flatten the spawn area so the robot starts level; scale roughness by curriculum difficulty
             yy, xx = np.meshgrid(np.linspace(-1, 1, nr), np.linspace(-1, 1, nc), indexing="ij")
             rr = np.sqrt(xx ** 2 + yy ** 2) * self.cfg.terrain.arena_half_size_m
-            w = np.clip((rr - 0.3) / 0.4, 0, 1)
+            w = np.clip((rr - 0.3) / 0.4, 0, 1) * max(0.0, self.difficulty)
             z = 0.5 + (z - z.mean()) * w
             z = np.clip(z, 0, 1)
         m.hfield_data[adr:adr + nr * nc] = z.ravel()
@@ -368,6 +380,13 @@ class BB8BalanceEnv(gym.Env):
         mujoco.mju_mulQuat(q, q_tilt, q_yaw)
         a = self.ball_jadr
         d.qpos[a:a + 2] = [ep.spawn_x_m, ep.spawn_y_m]
+        if self.floor_gid >= 0 and abs(float(self.p.get("ground_tilt_rad", 0.0))) > 1e-6:
+            rmat = np.zeros(9)
+            mujoco.mju_quat2Mat(rmat, m.geom_quat[self.floor_gid])
+            n = rmat.reshape(3, 3)[:, 2]
+            fz = float(m.geom_pos[self.floor_gid, 2])
+            R = self.structural.ball_radius
+            d.qpos[a + 2] = fz + (R - n[0] * ep.spawn_x_m - n[1] * ep.spawn_y_m) / max(float(n[2]), 0.5) + 0.0005
         if self.roller_mode:
             h = self.head_jadr
             d.qpos[h:h + 3] = d.qpos[a:a + 3]

@@ -359,6 +359,10 @@ int main(int argc, char** argv) {
       tdx = (float)(c * ex + s * ey); tdy = (float)(-s * ex + c * ey);
     }
     float w[3] = {0, 0, 0}, a[3] = {0, 0, 0};
+    bool sensors_ok = true;                      // a NaN/Inf reading (I2C glitch) must stop the robot
+    for (int i = 0; i < 3; ++i)
+      sensors_ok = sensors_ok && std::isfinite(imu.rpy[i]) && std::isfinite(imu.gyro[i]) && std::isfinite(imu.acc[i]) &&
+                   std::isfinite(enc_vel[i]) && std::isfinite(enc_pos[i]);
 #ifdef USE_ONNXRUNTIME
     float full[20] = {imu.rpy[0], imu.rpy[1], imu.rpy[2], imu.gyro[0], imu.gyro[1], imu.gyro[2], imu.acc[0],
                       imu.acc[1], imu.acc[2], enc_vel[0], enc_vel[1], enc_vel[2], enc_pos[0], enc_pos[1], enc_pos[2],
@@ -371,7 +375,7 @@ int main(int argc, char** argv) {
     for (size_t j = 0; j < act_idx.size(); ++j) { a[act_idx[j]] = std::fmax(-1.f, std::fmin(1.f, o[j])); w[act_idx[j]] = a[act_idx[j]] * (float)max_w; }
 #else
     float sr[3];
-    bb8::compute_stepper_commands(imu.rpy[0], imu.rpy[1], imu.rpy[2], imu.gyro[0], imu.gyro[1], imu.gyro[2],
+    sensors_ok = sensors_ok && bb8::compute_stepper_commands(imu.rpy[0], imu.rpy[1], imu.rpy[2], imu.gyro[0], imu.gyro[1], imu.gyro[2],
                                   imu.acc[0], imu.acc[1], imu.acc[2], enc_vel[0], enc_vel[1], enc_vel[2],
                                   enc_pos[0], enc_pos[1], enc_pos[2], tdx, tdy, prev_cmd[0], prev_cmd[1], prev_cmd[2],
                                   &sr[0], &sr[1], &sr[2], &w[0], &w[1], &w[2]);
@@ -379,8 +383,8 @@ int main(int argc, char** argv) {
 #endif
     const double tilt = std::acos(std::fmax(-1.0, std::fmin(1.0, cos(imu.rpy[0]) * cos(imu.rpy[1]))));
     for (int i = 0; i < 3; ++i) if (std::fabs(w[i]) < deadband) w[i] = 0;
-    if (tilt > cutoff || !imu.ok) {
-      fprintf(stderr, "SAFETY STOP tilt=%.1f deg imu_ok=%d\n", tilt * 180 / M_PI, imu.ok);
+    if (tilt > cutoff || !imu.ok || !sensors_ok || !std::isfinite(tilt)) {
+      fprintf(stderr, "SAFETY STOP tilt=%.1f deg imu_ok=%d sensors_ok=%d\n", tilt * 180 / M_PI, imu.ok, sensors_ok);
       break;
     }
     float rates[3];

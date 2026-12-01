@@ -581,13 +581,15 @@ class TrainingPlots(QtWidgets.QWidget):
         for p, (k, _t) in zip(self.plots, self.KEYS):
             p.setTitle(titles[k], size="9pt")
 
-    def add_marker(self, timesteps: int, difficulty: float):
-        """Vertical line on every plot where the curriculum raised the difficulty."""
+    def add_marker(self, timesteps: int, difficulty: Optional[float], text: str = ""):
+        """Vertical line on every plot where the curriculum raised the difficulty (or uncertainty changed)."""
+        color = "#b07cff" if difficulty is not None else "#ff5fa2"
+        label = f"d={difficulty:.2f}" if difficulty is not None else text
         for p in self.plots:
             ln = pg.InfiniteLine(pos=timesteps, angle=90, movable=False,
-                                 pen=pg.mkPen("#b07cff", width=1, style=Qt.DashLine),
-                                 label=f"d={difficulty:.2f}" if p is self.plots[0] else None,
-                                 labelOpts={"position": 0.9, "color": "#b07cff"})
+                                 pen=pg.mkPen(color, width=1, style=Qt.DashLine),
+                                 label=label if p is self.plots[0] else None,
+                                 labelOpts={"position": 0.9 if difficulty is not None else 0.75, "color": color})
             p.addItem(ln)
             self.markers.append((p, ln))
 
@@ -831,7 +833,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.recorder = TimelineRecorder(int(self.cfg.viewer.record_seconds * self.cfg.robot.control_hz))
         self.sim = None                    # BB8BalanceEnv | ValidationRigSim | StepperBenchSim | GenericSim
         self.bench_link = None             # stepper_bench.BenchSerial (survives config-UI rebuilds)
-        self.sim_running = True
+        self.sim_running = False           # the app opens paused: press Run Sim (or Space) to start
         self.scrubbing = False
         self._live_state = None
         self.policy: Optional[PolicyRunner] = None
@@ -954,7 +956,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.recent_menu = m.addMenu("Recent presets")
         self._update_recent_menu()
         m.addSeparator()
-        m.addAction(A("🧭 &Setup && Training Wizard…", self.open_setup_wizard, "Ctrl+Shift+W",
+        m.addAction(A("🧭 &Training setup wizard (simulator)…", self.open_setup_wizard, "Ctrl+Shift+W",
                       "Step-by-step guided setup, Head CoM offset, robustness criteria, training & export"))
         m.addAction(A("Load wizard session…", self.load_wizard_session_dialog))
         m.addAction(A("Load training session…", self.load_session_dialog))
@@ -997,9 +999,9 @@ class MainWindow(QtWidgets.QMainWindow):
         v.addAction(self.software_action)
         v.addAction(A("Reset window layout", lambda: self.restoreState(self._default_state)))
         t = mb.addMenu("&Tools")
-        t.addAction(A("🧭 &Setup && Training Wizard…", self.open_setup_wizard, None,
+        t.addAction(A("🧭 &Training setup wizard (simulator)…", self.open_setup_wizard, None,
                       "Guided step-by-step robot setup, Head CoM offset, robustness criteria & training"))
-        t.addAction(A("Hardware &bring-up wizard…", self.open_bringup_wizard, "Ctrl+B",
+        t.addAction(A("🔧 Hardware &bring-up wizard (real robot)…", self.open_bringup_wizard, "Ctrl+B",
                       "Step by step from the first motor test to the first balance on the real robot"))
         t.addAction(A("Real-world &verification examples…", self.open_verification, None,
                       "Quick real-robot experiments with simulator predictions"))
@@ -1334,12 +1336,12 @@ class MainWindow(QtWidgets.QMainWindow):
         tb.addWidget(self.model_combo)
         tb.addAction(QtGui.QAction("Import…", self, triggered=self.import_model))
         tb.addSeparator()
-        self.play_act = QtGui.QAction("⏸ Pause Sim", self, triggered=self.toggle_sim)
+        self.play_act = QtGui.QAction("▶ Run Sim", self, triggered=self.toggle_sim)
         tb.addAction(self.play_act)
         tb.addAction(QtGui.QAction("⟲ Reset Episode", self, triggered=self.reset_episode))
         tb.addAction(QtGui.QAction("➜ Push", self, triggered=self.manual_push, toolTip="Apply a random push to the head"))
         tb.addSeparator()
-        wiz_btn = QtWidgets.QPushButton("🧭 Setup && Training Wizard")
+        wiz_btn = QtWidgets.QPushButton("🧭 Training setup wizard")
         wiz_btn.setObjectName("accent")
         wiz_btn.setToolTip("Guided step-by-step setup: robot geometry, Head CoM offset, robustness criteria, training & export (Ctrl+Shift+W)")
         wiz_btn.clicked.connect(self.open_setup_wizard)
@@ -1439,7 +1441,7 @@ class MainWindow(QtWidgets.QMainWindow):
         w = QtWidgets.QWidget()
         lay = QtWidgets.QHBoxLayout(w)
         lay.setContentsMargins(4, 2, 4, 2)
-        self.tl_play = QtWidgets.QPushButton("⏸")
+        self.tl_play = QtWidgets.QPushButton("▶")
         self.tl_play.setFixedWidth(36)
         self.tl_play.clicked.connect(self.toggle_sim)
         lay.addWidget(self.tl_play)
@@ -1654,7 +1656,25 @@ class MainWindow(QtWidgets.QMainWindow):
         f.addRow("Head CoM offset Y (+left)", sp_cy)
         _refresh_com_eq()
         f.addRow("CoM equilibrium", self.head_com_eq_lbl)
-        f.addRow("Head dome radius", self._bind(rc, "head_radius_m", fspin(rc.head_radius_m, 0.05, 0.4, 0.005, 3, "m"), "rebuild"))
+        f.addRow("Head radius (½ width)", self._bind(rc, "head_radius_m", fspin(rc.head_radius_m, 0.05, 0.4, 0.005, 3, "m"), "rebuild"))
+        for attr, label in (("head_dome_height_m", "Head dome height"), ("head_collar_height_m", "Head lower part height")):
+            sp_ = fspin(getattr(rc, attr), 0.0, 0.5, 0.005, 3, "m")
+            sp_.setSpecialValueText("auto")
+            f.addRow(label, self._bind(rc, attr, sp_, "rebuild"))
+        f.addRow("Extra gap above ball", self._bind(rc, "head_clearance_m", fspin(rc.head_clearance_m, 0.0, 0.1, 0.002, 3, "m"), "rebuild"))
+        irow = QtWidgets.QHBoxLayout()
+        for i, lbl in enumerate(("Ixx", "Iyy", "Izz")):
+            sp_ = fspin(rc.head_inertia_kgm2[i], 0.0, 2.0, 0.001, 5, "kg·m²")
+            sp_.setSpecialValueText(f"{lbl} auto")
+            sp_.setToolTip("Head inertia about its CoM. All three 'auto' = estimated from mass and size; enter "
+                           "measured values (bifilar pendulum) for an accurate model.")
+
+            def _set_I(v, i=i):
+                rc.head_inertia_kgm2[i] = float(v)
+                self.config_changed("rebuild")
+            sp_.valueChanged.connect(_set_I)
+            irow.addWidget(sp_)
+        f.addRow("Head inertia", irow)
         f.addRow("IMU height above ball top", self._bind(rc, "imu_height_m", fspin(rc.imu_height_m, 0, 0.4, 0.005, 3, "m"), "rebuild"))
         v.addWidget(g)
         g = QtWidgets.QGroupBox("JK42HS40-1704-83AF + TMC2208")
@@ -1699,13 +1719,13 @@ class MainWindow(QtWidgets.QMainWindow):
         note.setWordWrap(True)
         note.setObjectName("muted")
         v.addWidget(note)
-        pg = QtWidgets.QGroupBox("Quick robustness presets")
-        pl = QtWidgets.QHBoxLayout(pg)
+        grp_presets = QtWidgets.QGroupBox("Quick robustness presets")
+        pl = QtWidgets.QHBoxLayout(grp_presets)
         for key, lbl in (("ideal", "Ideal"), ("mild", "Mild"), ("real_world", "Real-World ★"), ("aggressive", "Aggressive")):
             b = QtWidgets.QPushButton(lbl)
             b.clicked.connect(lambda _=False, k=key: self.apply_robustness_tier(k))
             pl.addWidget(b)
-        v.addWidget(pg)
+        v.addWidget(grp_presets)
         g = QtWidgets.QGroupBox("Ball")
         f = QtWidgets.QFormLayout(g)
         self._dp_row(f, "Mass", r.ball.mass_kg)
@@ -1928,6 +1948,7 @@ class MainWindow(QtWidgets.QMainWindow):
         f.addRow("Advance at survival ≥", self._bind(t, "curriculum_threshold", fspin(t.curriculum_threshold, 0.1, 1.0, 0.05, 2), "live"))
         f.addRow("Difficulty step", self._bind(t, "curriculum_step", fspin(t.curriculum_step, 0.05, 1.0, 0.05, 2), "live"))
         v.addWidget(g)
+        v.addWidget(self._uncertainty_group())
         g = QtWidgets.QGroupBox("Session")
         gl = QtWidgets.QGridLayout(g)
         self.btn_start = QtWidgets.QPushButton("▶ Start")
@@ -2027,6 +2048,63 @@ class MainWindow(QtWidgets.QMainWindow):
         return w
 
     # ---------------------------------------------------------- simulation
+    def _uncertainty_group(self) -> QtWidgets.QGroupBox:
+        """'Every value +-%' robustness control; changes reach a running training immediately."""
+        u = self.cfg.uncertainty
+        g = QtWidgets.QGroupBox("Parameter uncertainty (every value ± %)")
+        f = QtWidgets.QFormLayout(g)
+        note = QtWidgets.QLabel("On some episodes every value you set (sizes, masses, CoM, motor data, the centre of "
+                                "every randomisation range) is shifted by a random ± percent, so the policy cannot rely "
+                                "on exact numbers. Training needs clearly more steps. Can be changed while training "
+                                "runs - it applies from the next episodes.")
+        note.setWordWrap(True)
+        note.setObjectName("muted")
+        f.addRow(note)
+        self.unc_pct = QtWidgets.QDoubleSpinBox(decimals=1, minimum=0.0, maximum=30.0, singleStep=0.5, suffix=" %")
+        self.unc_pct.setValue(u.percent)
+        self.unc_pct.setSpecialValueText("off")
+        self.unc_frac = QtWidgets.QDoubleSpinBox(decimals=0, minimum=0.0, maximum=100.0, singleStep=5.0,
+                                                 suffix=" % of episodes")
+        self.unc_frac.setValue(u.episode_fraction * 100.0)
+        self.unc_start = QtWidgets.QSpinBox(minimum=0, maximum=2_000_000_000, singleStep=100_000, suffix=" steps")
+        self.unc_start.setValue(u.start_after_steps)
+        self.unc_start.setToolTip("Let the policy learn the basics first; uncertainty switches on at this step count")
+        self.unc_geom = QtWidgets.QCheckBox("Also sizes and angles (ball, wheels, zenith, head) - rebuilds those episodes")
+        self.unc_geom.setChecked(u.include_geometry)
+        for w_ in (self.unc_pct, self.unc_frac, self.unc_start):
+            w_.setKeyboardTracking(False)
+            w_.valueChanged.connect(lambda *_: self.set_uncertainty_from_ui())
+        self.unc_geom.toggled.connect(lambda *_: self.set_uncertainty_from_ui())
+        f.addRow("Uncertainty", self.unc_pct)
+        f.addRow("Applied to", self.unc_frac)
+        f.addRow("Start after", self.unc_start)
+        f.addRow(self.unc_geom)
+        return g
+
+    def set_uncertainty_from_ui(self):
+        self.set_uncertainty(self.unc_pct.value(), self.unc_frac.value() / 100.0, self.unc_geom.isChecked(),
+                             self.unc_start.value(), source="tab")
+
+    def set_uncertainty(self, percent: float, fraction: float, geometry: bool, start_after: int, source=None):
+        """Store the uncertainty settings and send them to a running training (used by the tab and the wizard)."""
+        u = self.cfg.uncertainty
+        u.percent, u.episode_fraction, u.include_geometry, u.start_after_steps = \
+            float(percent), float(fraction), bool(geometry), int(start_after)
+        if hasattr(self, "unc_pct") and source != "tab":
+            for w_, val in ((self.unc_pct, u.percent), (self.unc_frac, u.episode_fraction * 100.0),
+                            (self.unc_start, u.start_after_steps)):
+                w_.blockSignals(True)
+                w_.setValue(val)
+                w_.blockSignals(False)
+            self.unc_geom.blockSignals(True)
+            self.unc_geom.setChecked(u.include_geometry)
+            self.unc_geom.blockSignals(False)
+        if self.trainer.running:
+            self.trainer.send(cmd="set_uncertainty", percent=u.percent, fraction=u.episode_fraction,
+                              geometry=u.include_geometry, start_after=u.start_after_steps)
+            self.log(f"Uncertainty ±{u.percent:g} % on {u.episode_fraction * 100:.0f} % of episodes sent to the "
+                     f"running training")
+
     def config_changed(self, kind: str):
         if kind == "rebuild":
             self._rebuild_timer.start()
@@ -2777,6 +2855,8 @@ class MainWindow(QtWidgets.QMainWindow):
             elif t == "curriculum":
                 self._difficulty = m["difficulty"]
                 self.train_plots.add_marker(m.get("timesteps", 0), m["difficulty"])
+            elif t == "uncertainty":
+                self.train_plots.add_marker(m.get("timesteps", 0), None, f"±{m['percent']:g}%")
             elif t == "warm_start":
                 self.log(f"Warm start done in {m['seconds']:.0f}s: cloned policy survives "
                          f"{m['mean_survival_s']:.1f}/{m['max_episode_s']:.0f}s "
@@ -3113,7 +3193,13 @@ class MainWindow(QtWidgets.QMainWindow):
         if p:
             self.open_setup_wizard(session_path=p)
 
-    def apply_robustness_tier(self, tier: str):
+    def apply_robustness_tier(self, tier: str, ask: bool = True):
+        if ask and QtWidgets.QMessageBox.question(
+                self, "Apply robustness preset",
+                f"Replace all randomisation, terrain and push settings with the '{tier}' preset?\n"
+                f"Robot geometry (incl. the head CoM offset) is kept. Undo: File -> Open the last saved preset.") \
+                != QtWidgets.QMessageBox.Yes:
+            return
         self.cfg = apply_robustness_preset(self.cfg, tier)
         self._rebuild_config_ui()
         self.rebuild_sim()
@@ -3232,7 +3318,7 @@ def main(argv=None):
 
 
 def self_test(workspace: Optional[str] = None) -> int:
-    """Used by build_exe.bat to verify a packaged .exe (frozen multiprocessing included)."""
+    """`python main_gui.py --self-test`: physics, exports and a short multi-process training run."""
     ws = workspace or os.path.join(tempfile.gettempdir(), f"bb8_selftest_{os.getpid()}")
     cfg = default_config()
     cfg.workspace_dir = ws

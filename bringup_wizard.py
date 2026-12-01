@@ -89,7 +89,7 @@ class BringupWizard(QtWidgets.QDialog):
     def __init__(self, mw):
         super().__init__(mw)
         self.mw = mw
-        self.setWindowTitle("Hardware bring-up wizard")
+        self.setWindowTitle("Hardware bring-up wizard (real robot)")
         self.resize(1240, 820)
         self.setModal(False)
         self.progress: Dict[str, dict] = self._load()

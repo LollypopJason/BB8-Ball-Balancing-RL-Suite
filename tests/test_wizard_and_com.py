@@ -185,9 +185,19 @@ def test_wizard_criteria_and_session_roundtrip():
         assert loaded.to_app_config().robot.head_cog_offset_x_m == pytest.approx(0.020)
 
 
+def test_push_recovery_mission_differs_from_balance():
+    cfg = default_config()
+    crit = default_criteria("mild")                 # mild tier: pushes are off for plain balancing
+    bal = apply_criteria_to_config(cfg, mission="balance", criteria=crit, reward_preset="balanced")
+    rec = apply_criteria_to_config(cfg, mission="push_recovery", criteria=crit, reward_preset="balanced")
+    assert not bal.disturbance.enabled
+    assert rec.disturbance.enabled and rec.disturbance.magnitude_n.high >= 6.0
+
+
 def test_wizard_and_ui_offscreen():
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-    from PySide6 import QtWidgets
+    from PySide6 import QtCore, QtWidgets
+    QtCore.QStandardPaths.setTestModeEnabled(True)      # never touch the user's real settings
     from main_gui import MainWindow, shutdown_qt
     from setup_wizard import SetupTrainingWizard, WIZARD_STEPS
 
@@ -207,12 +217,55 @@ def test_wizard_and_ui_offscreen():
             for idx in range(len(WIZARD_STEPS)):
                 wiz._go_to_step(idx)
                 assert wiz.session.current_step == idx
+            # Changing the nominal ball mass keeps the randomization range (it used to become a constant)
+            wiz.cfg.randomization.ball.mass_kg = DP.uniform(2.0, 3.0, "kg", 0.05, 20.0)
+            wiz.sp_ball_mass.setValue(5.0)
+            bm = wiz.cfg.randomization.ball.mass_kg
+            assert bm.is_random() and bm.nominal() == pytest.approx(5.0) and bm.high / bm.low == pytest.approx(1.5)
+
+            # Head shape: dome / lower part / gap / measured inertia
+            wiz.sp_head_dome.setValue(120.0)
+            wiz.sp_head_collar.setValue(50.0)
+            wiz.sp_head_clear.setValue(10.0)
+            for sp_, val in zip(wiz.sp_head_I, (0.02, 0.02, 0.03)):
+                sp_.setValue(val)
+            rc = wiz.cfg.robot
+            assert rc.head_dome_height_m == pytest.approx(0.12) and rc.head_collar_height_m == pytest.approx(0.05)
+            assert rc.head_clearance_m == pytest.approx(0.01) and rc.head_inertia_kgm2 == pytest.approx([0.02, 0.02, 0.03])
+
+            # Realism criteria -> randomization
+            wiz.chk_act_sens.setChecked(True)
+            wiz.sp_mount.setValue(1.5)
+            wiz.sp_dropout.setValue(4.0)
+            wiz.sp_jitter.setValue(12.0)
+            r = wiz.cfg.randomization
+            assert r.imu.mount_tilt_deg.high == pytest.approx(1.5)
+            assert r.imu.dropout_prob.high == pytest.approx(0.04)
+            assert r.actuators.loop_jitter_prob.high == pytest.approx(0.12)
+
+            # Parameter uncertainty: stored, and sent live when a training is running
+            sent = []
+            orig_set_unc, orig_trainer = win.set_uncertainty, win.trainer
+            win.set_uncertainty = lambda *a, **k: sent.append(a)
+            win.trainer = type("FakeTrainer", (), {"running": True})()
+            try:
+                wiz.sp_unc_frac.setValue(50.0)
+                wiz.sp_unc_pct.setValue(4.0)
+            finally:
+                win.set_uncertainty, win.trainer = orig_set_unc, orig_trainer
+            assert wiz.cfg.uncertainty.percent == pytest.approx(4.0)
+            assert wiz.cfg.uncertainty.episode_fraction == pytest.approx(0.5)
+            assert sent and sent[-1][0] == pytest.approx(4.0) and "running training" in wiz.lbl_unc_live.text()
+
             # Set Head CoM offset via pad and apply to MainWindow
             wiz._on_com_pad_moved(0.014, -0.009)
             wiz.apply_to_main_app()
             assert win.cfg.robot.head_cog_offset_x_m == pytest.approx(0.014)
             assert win.cfg.robot.head_cog_offset_y_m == pytest.approx(-0.009)
             assert "+14" in win.lbl_com_badge.text()
+            assert win.cfg.robot.head_dome_height_m == pytest.approx(0.12)
+            assert win.cfg.uncertainty.percent == pytest.approx(4.0)
+            assert not win.sim_running, "applying the wizard must not start the simulation"
 
             # Save and reload wizard session
             saved_path = wiz.save_session()

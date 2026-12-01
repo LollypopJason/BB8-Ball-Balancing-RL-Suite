@@ -62,6 +62,9 @@ def main():
     cfg.workspace_dir = os.path.join(TMP, "ws")
     win = G.MainWindow(cfg)
     win.show()
+    pump(app, 0.5)
+    assert not win.sim_running and len(win.recorder) == 0, "the simulation must not start by itself"
+    win.toggle_sim()                                   # Run Sim
     pump(app, 1.0)
     env = win.sim
     assert isinstance(env, G.BB8BalanceEnv)
@@ -136,6 +139,12 @@ def main():
     win.cfg.training.bc_dagger_rounds = 1
     win.cfg.training.value_warmup_epochs = 2
     win.cfg.training.eval_episodes, win.cfg.training.eval_seconds = 1, 3.0
+    # parameter uncertainty: tab widgets -> cfg, scheduled to start part-way through this short run
+    win.unc_start.setValue(512)
+    win.unc_frac.setValue(100)
+    win.unc_pct.setValue(5.0)
+    u = win.cfg.uncertainty
+    assert (u.percent, u.episode_fraction, u.start_after_steps) == (5.0, 1.0, 512), u
     win.start_training()
     acks = []
     assert wait_until(app, lambda: any("Warm start done" in b.text() for b in [win.log_box.document().lastBlock()])
@@ -151,6 +160,12 @@ def main():
             break
     pump(app, 1.0)
     assert win.train_plots.steps, "no training episodes received"
+    log = win.log_box.toPlainText()
+    assert "uncertainty" in log.lower() and "5" in log, "scheduled uncertainty never switched on"
+    assert any(ln.pen.color().name() == "#ff5fa2" for _, ln in win.train_plots.markers), \
+        "no uncertainty marker on the plots"
+    win.set_uncertainty(0.0, 0.3, True, 0)
+    assert win.unc_pct.value() == 0.0 and win.cfg.uncertainty.percent == 0.0
     assert any(s["model"] is not None for s in win.grid.slots), "no streamed frames"
 
     # exports

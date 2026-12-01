@@ -28,6 +28,7 @@ from PySide6.QtCore import Qt
 
 from config_and_distributions import (
     DP,
+    _scale_dp,
     AppConfig,
     apply_robustness_preset,
     default_config,
@@ -68,6 +69,7 @@ def default_criteria(tier: str = "real_world") -> Dict[str, Any]:
             "pushes_on": False, "push_max_n": 0.0, "push_interval_s": 5.0,
             "actuator_sensor_on": False, "voltage_sag_min": 1.0,
             "latency_max_steps": 0, "imu_noise_scale": 0.0, "wheel_wear_pct": 0.0,
+            "imu_mount_deg": 0.0, "sensor_dropout_pct": 0.0, "loop_jitter_pct": 0.0,
         }
     if t == "mild":
         return {
@@ -81,6 +83,7 @@ def default_criteria(tier: str = "real_world") -> Dict[str, Any]:
             "pushes_on": False, "push_max_n": 3.0, "push_interval_s": 5.0,
             "actuator_sensor_on": True, "voltage_sag_min": 0.90,
             "latency_max_steps": 1, "imu_noise_scale": 0.8, "wheel_wear_pct": 1.0,
+            "imu_mount_deg": 0.5, "sensor_dropout_pct": 0.0, "loop_jitter_pct": 0.0,
         }
     if t == "aggressive":
         return {
@@ -94,6 +97,7 @@ def default_criteria(tier: str = "real_world") -> Dict[str, Any]:
             "pushes_on": True, "push_max_n": 10.0, "push_interval_s": 3.0,
             "actuator_sensor_on": True, "voltage_sag_min": 0.72,
             "latency_max_steps": 3, "imu_noise_scale": 1.8, "wheel_wear_pct": 4.0,
+            "imu_mount_deg": 2.0, "sensor_dropout_pct": 5.0, "loop_jitter_pct": 20.0,
         }
     # default: "real_world"
     return {
@@ -107,6 +111,7 @@ def default_criteria(tier: str = "real_world") -> Dict[str, Any]:
         "pushes_on": True, "push_max_n": 5.0, "push_interval_s": 4.5,
         "actuator_sensor_on": True, "voltage_sag_min": 0.80,
         "latency_max_steps": 2, "imu_noise_scale": 1.0, "wheel_wear_pct": 2.0,
+            "imu_mount_deg": 1.0, "sensor_dropout_pct": 2.0, "loop_jitter_pct": 10.0,
     }
 
 
@@ -221,10 +226,12 @@ def apply_criteria_to_config(
         r.ball.com_offset_m = DP.const(0.0, "m", 0.0, 0.03)
         r.ball.mass_kg = DP.const(bm_nom, "kg", 0.05, 20.0)
 
-    # 4. External pushes
-    if criteria.get("pushes_on", False):
+    # 4. External pushes (always on for the push-recovery mission: that is what it trains)
+    if criteria.get("pushes_on", False) or mission == "push_recovery":
         fmax = max(0.5, float(criteria.get("push_max_n", 5.0)))
         iv = max(0.5, float(criteria.get("push_interval_s", 4.5)))
+        if mission == "push_recovery":            # harder and more often than the plain balance mission
+            fmax, iv = max(6.0, 1.5 * fmax), max(1.0, 0.6 * iv)
         d.enabled = True
         d.target_body = "head"
         d.magnitude_n = DP.uniform(0.3 * fmax, fmax, "N", 0.0, 500.0)
@@ -249,6 +256,13 @@ def apply_criteria_to_config(
             DP.uniform(-wear, wear, "frac", -0.2, 0.2) if wear > 0 else DP.const(0.0, "frac", -0.2, 0.2)
             for _ in range(3)
         ]
+        mt = max(0.0, float(criteria.get("imu_mount_deg", 0.0)))
+        drop = max(0.0, float(criteria.get("sensor_dropout_pct", 0.0)) / 100.0)
+        jit = max(0.0, float(criteria.get("loop_jitter_pct", 0.0)) / 100.0)
+        r.imu.mount_tilt_deg = DP.uniform(0.0, mt, "deg", 0, 10) if mt > 0 else DP.const(0.0, "deg", 0, 10)
+        r.imu.dropout_prob = DP.uniform(0.0, drop, "prob", 0, 0.5) if drop > 0 else DP.const(0.0, "prob", 0, 0.5)
+        r.actuators.loop_jitter_prob = (DP.uniform(0.0, jit, "prob", 0, 0.5) if jit > 0
+                                        else DP.const(0.0, "prob", 0, 0.5))
     else:
         r.actuators.voltage_torque_scale = DP.const(1.0, "x", 0.1, 1.5)
         r.actuators.deadband_rads = DP.const(0.0, "rad/s", 0.0, 2.0)
@@ -258,6 +272,9 @@ def apply_criteria_to_config(
         r.imu.accel_noise_std_ms2 = DP.const(0.0, "m/s^2", 0, 3.0)
         r.imu.encoder_noise_std_rads = DP.const(0.0, "rad/s", 0, 2.0)
         r.wheels.diameter_offset_frac = [DP.const(0.0, "frac", -0.2, 0.2) for _ in range(3)]
+        r.imu.mount_tilt_deg = DP.const(0.0, "deg", 0, 10)
+        r.imu.dropout_prob = DP.const(0.0, "prob", 0, 0.5)
+        r.actuators.loop_jitter_prob = DP.const(0.0, "prob", 0, 0.5)
 
     if reward_preset and reward_preset in REWARD_PRESETS:
         for k, val in REWARD_PRESETS[reward_preset].items():
@@ -506,7 +523,7 @@ class SetupTrainingWizard(QtWidgets.QDialog):
     def __init__(self, mw, session: Optional[WizardSession] = None, session_path: Optional[str] = None):
         super().__init__(mw)
         self.mw = mw
-        self.setWindowTitle("BB-8 Setup & Training Wizard")
+        self.setWindowTitle("BB-8 training setup wizard (simulator)")
         self.resize(1180, 790)
         self.setModal(False)
 
@@ -779,7 +796,29 @@ class SetupTrainingWizard(QtWidgets.QDialog):
         f.addRow("CoM offset Y (+left / -right)", self.sp_head_com_y)
         self.sp_head_radius = _fspin(self.cfg.robot.head_radius_m * 1000.0, 50.0, 350.0, 5.0, 1, "mm")
         self.sp_head_radius.valueChanged.connect(self._on_com_spin_changed)
-        f.addRow("Head dome radius (visual)", self.sp_head_radius)
+        f.addRow("Head radius (half the width)", self.sp_head_radius)
+        self.sp_head_dome = _fspin(0.0, 0.0, 400.0, 5.0, 1, "mm")
+        self.sp_head_dome.setSpecialValueText("auto")
+        self.sp_head_dome.valueChanged.connect(self._on_com_spin_changed)
+        f.addRow("Dome height", self.sp_head_dome)
+        self.sp_head_collar = _fspin(0.0, 0.0, 300.0, 5.0, 1, "mm")
+        self.sp_head_collar.setSpecialValueText("auto")
+        self.sp_head_collar.valueChanged.connect(self._on_com_spin_changed)
+        f.addRow("Lower (cylindrical) part height", self.sp_head_collar)
+        self.sp_head_clear = _fspin(0.0, 0.0, 100.0, 1.0, 1, "mm")
+        self.sp_head_clear.valueChanged.connect(self._on_com_spin_changed)
+        f.addRow("Extra gap above the ball", self.sp_head_clear)
+        irow = QtWidgets.QHBoxLayout()
+        self.sp_head_I = []
+        for lbl in ("Ixx", "Iyy", "Izz"):
+            sp_ = _fspin(0.0, 0.0, 2.0, 0.001, 5, "kg·m²")
+            sp_.setSpecialValueText(f"{lbl} auto")
+            sp_.setToolTip("Head inertia about its CoM. Leave all three on 'auto' to estimate it from mass and size; "
+                           "enter measured values (bifilar pendulum) for a more accurate model.")
+            sp_.valueChanged.connect(self._on_com_spin_changed)
+            self.sp_head_I.append(sp_)
+            irow.addWidget(sp_)
+        f.addRow("Head inertia", irow)
 
         self.lbl_com_readout = QtWidgets.QLabel()
         self.lbl_com_readout.setWordWrap(True)
@@ -967,7 +1006,47 @@ class SetupTrainingWizard(QtWidgets.QDialog):
         self.sp_wear = _fspin(2.0, 0.0, 10.0, 0.5, 1, "% ±")
         self.sp_wear.valueChanged.connect(self._on_criteria_changed)
         af.addRow("Asymmetric wheel diameter wear", self.sp_wear)
+        self.sp_mount = _fspin(1.0, 0.0, 5.0, 0.25, 2, "deg max")
+        self.sp_mount.setToolTip("The IMU board is never perfectly level: a constant tilt error per episode")
+        self.sp_mount.valueChanged.connect(self._on_criteria_changed)
+        af.addRow("IMU mounting tilt", self.sp_mount)
+        self.sp_dropout = _fspin(2.0, 0.0, 20.0, 0.5, 1, "% of samples")
+        self.sp_dropout.setToolTip("I2C hiccups: sometimes the IMU / encoder data is the previous sample again")
+        self.sp_dropout.valueChanged.connect(self._on_criteria_changed)
+        af.addRow("Stale sensor samples", self.sp_dropout)
+        self.sp_jitter = _fspin(10.0, 0.0, 50.0, 1.0, 0, "% of steps")
+        self.sp_jitter.setToolTip("The Jetson's control loop is sometimes a little late or early (one physics step)")
+        self.sp_jitter.valueChanged.connect(self._on_criteria_changed)
+        af.addRow("Control loop timing jitter", self.sp_jitter)
         v.addWidget(g_act)
+
+        # 6. Parameter uncertainty: every value +-%
+        g_unc = QtWidgets.QGroupBox("6. Parameter Uncertainty — every value you entered ± %")
+        uf = QtWidgets.QFormLayout(g_unc)
+        unc_note = QtWidgets.QLabel(
+            "On a share of the episodes <b>every</b> value from steps 2-4 (sizes, masses, CoM, motor data) and the "
+            "centre of every range above is shifted by a random ± percent. Your measurements are never exact - "
+            "this teaches the robot not to depend on them. Training needs clearly more steps (plan 1.5-2x). "
+            "<b>Can be changed while training runs</b>; it applies from the next episodes.")
+        unc_note.setWordWrap(True)
+        unc_note.setObjectName("muted")
+        uf.addRow(unc_note)
+        self.sp_unc_pct = _fspin(0.0, 0.0, 30.0, 0.5, 1, "% ±")
+        self.sp_unc_pct.setSpecialValueText("off")
+        self.sp_unc_frac = _fspin(30.0, 0.0, 100.0, 5.0, 0, "% of episodes")
+        self.sp_unc_start = _ispin(0, 0, 2_000_000_000, 100_000, "steps")
+        self.chk_unc_geom = QtWidgets.QCheckBox("Include sizes and angles (ball, wheels, zenith, head)")
+        for w_ in (self.sp_unc_pct, self.sp_unc_frac, self.sp_unc_start):
+            w_.valueChanged.connect(self._on_uncertainty_changed)
+        self.chk_unc_geom.toggled.connect(self._on_uncertainty_changed)
+        uf.addRow("Uncertainty", self.sp_unc_pct)
+        uf.addRow("Applied to", self.sp_unc_frac)
+        uf.addRow("Start after", self.sp_unc_start)
+        uf.addRow(self.chk_unc_geom)
+        self.lbl_unc_live = QtWidgets.QLabel("")
+        self.lbl_unc_live.setObjectName("muted")
+        uf.addRow(self.lbl_unc_live)
+        v.addWidget(g_unc)
 
         # Live preview of resulting settings
         g_prev = QtWidgets.QGroupBox("Resulting Training Environment Preview")
@@ -1211,6 +1290,19 @@ class SetupTrainingWizard(QtWidgets.QDialog):
             self.sp_latency.setValue(int(c.get("latency_max_steps", 2)))
             self.sp_imu_scale.setValue(float(c.get("imu_noise_scale", 1.0)))
             self.sp_wear.setValue(float(c.get("wheel_wear_pct", 2.0)))
+            self.sp_mount.setValue(float(c.get("imu_mount_deg", 1.0)))
+            self.sp_dropout.setValue(float(c.get("sensor_dropout_pct", 2.0)))
+            self.sp_jitter.setValue(float(c.get("loop_jitter_pct", 10.0)))
+            u = self.cfg.uncertainty
+            self.sp_unc_pct.setValue(u.percent)
+            self.sp_unc_frac.setValue(u.episode_fraction * 100.0)
+            self.sp_unc_start.setValue(u.start_after_steps)
+            self.chk_unc_geom.setChecked(u.include_geometry)
+            self.sp_head_dome.setValue(rc.head_dome_height_m * 1000.0)
+            self.sp_head_collar.setValue(rc.head_collar_height_m * 1000.0)
+            self.sp_head_clear.setValue(rc.head_clearance_m * 1000.0)
+            for sp_, val in zip(self.sp_head_I, rc.head_inertia_kgm2):
+                sp_.setValue(val)
             # Step 6
             self.sp_ep_s.setValue(self.cfg.episode.max_episode_s)
             self.sp_fall_deg.setValue(self.cfg.episode.fall_tilt_deg)
@@ -1246,7 +1338,11 @@ class SetupTrainingWizard(QtWidgets.QDialog):
         rc = self.cfg.robot
         rc.ball_radius_m = self.sp_ball_diam.value() / 200.0
         bm = self.sp_ball_mass.value()
-        self.cfg.randomization.ball.mass_kg = DP.const(bm, "kg", 0.05, 20.0)
+        old_dp = self.cfg.randomization.ball.mass_kg
+        nom = old_dp.nominal()
+        # move the whole mass distribution to the new nominal, keeping its randomization range
+        self.cfg.randomization.ball.mass_kg = (_scale_dp(old_dp, bm / nom) if nom > 1e-9
+                                               else DP.const(bm, "kg", 0.05, 20.0))
         rc.ball_inertia_factor = self.sp_ball_inertia.value()
         rc.zenith_angle_deg = self.sl_zenith.value() / 10.0
         self.lbl_zenith.setText(f"{rc.zenith_angle_deg:.1f}°")
@@ -1284,6 +1380,10 @@ class SetupTrainingWizard(QtWidgets.QDialog):
         rc.head_cog_offset_x_m = self.sp_head_com_x.value() / 1000.0
         rc.head_cog_offset_y_m = self.sp_head_com_y.value() / 1000.0
         rc.head_radius_m = self.sp_head_radius.value() / 1000.0
+        rc.head_dome_height_m = self.sp_head_dome.value() / 1000.0
+        rc.head_collar_height_m = self.sp_head_collar.value() / 1000.0
+        rc.head_clearance_m = self.sp_head_clear.value() / 1000.0
+        rc.head_inertia_kgm2 = [sp_.value() for sp_ in self.sp_head_I]
         self._update_com_visuals()
         self._sync_session_config()
 
@@ -1350,6 +1450,9 @@ class SetupTrainingWizard(QtWidgets.QDialog):
             self.sp_latency.setValue(c["latency_max_steps"])
             self.sp_imu_scale.setValue(c["imu_noise_scale"])
             self.sp_wear.setValue(c["wheel_wear_pct"])
+            self.sp_mount.setValue(c.get("imu_mount_deg", 0.0))
+            self.sp_dropout.setValue(c.get("sensor_dropout_pct", 0.0))
+            self.sp_jitter.setValue(c.get("loop_jitter_pct", 0.0))
         finally:
             self._syncing = False
         self._on_criteria_changed(mark_custom=False)
@@ -1387,9 +1490,27 @@ class SetupTrainingWizard(QtWidgets.QDialog):
             "latency_max_steps": self.sp_latency.value(),
             "imu_noise_scale": self.sp_imu_scale.value(),
             "wheel_wear_pct": self.sp_wear.value(),
+            "imu_mount_deg": self.sp_mount.value(),
+            "sensor_dropout_pct": self.sp_dropout.value(),
+            "loop_jitter_pct": self.sp_jitter.value(),
         }
         self.cfg = apply_criteria_to_config(self.cfg, self.session.mission, self.session.criteria)
         self._update_com_visuals()
+        self._update_criteria_preview()
+        self._sync_session_config()
+
+    def _on_uncertainty_changed(self, *_) -> None:
+        if self._syncing:
+            return
+        u = self.cfg.uncertainty
+        u.percent, u.episode_fraction = self.sp_unc_pct.value(), self.sp_unc_frac.value() / 100.0
+        u.start_after_steps, u.include_geometry = self.sp_unc_start.value(), self.chk_unc_geom.isChecked()
+        if self.mw.trainer.running:              # live: straight to the running training
+            self.mw.set_uncertainty(u.percent, u.episode_fraction, u.include_geometry, u.start_after_steps)
+            self.lbl_unc_live.setText(f"Sent to the running training: ±{u.percent:g} % on "
+                                      f"{u.episode_fraction * 100:.0f} % of episodes.")
+        else:
+            self.lbl_unc_live.setText("")
         self._update_criteria_preview()
         self._sync_session_config()
 
@@ -1405,7 +1526,12 @@ class SetupTrainingWizard(QtWidgets.QDialog):
             f"dents={r.ball.dent_depth_m.describe()}, CoM={r.ball.com_offset_m.describe()}",
             f"• Pushes: {f'ON ({d.magnitude_n.describe()} every {d.interval_s.describe()})' if d.enabled else 'OFF'}",
             f"• Actuators: voltage={r.actuators.voltage_torque_scale.describe()}, "
-            f"latency={r.actuators.latency_steps.describe()}",
+            f"latency={r.actuators.latency_steps.describe()}, loop jitter={r.actuators.loop_jitter_prob.describe()}",
+            f"• IMU: mounting tilt={r.imu.mount_tilt_deg.describe()}, stale samples={r.imu.dropout_prob.describe()}",
+            (f"• Parameter uncertainty: ±{self.cfg.uncertainty.percent:g} % of every value on "
+             f"{self.cfg.uncertainty.episode_fraction * 100:.0f} % of episodes"
+             + (f", from {self.cfg.uncertainty.start_after_steps:,} steps" if self.cfg.uncertainty.start_after_steps
+                else "") if self.cfg.uncertainty.percent > 0 else "• Parameter uncertainty: off"),
         ]
         self.lbl_criteria_preview.setText("\n".join(lines))
 

@@ -231,7 +231,8 @@ constexpr bool  kIsClassicalController = true;
 void reset_controller();
 /** obs_raw: all 20 channels in the standard order -> action_norm[3] in [-1, 1] */
 void policy_forward(const float* obs_raw, float* action_norm);
-void compute_stepper_commands(
+/** Returns false (all outputs 0) if any sensor value is NaN/Inf - the caller must stop the motors. */
+bool compute_stepper_commands(
     {args},
     {outs});
 }}  // namespace bb8
@@ -284,14 +285,18 @@ void policy_forward(const float* o, float* out) {{
         out[i] = clampf((kJ[i][0] * w[0] + kJ[i][1] * w[1] + kJ[i][2] * w[2]) / kMaxW, -1.f, 1.f);
 }}
 
-void compute_stepper_commands({", ".join(f"float {c}" for c in chans)},
+bool compute_stepper_commands({", ".join(f"float {c}" for c in chans)},
     float* out_motor1_step_rate, float* out_motor2_step_rate, float* out_motor3_step_rate,
     float* out_motor1_rads, float* out_motor2_rads, float* out_motor3_rads) {{
     const float o[20] = {{{", ".join(chans)}}};
-    float a[3]; policy_forward(o, a);
+    bool ok = true;
+    for (int i = 0; i < 20; ++i) if (!std::isfinite(o[i])) ok = false;   // broken sensor value -> stop
+    float a[3] = {{0.f, 0.f, 0.f}};
+    if (ok) policy_forward(o, a);
     float* sr[3] = {{out_motor1_step_rate, out_motor2_step_rate, out_motor3_step_rate}};
     float* rd[3] = {{out_motor1_rads, out_motor2_rads, out_motor3_rads}};
     for (int i = 0; i < 3; ++i) {{ const float w = a[i] * kActionScale; *sr[i] = w * kStepsPerRad; if (rd[i]) *rd[i] = w; }}
+    return ok;
 }}
 }}  // namespace bb8
 extern "C" void bb8_policy_forward_c(const float* obs_raw, float* action_norm) {{ bb8::policy_forward(obs_raw, action_norm); }}

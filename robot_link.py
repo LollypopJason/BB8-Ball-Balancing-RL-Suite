@@ -190,20 +190,33 @@ def start_simulated_robot(cfg, policy_onnx: Optional[str] = None, python: Option
     with zipfile.ZipFile(z) as zf:
         zf.extractall(work)
     pkg = os.path.join(work, "bb8_jetson")
-    token, port = secrets.token_urlsafe(9), free_port()
+    token = secrets.token_urlsafe(9)
     py = python or sys.executable
-    proc = subprocess.Popen([py, "-u", os.path.join(pkg, "jetson_agent.py"), "--sim-only", "--repo", HERE,
-                             "--bind", "127.0.0.1", "--port", str(port), "--token", token, "--dir", pkg],
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    t0 = time.time()
-    while time.time() - t0 < 15:
-        try:
-            socket.create_connection(("127.0.0.1", port), timeout=0.3).close()
+    log_path = os.path.join(work, "agent.log")
+    for attempt in range(3):              # a "free" port can be taken by someone else before the agent binds it
+        port = free_port()
+        with open(log_path, "w") as log:
+            proc = subprocess.Popen([py, "-u", os.path.join(pkg, "jetson_agent.py"), "--sim-only", "--repo", HERE,
+                                     "--bind", "127.0.0.1", "--port", str(port), "--token", token, "--dir", pkg],
+                                    stdout=log, stderr=subprocess.STDOUT)
+        t0, up = time.time(), False
+        while time.time() - t0 < 15 and proc.poll() is None:
+            try:
+                socket.create_connection(("127.0.0.1", port), timeout=0.3).close()
+                up = True
+                break
+            except OSError:
+                time.sleep(0.1)
+        if up:
             break
-        except OSError:
-            if proc.poll() is not None:
-                raise RuntimeError("the simulated robot agent did not start")
-            time.sleep(0.1)
+        if proc.poll() is None:
+            proc.kill()
+        if attempt == 2:
+            try:
+                tail = open(log_path).read().strip().splitlines()[-3:]
+            except OSError:
+                tail = []
+            raise RuntimeError("the simulated robot agent did not start" + (": " + " | ".join(tail) if tail else ""))
     return {"proc": proc, "host": "127.0.0.1", "port": port, "token": token, "dir": pkg, "work": work}
 
 

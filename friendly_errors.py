@@ -245,7 +245,7 @@ def _module(t, msg, e):
     name = mod.group(1).split(".")[0] if mod else "a package"
     return Friendly("A Python package is missing",
                     f"'{name}' is not installed.",
-                    ["Run:  pip install -r requirements.txt", "Or use the packaged .exe, which includes everything."])
+                    ["Run:  pip install -r requirements.txt"])
 
 
 @rule(lambda t, m, e: "ffmpeg" in m)

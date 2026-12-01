@@ -148,6 +148,9 @@ class StepperBenchRLEnv(gym.Env):
     def set_target(self, *_a, **_k) -> None:
         pass
 
+    def set_uncertainty(self, *_a, **_k) -> None:
+        pass                                     # the bench has its own randomisation (bench_rl settings)
+
     def _lerp(self, nominal: float, lo: float, hi: float) -> float:
         return nominal + self.difficulty * (float(self.rng.uniform(lo, hi)) - nominal)
 

@@ -37,7 +37,8 @@ import numpy as np
 from gymnasium import spaces
 
 from config_and_distributions import (ALL_OBS_CHANNELS, ALL_OBS_SCALES, GRAVITY, AppConfig,
-                                      active_action_indices, active_obs_indices, default_config)
+                                      active_action_indices, active_obs_indices, default_config, geometry_key,
+                                      perturb_config)
 from mjcf_generator import (StructuralSample, build_xml, generate_validation_rig_xml, omniwheel_frames)
 from plugins import load_plugins
 
@@ -69,7 +70,7 @@ class BB8BalanceEnv(gym.Env):
 
     def __init__(self, config: Optional[AppConfig | dict] = None, render_mode: Optional[str] = None,
                  seed: Optional[int] = None, render_size: Tuple[int, int] = (640, 480),
-                 training: bool = True):
+                 training: bool = True, uncertainty: Optional[bool] = None):
         super().__init__()
         if isinstance(config, dict):
             config = AppConfig.from_dict(config)
@@ -79,6 +80,12 @@ class BB8BalanceEnv(gym.Env):
         self.render_mode = render_mode
         self.render_size = render_size
         self.training = training
+        # parameter uncertainty (UncertaintyConfig): training + evaluation envs, not the GUI viewport by default
+        u = self.cfg.uncertainty
+        self.unc_enabled = training if uncertainty is None else bool(uncertainty)
+        self.unc_pct, self.unc_frac, self.unc_geom = float(u.percent), float(u.episode_fraction), bool(u.include_geometry)
+        self._base_cfg = self.cfg
+        self.perturbed = False
         self._rng = np.random.default_rng(seed)
         self.model_version = 0
         self.difficulty = 1.0     # curriculum: 0 = nominal physics / no pushes, 1 = full randomisation
@@ -123,7 +130,7 @@ class BB8BalanceEnv(gym.Env):
                                 wheel_radii=radii, mesh_seed=int(self._rng.integers(1 << 30)))
 
     def _build(self, s: StructuralSample) -> None:
-        key = s.key(self.cfg.robot.omniwheel_model)
+        key = s.key(self.cfg.robot.omniwheel_model) + geometry_key(self.cfg.robot)
         if self.xml_override:
             key = ("override", hash(self.xml_override))
         if key == self._structural_key and self.model is not None:
@@ -152,6 +159,10 @@ class BB8BalanceEnv(gym.Env):
         self.ground_gids = [g for g in range(m.ngeom)
                             if (mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_GEOM, g) or "").startswith("ground_")]
         self.floor_gid = nid(mujoco.mjtObj.mjOBJ_GEOM, "ground_floor")
+        # every static surface (floor, heightfield, tiles, ramps, obstacles) tilts together for a sloped floor
+        self.tilt_gids = [g for g in range(m.ngeom) if m.geom_bodyid[g] == 0 and
+                          (mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_GEOM, g) or "").startswith(("ground_", "obst_"))]
+        self.tilt_nominal = {g: (m.geom_pos[g].copy(), m.geom_quat[g].copy()) for g in self.tilt_gids}
         self.roller_gids = set(g for g in range(m.ngeom)
                                if "_roller_" in (mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_GEOM, g) or ""))
         self.wheel_jids = [nid(mujoco.mjtObj.mjOBJ_JOINT, f"wheel{i}_joint") for i in (1, 2, 3)]
@@ -205,11 +216,14 @@ class BB8BalanceEnv(gym.Env):
             "cog": np.array([d(r.head.cog_dx_m), d(r.head.cog_dy_m), d(r.head.cog_dz_m)]),
             "v_scale": d(r.actuators.voltage_torque_scale), "deadband": d(r.actuators.deadband_rads),
             "latency": int(round(d(r.actuators.latency_steps))), "kv_scale": d(r.actuators.kv_scale),
+            "loop_jitter": d(r.actuators.loop_jitter_prob),
             "imu": {k: d(getattr(r.imu, k)) for k in r.imu.__dataclass_fields__},
             "tile_grip": {},
             "ground_tilt_rad": math.radians(d(self.cfg.terrain.ground_tilt_deg)),
             "ground_tilt_az": float(rng.uniform(0.0, 2.0 * math.pi)),
         }
+        mt, maz = math.radians(p["imu"]["mount_tilt_deg"]), rng.uniform(0.0, 2.0 * math.pi)
+        p["imu_mount"] = np.array([mt * math.cos(maz), mt * math.sin(maz), 0.0])   # roll, pitch bias [rad]
         com_dir = rng.normal(size=3)
         p["ball_com_vec"] = p["ball_com_off"] * com_dir / (np.linalg.norm(com_dir) + 1e-9)
         for g in self.ground_gids:
@@ -229,15 +243,17 @@ class BB8BalanceEnv(gym.Env):
         for g in self.ground_gids:
             f = p["tile_grip"].get(g, 1.0)
             m.geom_friction[g] = [p["ball_slide"] * f, p["ball_torsion"], p["ball_roll"] * f]
-        if self.floor_gid >= 0:
-            gt = float(p.get("ground_tilt_rad", 0.0))
-            if abs(gt) > 1e-6:
-                az = float(p.get("ground_tilt_az", 0.0))
-                q_floor = np.zeros(4)
-                mujoco.mju_axisAngle2Quat(q_floor, np.array([math.cos(az), math.sin(az), 0.0]), gt)
-                m.geom_quat[self.floor_gid] = q_floor
-            else:
-                m.geom_quat[self.floor_gid] = [1.0, 0.0, 0.0, 0.0]
+        gt, az = float(p.get("ground_tilt_rad", 0.0)), float(p.get("ground_tilt_az", 0.0))
+        q_tilt = np.zeros(4)
+        mujoco.mju_axisAngle2Quat(q_tilt, np.array([math.cos(az), math.sin(az), 0.0]), gt)
+        R_tilt = np.zeros(9)
+        mujoco.mju_quat2Mat(R_tilt, q_tilt)
+        R_tilt = R_tilt.reshape(3, 3)
+        for g, (pos0, quat0) in self.tilt_nominal.items():      # rotate all surfaces about the spawn point
+            q = np.zeros(4)
+            mujoco.mju_mulQuat(q, q_tilt, quat0)
+            m.geom_quat[g] = q
+            m.geom_pos[g] = R_tilt @ pos0
         m.geom_friction[self.ball_gid] = [p["ball_slide"], p["ball_torsion"], p["ball_roll"]]
         # head
         hm = max(0.1, p["head_mass"] - self.wheel_mass_total)
@@ -345,6 +361,10 @@ class BB8BalanceEnv(gym.Env):
         self.motor_torque = np.zeros(3)
         self.motor_cmd = np.zeros(3)
         self.imu_bias = np.zeros(9)
+        mount = self.p.get("imu_mount") if isinstance(self.p, dict) else None
+        if mount is not None:
+            self.imu_bias[0:3] = mount                     # crooked IMU board: constant tilt offset
+        self._stale = None
         self.fallen = False
         self.contact_lost_t = 0.0
         self.episode_return = 0.0
@@ -360,6 +380,7 @@ class BB8BalanceEnv(gym.Env):
         if seed is not None:
             self._rng = np.random.default_rng(seed)
         options = options or {}
+        self._episode_config()
         ideal = self.ideal
         self._build(self._sample_structural(ideal))
         self._sample_params(ideal)
@@ -380,13 +401,8 @@ class BB8BalanceEnv(gym.Env):
         mujoco.mju_mulQuat(q, q_tilt, q_yaw)
         a = self.ball_jadr
         d.qpos[a:a + 2] = [ep.spawn_x_m, ep.spawn_y_m]
-        if self.floor_gid >= 0 and abs(float(self.p.get("ground_tilt_rad", 0.0))) > 1e-6:
-            rmat = np.zeros(9)
-            mujoco.mju_quat2Mat(rmat, m.geom_quat[self.floor_gid])
-            n = rmat.reshape(3, 3)[:, 2]
-            fz = float(m.geom_pos[self.floor_gid, 2])
-            R = self.structural.ball_radius
-            d.qpos[a + 2] = fz + (R - n[0] * ep.spawn_x_m - n[1] * ep.spawn_y_m) / max(float(n[2]), 0.5) + 0.0005
+        d.qpos[a + 2] = self._ground_height(ep.spawn_x_m, ep.spawn_y_m) + \
+            self.structural.ball_radius / max(math.cos(float(self.p.get("ground_tilt_rad", 0.0))), 0.5) + 0.0005
         if self.roller_mode:
             h = self.head_jadr
             d.qpos[h:h + 3] = d.qpos[a:a + 3]
@@ -413,6 +429,20 @@ class BB8BalanceEnv(gym.Env):
         obs_full = self._observe()
         return self._mask_obs(obs_full), self._info(obs_full, 0.0)
 
+    def _ground_height(self, x: float, y: float) -> float:
+        """Height of whatever surface is below (x, y) - floor, heightfield, tile, ramp, tilted or not."""
+        m, d = self.model, self.data
+        a = self.ball_jadr
+        keep = d.qpos.copy()
+        d.qpos[a + 2] = 100.0                        # move the robot out of the way of the ray
+        if self.roller_mode:
+            d.qpos[self.head_jadr + 2] = 100.0
+        mujoco.mj_kinematics(m, d)
+        gid = np.zeros(1, dtype=np.int32)
+        dist = mujoco.mj_ray(m, d, np.array([x, y, 10.0]), np.array([0.0, 0.0, -1.0]), None, 1, -1, gid)
+        d.qpos[:] = keep
+        return 10.0 - dist if dist >= 0 else 0.0
+
     # ---------------------------------------------------------------- API
     def _draw(self, dp, ideal: bool) -> float:
         """Sample a DistributionParameter, shrunk toward its nominal value by the curriculum difficulty."""
@@ -421,6 +451,22 @@ class BB8BalanceEnv(gym.Env):
             return x
         nom = dp.nominal()
         return nom + max(0.0, self.difficulty) * (x - nom)
+
+    def set_uncertainty(self, percent: float, episode_fraction: Optional[float] = None,
+                        include_geometry: Optional[bool] = None) -> None:
+        """Change the parameter uncertainty while training runs (applies from the next episode)."""
+        self.unc_pct = max(0.0, float(percent))
+        if episode_fraction is not None:
+            self.unc_frac = min(1.0, max(0.0, float(episode_fraction)))
+        if include_geometry is not None:
+            self.unc_geom = bool(include_geometry)
+
+    def _episode_config(self) -> None:
+        """Pick this episode's config: the user's values, or (sometimes) all of them shifted by +-unc_pct %."""
+        base = self._base_cfg if self.perturbed else self.cfg     # the GUI may have replaced self.cfg meanwhile
+        self._base_cfg = base
+        self.perturbed = bool(self.unc_enabled and self.unc_pct > 0 and self._rng.random() < self.unc_frac)
+        self.cfg = perturb_config(base, self.unc_pct, self._rng, self.unc_geom) if self.perturbed else base
 
     def set_difficulty(self, d: float) -> None:
         """Curriculum hook (applied from the next reset; pushes scale immediately)."""
@@ -566,7 +612,11 @@ class BB8BalanceEnv(gym.Env):
         roller, torque_mode = self.roller_mode, self.torque_mode
         fr = m.actuator_forcerange
         ws = self._wheel_speeds()
-        for _ in range(rc.frame_skip):
+        n_sub = rc.frame_skip
+        jit = self.p.get("loop_jitter", 0.0)
+        if jit > 0 and self._rng.random() < jit:                     # control loop a little late / early
+            n_sub = max(1, n_sub + (1 if self._rng.random() < 0.5 else -1))
+        for _ in range(n_sub):
             x = np.minimum(np.maximum((np.abs(ws) - corner) / span, 0.0), 1.0)
             lim_step = tq * (1.0 - drop * x)
             limit = lim_step if roller else np.minimum(lim_step, trac)
@@ -648,8 +698,14 @@ class BB8BalanceEnv(gym.Env):
         rpy[2] = float(wrap_pi(rpy[2]))
         gyro = gyro + self.imu_bias[3:6] + rng.normal(0, ip["gyro_noise_std_rads"], 3)
         acc = acc + self.imu_bias[6:9] + rng.normal(0, ip["accel_noise_std_ms2"], 3)
+        mount = self.p.get("imu_mount")
+        if mount is not None and mount.any():                # the tilted board also sees gravity rotated
+            acc = acc - np.cross(mount, acc)
         enc_v = self.enc_vel + rng.normal(0, ip["encoder_noise_std_rads"], 3)
         enc_p = wrap_pi(self.enc_pos)
+        if self._stale is not None and ip.get("dropout_prob", 0.0) > 0 and rng.random() < ip["dropout_prob"]:
+            rpy, gyro, acc, enc_v, enc_p = (x.copy() for x in self._stale)    # I2C hiccup: last sample again
+        self._stale = (rpy.copy(), gyro.copy(), acc.copy(), np.asarray(enc_v).copy(), np.asarray(enc_p).copy())
         # target error in the (IMU-yaw) heading frame; without a waypoint it points back to the spawn
         # point (= odometry origin on the real robot) so the policy can observe and hold its position
         home = self.target if self.target_enabled else (

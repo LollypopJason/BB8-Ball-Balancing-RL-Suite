@@ -399,8 +399,9 @@ MotorOutput compute_commands(const SensorInput& in);
 /** Hardware-level entry point. All sensor channels are listed (masked ones are ignored).
 {arg_docs}
  *  Outputs: {'motor torque [N*m]' if torque else 'signed stepper step rate [micro-steps/s] (sign = DIR pin)'}
- *  for motors whose action is masked the output is 0. */
-void {fn}(
+ *  for motors whose action is masked the output is 0.
+ *  Returns false (and all outputs 0) if a sensor value is NaN/Inf, e.g. an I2C glitch: stop the motors. */
+bool {fn}(
     {in_args},
     {out_args}{rads_args});
 
@@ -523,13 +524,14 @@ MotorOutput compute_commands(const SensorInput& in) {{
     return out;
 }}
 
-void {fn}({params_sig}) {{
+bool {fn}({params_sig}) {{
 {unused}
     float obs[{snap.n_obs}];
 {gather}
     float act[{snap.n_act}];
-    policy_forward(obs, act);
+    const bool ok = policy_forward_safe(obs, act);   // NaN/Inf sensor value -> all outputs 0, returns false
 {chr(10).join(outs)}
+    return ok;
 }}
 
 }}  // namespace bb8
@@ -743,7 +745,7 @@ def evaluate_policy(policy_fn, cfg: AppConfig, episodes: int = 5, seed: int = 12
     c = cfg.copy()
     if max_seconds:
         c.episode.max_episode_s = max_seconds
-    env = BB8BalanceEnv(c, seed=seed, training=False)
+    env = BB8BalanceEnv(c, seed=seed, training=False, uncertainty=c.uncertainty.percent > 0)
     env.set_difficulty(difficulty)
     surv, tilt, falls, drift = [], [], 0, []
     for ep in range(episodes):
@@ -975,9 +977,31 @@ def _training_loop(cfg: AppConfig, msg_q, cmd_q, pause_ev, stop_ev, resume_path,
             self.difficulty = tc.curriculum_start if tc.curriculum else 1.0
             self.surv: List[float] = []
             self.eps_at_level = 0
+            self.unc = dict(percent=cfg.uncertainty.percent, fraction=cfg.uncertainty.episode_fraction,
+                            geometry=cfg.uncertainty.include_geometry, start_after=cfg.uncertainty.start_after_steps)
+            self.unc_active = None
+
+        def apply_uncertainty(self, announce: bool = True) -> None:
+            """Push the uncertainty to every env (0 until start_after steps) and to the evaluation config."""
+            u = self.unc
+            active = u["percent"] > 0 and self.num_timesteps >= u["start_after"]
+            pct = u["percent"] if active else 0.0
+            self.training_env.env_method("set_uncertainty", pct, u["fraction"], u["geometry"])
+            cfg.uncertainty.percent, cfg.uncertainty.episode_fraction = pct, u["fraction"]
+            cfg.uncertainty.include_geometry = u["geometry"]
+            if announce and (active, pct) != self.unc_active:
+                _send(msg_q, {"type": "uncertainty", "percent": pct, "fraction": u["fraction"],
+                              "timesteps": self.num_timesteps})
+                _send(msg_q, {"type": "log", "text": (f"Parameter uncertainty +-{pct:g} % on {u['fraction'] * 100:.0f} % "
+                                                      f"of episodes" if active else
+                                                      ("Parameter uncertainty off" if u["percent"] <= 0 else
+                                                       f"Parameter uncertainty +-{u['percent']:g} % starts at "
+                                                       f"{u['start_after']:,} steps"))})
+            self.unc_active = (active, pct)
 
         def _on_training_start(self) -> None:
             self.training_env.env_method("set_difficulty", self.difficulty)
+            self.apply_uncertainty()
             _send(msg_q, {"type": "curriculum", "difficulty": self.difficulty, "timesteps": self.num_timesteps})
             self.last_eval = self.num_timesteps
             self.evaluate()        # baseline = the warm-started (or cold-start) policy
@@ -1062,6 +1086,11 @@ def _training_loop(cfg: AppConfig, msg_q, cmd_q, pause_ev, stop_ev, resume_path,
                     self.grid_count = int(c.get("count", self.grid_count))
                 elif kind == "save":
                     self.save("manual", c.get("req"))
+                elif kind == "set_uncertainty":          # live change from the GUI / wizard
+                    for k in ("percent", "fraction", "geometry", "start_after"):
+                        if c.get(k) is not None:
+                            self.unc[k] = c[k]
+                    self.apply_uncertainty()
                 elif kind == "set_target":
                     self.training_env.env_method("set_target", c["x"], c["y"], c.get("enabled", True))
                 elif kind == "export_best":
@@ -1105,6 +1134,9 @@ def _training_loop(cfg: AppConfig, msg_q, cmd_q, pause_ev, stop_ev, resume_path,
                     self.progress_w.writerow(row + [round(self.difficulty, 3)])
                     _send(msg_q, {"type": "episode", "timesteps": self.num_timesteps, "difficulty": self.difficulty, **st})
                     self.curriculum_update(st["survival_s"])
+            if self.unc["percent"] > 0 and not (self.unc_active or (False,))[0] and \
+                    self.num_timesteps >= self.unc["start_after"]:
+                self.apply_uncertainty()                 # scheduled start reached
             if self.num_timesteps - self.last_eval >= tc.eval_every_steps:
                 self.last_eval = self.num_timesteps
                 self.evaluate()

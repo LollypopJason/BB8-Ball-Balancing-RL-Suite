@@ -420,10 +420,10 @@ def generate_bb8_xml(cfg: AppConfig, structural: Optional[StructuralSample] = No
     # head geometry heights (frame origin = ball centre)
     Rh = rc.head_radius_m
     top_wheel = max(f.center[2] + f.radius * math.cos(f.zenith) for f in frames)
-    plate_z = max(R + 0.015, top_wheel + 0.012)
-    collar_h = 0.24 * Rh                      # cylindrical lower section of the head
+    plate_z = max(R + 0.015, top_wheel + 0.012) + max(0.0, rc.head_clearance_m)
+    collar_h = rc.head_collar_height_m if rc.head_collar_height_m > 0 else 0.24 * Rh   # cylindrical lower part
     dome_z = plate_z + collar_h
-    dome_h = max(0.06, rc.head_radius_m * 0.66)
+    dome_h = rc.head_dome_height_m if rc.head_dome_height_m > 0 else max(0.06, rc.head_radius_m * 0.66)
     dv, df = dome_mesh(Rh, dome_h, segments=48, rings=14)
     assets.append(_mesh_asset("dome_mesh", dv, df))
     assets.append(_bb8_decor_assets(R))
@@ -459,6 +459,11 @@ def generate_bb8_xml(cfg: AppConfig, structural: Optional[StructuralSample] = No
     rh, hh = 0.75 * Rh, 0.14
     ih = (head_body_mass * (3 * rh ** 2 + hh ** 2) / 12, head_body_mass * (3 * rh ** 2 + hh ** 2) / 12,
           head_body_mass * rh ** 2 / 2)
+    if all(v > 0 for v in rc.head_inertia_kgm2):          # measured head inertia (about the head CoM)
+        ih = tuple(float(v) for v in rc.head_inertia_kgm2)
+        if not (ih[0] + ih[1] >= ih[2] and ih[1] + ih[2] >= ih[0] and ih[0] + ih[2] >= ih[1]):
+            raise ValueError(f"head inertia {ih} is not physically possible: each value must be <= the sum of the "
+                             f"other two (check the units: kg*m^2)")
     cog_x = rc.head_cog_offset_x_m
     cog_y = rc.head_cog_offset_y_m
     cog_z = R + rc.head_cog_height_m

@@ -46,7 +46,10 @@ TOOLTIPS: Dict[str, str] = {
                                                "centre of mass relative to the vertical axis of the ball [m].",
     "RobotGeometryConfig.head_cog_offset_y_m": "Nominal left/right (+Y = left) offset of the head unit's "
                                                "centre of mass relative to the vertical axis of the ball [m].",
-    "RobotGeometryConfig.head_radius_m": "Visual head dome radius.",
+    "RobotGeometryConfig.head_radius_m": "Head radius = half the head's width. Also used for the estimated inertia.",
+    "RobotGeometryConfig.head_dome_height_m": "Height of the rounded top part (0 = auto: 0.66 x radius).",
+    "RobotGeometryConfig.head_collar_height_m": "Height of the cylindrical lower part of the head (0 = auto: 0.24 x radius).",
+    "RobotGeometryConfig.head_clearance_m": "Extra gap between the ball / wheels and the head plate (raises the whole shell).",
     "RobotGeometryConfig.imu_height_m": "Height of the Arduino IMU above the ball top (affects measured acceleration).",
     "RobotGeometryConfig.stepper_holding_torque_nm": "Datasheet holding torque (JK42HS40-1704-83AF: 0.41 N*m).",
     "RobotGeometryConfig.tmc2208_microsteps": "Microsteps per full step (TMC2208 MRES). Used for step-rate output and quantisation.",
@@ -91,7 +94,8 @@ TOOLTIPS: Dict[str, str] = {
     "TrainingConfig.algorithm": "PPO is robust and the default. SAC is more sample-efficient but needs tuning.",
     "TrainingConfig.n_envs": "Parallel simulations. ~1-2 per CPU core.",
     "TrainingConfig.vec_env": "Subproc = one process per env (fast on multi-core).",
-    "TrainingConfig.total_timesteps": "Training length in control steps (100 steps = 1 simulated second).",
+    "TrainingConfig.total_timesteps": "Training length in control steps (100 steps = 1 simulated second). "
+                                      "With parameter uncertainty on, plan 1.5-2x more steps.",
     "TrainingConfig.learning_rate": "Adam learning rate.",
     "TrainingConfig.n_steps": "PPO rollout length per env before each update.",
     "TrainingConfig.batch_size": "Minibatch size of the PPO update.",

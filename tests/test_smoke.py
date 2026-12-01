@@ -633,6 +633,162 @@ def SB_load(path, cfg):
     return SB.load_trace_csv(path, cfg)                        # the runner's log imports into the app
 
 
+def test_parameter_uncertainty():
+    """'Every value +-%': perturbed copies, per-episode application, live change, GUI env unaffected."""
+    from config_and_distributions import geometry_key, perturb_config
+    c = default_config()
+    p = perturb_config(c, 5.0, np.random.default_rng(1))
+    rc0, rc1 = c.robot, p.robot
+    for k in ("ball_radius_m", "zenith_angle_deg", "head_mass_kg", "head_cog_height_m", "stepper_holding_torque_nm"):
+        a, b = getattr(rc0, k), getattr(rc1, k)
+        assert a != b and abs(b / a - 1) <= 0.05 + 1e-9, k
+    assert abs(rc1.head_cog_offset_x_m) <= 0.05 * 0.15 + 1e-12 and rc1.head_cog_offset_x_m != 0
+    assert all(abs(x - y) <= 1.0 + 1e-9 for x, y in zip(rc1.wheel_azimuths_deg, rc0.wheel_azimuths_deg))
+    lo0, lo1 = c.randomization.ball.mass_kg.low, p.randomization.ball.mass_kg.low
+    assert lo0 != lo1 and abs(lo1 / lo0 - 1) <= 0.05 + 1e-9
+    assert c.robot.control_hz == p.robot.control_hz and c.robot.physics_timestep_s == p.robot.physics_timestep_s
+    q = perturb_config(c, 5.0, np.random.default_rng(1), include_geometry=False)
+    assert geometry_key(q.robot) == geometry_key(c.robot) and q.robot.stepper_kv != c.robot.stepper_kv
+    assert perturb_config(c, 0.0, np.random.default_rng(1)) is c
+    # in the env: every episode perturbed at fraction 1, none at 0, rebuilds only for geometry
+    c.uncertainty.percent, c.uncertainty.episode_fraction = 5.0, 1.0
+    env = BB8BalanceEnv(c, seed=3, training=True)
+    zen = []
+    for sd in range(4):
+        env.reset(seed=sd)
+        zen.append(env.cfg.robot.zenith_angle_deg)
+        assert env.perturbed
+    assert len(set(zen)) == 4 and all(abs(z / 31.0 - 1) <= 0.05 for z in zen)
+    env.set_uncertainty(0.0)                                   # live change
+    env.reset(seed=9)
+    assert not env.perturbed and env.cfg.robot.zenith_angle_deg == 31.0
+    for _ in range(50):
+        env.step(np.zeros(3))
+    gui_env = BB8BalanceEnv(c, seed=3, training=False)          # the GUI viewport stays on your numbers
+    gui_env.reset(seed=1)
+    assert not gui_env.perturbed
+
+
+def test_ground_slope_and_realism_sources():
+    import mujoco
+    from config_and_distributions import DP, apply_robustness_preset
+    # sloped floor together with rough ground: every surface tilts, the ball starts on it, never inside it
+    c = apply_robustness_preset(default_config(), "real_world")
+    c.terrain.ground_tilt_deg = DP.const(5.0, "deg", 0, 20)
+    c.disturbance.enabled = False
+    env = BB8BalanceEnv(c, training=False)
+    env.set_difficulty(1.0)
+    env.reset(seed=2)
+    m, d = env.model, env.data
+    mujoco.mj_forward(m, d)
+    assert all(d.contact[i].dist > -1e-4 for i in range(d.ncon)), "ball starts inside the ground"
+    hf = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_GEOM, "ground_hfield")
+    assert hf in env.tilt_gids and abs(m.geom_quat[hf][0] - np.cos(np.radians(5) / 2)) < 1e-6
+    for _ in range(30):
+        env.step(np.zeros(3))
+    touching = {mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_GEOM, d.contact[i].geom1) for i in range(d.ncon)}
+    assert "ground_hfield" in touching and np.linalg.norm(env.ball_pos()[:2]) > 0.002     # rolls on the slope
+    # IMU mounting tilt -> constant attitude offset; stale samples repeat; loop jitter changes physics steps
+    c = default_config()
+    for k in c.randomization.imu.__dataclass_fields__:
+        if k.endswith("_std_rad") or k.endswith("_std_rads") or k.endswith("_std_ms2"):
+            setattr(c.randomization.imu, k, DP.const(0.0, "", 0, 1))
+    c.randomization.imu.mount_tilt_deg = DP.const(2.0, "deg", 0, 10)
+    c.disturbance.enabled = False
+    env = BB8BalanceEnv(c, training=False)
+    env.reset(seed=4)
+    off = np.degrees(np.linalg.norm(env.p["imu_mount"][:2]))
+    assert abs(off - 2.0) < 1e-6 and np.allclose(env.imu_bias[0:2], env.p["imu_mount"][:2])
+    c.randomization.imu.mount_tilt_deg = DP.const(0.0, "deg", 0, 10)
+    c.randomization.imu.dropout_prob = DP.const(0.5, "prob", 0, 0.5)
+    env = BB8BalanceEnv(c, training=False)
+    env.reset(seed=5)
+    same = 0
+    prev = env._observe()[:3]
+    for _ in range(200):
+        _, _, _, _, info = env.step(np.array([0.3, -0.2, 0.1]))
+        cur = info["obs_full"][:3]
+        same += int(np.array_equal(cur, prev))
+        prev = cur
+    assert 60 < same < 140, same                     # ~half of the samples are stale
+    c.randomization.imu.dropout_prob = DP.const(0.0, "prob", 0, 0.5)
+    c.randomization.actuators.loop_jitter_prob = DP.const(0.5, "prob", 0, 0.5)
+    env = BB8BalanceEnv(c, training=False)
+    env.reset(seed=6)
+    t0 = env.data.time
+    for _ in range(200):
+        env.step(np.zeros(3))
+    dt = env.data.time - t0
+    assert abs(dt - 200 * env.dt_ctrl) > 1e-9 and abs(dt - 200 * env.dt_ctrl) < 0.2 * 200 * env.dt_ctrl
+
+
+def test_head_shape_options():
+    import mujoco
+    from mjcf_generator import build_xml
+    from bb8_gym_env import BB8BalanceEnv as Env
+    c = default_config()
+    base = Env(c, training=False)
+    hb = mujoco.mj_name2id(base.model, mujoco.mjtObj.mjOBJ_BODY, "head")
+    gid = lambda e, n: mujoco.mj_name2id(e.model, mujoco.mjtObj.mjOBJ_GEOM, n)
+
+    def dome_height(e):     # MuJoCo re-centres + rotates meshes onto principal axes: height = smallest extent
+        mid = e.model.geom_dataid[gid(e, "head_dome")]
+        a, n = e.model.mesh_vertadr[mid], e.model.mesh_vertnum[mid]
+        v = e.model.mesh_vert[a:a + n]
+        return float(np.min(v.max(0) - v.min(0)))
+    c2 = default_config()
+    c2.robot.head_collar_height_m, c2.robot.head_clearance_m, c2.robot.head_dome_height_m = 0.08, 0.02, 0.15
+    c2.robot.head_inertia_kgm2 = [0.03, 0.03, 0.04]
+    e2 = Env(c2, training=False)
+    collar0 = 0.24 * c.robot.head_radius_m
+    plate = lambda e: e.model.geom_pos[gid(e, "head_plate")][2]
+    assert abs(plate(e2) - plate(base) - 0.02) < 1e-6                                  # extra gap
+    assert abs(e2.model.geom_size[gid(e2, "head_collar")][1] - 0.04) < 1e-6            # collar half height
+    assert abs(base.model.geom_size[gid(base, "head_collar")][1] - collar0 / 2) < 1e-6
+    assert abs(dome_height(e2) - 0.15) < 2e-3 and abs(dome_height(base) - 0.66 * 0.15) < 2e-3
+    nom = e2.nom_head_inertia
+    assert np.allclose(nom, [0.03, 0.03, 0.04], rtol=1e-3), nom
+    assert not np.allclose(base.model.body_inertia[hb], [0.03, 0.03, 0.04])
+    c2.robot.head_inertia_kgm2 = [0.01, 0.01, 0.05]             # impossible inertia -> clear error
+    try:
+        build_xml(c2, base.structural)
+        raise AssertionError("impossible inertia accepted")
+    except ValueError as e:
+        assert "not physically possible" in str(e)
+
+
+def test_jetson_cpp_runner_compiles_and_stops_on_bad_sensors():
+    gxx = shutil.which("g++")
+    if not gxx:
+        print("g++ not found - skipped")
+        return
+    from classical_controller import controller_from_config, generate_controller_cpp
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    d = tempfile.mkdtemp()
+    c = default_config()
+    generate_cpp(build_cold_start_snapshot(c), os.path.join(d, "rl"))
+    generate_controller_cpp(controller_from_config(c), os.path.join(d, "classical"))
+    for v in ("rl", "classical"):
+        src = os.path.join(d, v, "bb8_policy_inference.cpp")
+        subprocess.check_call([gxx, "-std=c++14", "-O1", "-Wall", "-Wextra", "-Werror", "-I", os.path.join(d, v),
+                               "-o", os.path.join(d, "runner_" + v), os.path.join(root, "deployment_jetson",
+                                                                                   "jetson_control_loop.cpp"),
+                               src, "-lpthread"])
+        main = os.path.join(d, v, "nan.cpp")
+        with open(main, "w") as f:
+            f.write('#include "bb8_policy_inference.h"\n#include <cmath>\n#include <cstdio>\nint main(){'
+                    'float s[3], w[3]; float x = 0.01f;'
+                    'bool ok = bb8::compute_stepper_commands(x,x,0,0,0,0,0,0,9.81f,0,0,0,0,0,0,0,0,0,0,0,'
+                    '&s[0],&s[1],&s[2],&w[0],&w[1],&w[2]);'
+                    'bool bad = bb8::compute_stepper_commands(NAN,x,0,0,0,0,0,0,9.81f,0,0,0,0,0,0,0,0,0,0,0,'
+                    '&s[0],&s[1],&s[2],&w[0],&w[1],&w[2]);'
+                    'printf("%d %d %g %g %g\\n", ok, bad, s[0], s[1], s[2]); return 0;}')
+        exe = os.path.join(d, v, "nan")
+        subprocess.check_call([gxx, "-std=c++14", "-Wall", "-I", os.path.join(d, v), "-o", exe, main, src])
+        out = subprocess.run([exe], capture_output=True, text=True).stdout.split()
+        assert out[:2] == ["1", "0"] and all(float(x) == 0.0 for x in out[2:]), (v, out)
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

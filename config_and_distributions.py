@@ -183,6 +183,11 @@ class RobotGeometryConfig:
     omniwheel_model: str = "virtual"         # "virtual" (Jacobian transmission) | "roller" (contact rollers)
     head_mass_kg: float = 2.2
     head_radius_m: float = 0.15              # head dome radius (30 cm head, BB-8 proportions)
+    head_dome_height_m: float = 0.0          # dome height above the collar (0 = auto: 0.66 x radius)
+    head_collar_height_m: float = 0.0        # height of the cylindrical lower part (0 = auto: 0.24 x radius)
+    head_clearance_m: float = 0.0            # extra gap between ball top / wheels and the head plate (visual + contact)
+    head_inertia_kgm2: List[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])   # Ixx Iyy Izz about the
+    # head CoM; all 0 = estimate from mass and size (measure with a bifilar pendulum for an accurate model)
     head_cog_height_m: float = 0.085         # CoG height above the top of the ball
     head_cog_offset_x_m: float = 0.0         # nominal head CoM offset along +X (forward) [m]
     head_cog_offset_y_m: float = 0.0         # nominal head CoM offset along +Y (left) [m]
@@ -267,6 +272,7 @@ class ActuatorRandomization:
     deadband_rads: DP = _u(0.0, 0.08, "rad/s", 0.0, 2.0)       # stepper low-speed deadband
     latency_steps: DP = _c(1.0, "ctrl steps", 0, 10)           # command latency (rounded)
     kv_scale: DP = _u(0.8, 1.2, "x", 0.1, 5)                   # servo stiffness variation
+    loop_jitter_prob: DP = _c(0.0, "prob", 0, 0.5)             # chance a control period is 1 physics step long/short
 
 
 @dataclass
@@ -279,6 +285,8 @@ class IMURandomization:
     accel_noise_std_ms2: DP = _u(0.02, 0.12, "m/s^2", 0, 3)
     accel_drift_std_ms2: DP = _u(0.0, 0.01, "m/s^2/sqrt(s)", 0, 1)
     encoder_noise_std_rads: DP = _u(0.0, 0.05, "rad/s", 0, 2)
+    mount_tilt_deg: DP = _c(0.0, "deg", 0, 10)        # IMU board not perfectly level: constant tilt bias
+    dropout_prob: DP = _c(0.0, "prob", 0, 0.5)        # chance per step that IMU/encoder data is stale (I2C hiccup)
 
 
 @dataclass
@@ -466,6 +474,18 @@ class StepperBenchConfig:
 
 
 @dataclass
+class UncertaintyConfig:
+    """'Uncertainty %': on a fraction of the episodes EVERY value you set (geometry, masses, CoM, motor data and the
+    centres of all randomisation ranges) is shifted by a random +-percent. The robot then never trains on exactly
+    the numbers you measured, so small measurement errors cannot break the policy. Costs training time: the
+    network needs more steps to master the extra variation. Can be changed while training runs."""
+    percent: float = 0.0                    # +- relative change of every value (0 = off)
+    episode_fraction: float = 0.3           # share of episodes that get a perturbed robot ("every now and then")
+    start_after_steps: int = 0              # only from this many training steps on (learn the basics first)
+    include_geometry: bool = True           # also ball / wheel / zenith / head dimensions (rebuilds those episodes)
+
+
+@dataclass
 class BenchRLConfig:
     """Reinforcement-learning task on the stepper bench (model 'Stepper Bench' -> Start training)."""
     task: str = "position"                  # "position": turn the shaft to target angles | "speed": track speeds
@@ -515,6 +535,7 @@ class AppConfig:
     plugins: PluginConfig = field(default_factory=PluginConfig)
     bench: StepperBenchConfig = field(default_factory=StepperBenchConfig)
     bench_rl: BenchRLConfig = field(default_factory=BenchRLConfig)
+    uncertainty: UncertaintyConfig = field(default_factory=UncertaintyConfig)
     workspace_dir: str = "workspace"
 
     # convenience ----------------------------------------------------------
@@ -665,6 +686,73 @@ def apply_ideal_preset(cfg: AppConfig) -> AppConfig:
     return out
 
 
+# ----------------------------------------------------------------------------- parameter uncertainty
+# Robot values that change the generated model (the episode gets a rebuilt MuJoCo model).
+UNCERTAIN_GEOMETRY_REL = ("ball_radius_m", "wheel_diameter_m", "wheel_width_m", "zenith_angle_deg", "head_mass_kg",
+                          "head_radius_m", "head_cog_height_m", "imu_height_m", "ball_inertia_factor")
+# Values with no natural scale (centred on 0): shifted by +-percent of this length / angle instead.
+UNCERTAIN_GEOMETRY_ABS = {"head_cog_offset_x_m": 0.15, "head_cog_offset_y_m": 0.15}
+UNCERTAIN_AZIMUTH_SCALE_DEG = 20.0          # +-5 % -> wheel mounting angle error +-1 deg
+# Robot values used by the motor model every step (no rebuild).
+UNCERTAIN_MOTOR_REL = ("stepper_holding_torque_nm", "stepper_rotor_inertia", "stepper_kv",
+                       "stepper_corner_speed_rads", "stepper_torque_at_max_frac")
+
+
+def _scale_dp(dp: DistributionParameter, f: float) -> DistributionParameter:
+    """Shift a distribution's whole range by the factor f (its shape stays the same)."""
+    out = copy.deepcopy(dp)
+    out.value, out.low, out.high, out.mean, out.std = dp.value * f, dp.low * f, dp.high * f, dp.mean * f, dp.std * abs(f)
+    if dp.clamp:
+        lo, hi = min(dp.clamp_low, dp.clamp_high), max(dp.clamp_low, dp.clamp_high)
+        out.value, out.low, out.high, out.mean = (min(max(x, lo), hi) for x in (out.value, out.low, out.high, out.mean))
+    return out
+
+
+def perturb_config(cfg: AppConfig, percent: float, rng: np.random.Generator,
+                   include_geometry: bool = True) -> AppConfig:
+    """Copy of ``cfg`` with every physical value shifted by a random +-``percent`` (independently per value).
+
+    Covered: robot geometry (optional), masses, head CoM, wheel mounting angles, motor data, and the centre of every
+    domain-randomisation range and the push strength. Not touched: timing (physics step, control rate), episode
+    rules, rewards, training settings, observation layout - so the policy interface stays identical."""
+    if percent <= 0:
+        return cfg
+    u = percent / 100.0
+    out = cfg.copy()
+    rc = out.robot
+    e = lambda: float(rng.uniform(-u, u))
+    if include_geometry:
+        for k in UNCERTAIN_GEOMETRY_REL:
+            setattr(rc, k, getattr(rc, k) * (1.0 + e()))
+        for k, scale in UNCERTAIN_GEOMETRY_ABS.items():
+            setattr(rc, k, getattr(rc, k) + e() * scale)
+        rc.wheel_azimuths_deg = [a + e() * UNCERTAIN_AZIMUTH_SCALE_DEG for a in rc.wheel_azimuths_deg]
+    for k in UNCERTAIN_MOTOR_REL:
+        setattr(rc, k, getattr(rc, k) * (1.0 + e()))
+    rc.stepper_torque_at_max_frac = min(1.0, rc.stepper_torque_at_max_frac)
+
+    def walk(obj):
+        for f in dataclasses.fields(obj):
+            v = getattr(obj, f.name)
+            if isinstance(v, DistributionParameter):
+                setattr(obj, f.name, _scale_dp(v, 1.0 + e()))
+            elif isinstance(v, list) and v and isinstance(v[0], DistributionParameter):
+                setattr(obj, f.name, [_scale_dp(x, 1.0 + e()) for x in v])
+            elif dataclasses.is_dataclass(v):
+                walk(v)
+    walk(out.randomization)
+    out.disturbance.magnitude_n = _scale_dp(out.disturbance.magnitude_n, 1.0 + e())
+    return out
+
+
+def geometry_key(rc: "RobotGeometryConfig") -> tuple:
+    """Everything in the robot config that changes the generated model."""
+    vals = [getattr(rc, k) for k in UNCERTAIN_GEOMETRY_REL] + [getattr(rc, k) for k in UNCERTAIN_GEOMETRY_ABS]
+    vals += list(rc.wheel_azimuths_deg) + [rc.head_dome_height_m, rc.head_collar_height_m, rc.head_clearance_m]
+    vals += list(rc.head_inertia_kgm2)
+    return tuple(round(float(v), 7) for v in vals)
+
+
 ROBUSTNESS_PRESETS = ("ideal", "mild", "real_world", "aggressive")
 
 
@@ -695,6 +783,7 @@ def apply_robustness_preset(cfg: AppConfig, preset: str) -> AppConfig:
         r.actuators.voltage_torque_scale = DP.uniform(0.90, 1.0, "x", 0.1, 1.5)
         r.actuators.deadband_rads = DP.uniform(0.0, 0.05, "rad/s", 0.0, 2.0)
         r.actuators.latency_steps = DP.const(1.0, "ctrl steps", 0, 10)
+        r.imu.mount_tilt_deg = DP.uniform(0.0, 0.5, "deg", 0, 10)
         t.ground_tilt_deg = DP.uniform(0.0, 2.0, "deg", 0.0, 20.0)
         t.rough_heightfield = False
         t.variable_grip = False
@@ -714,6 +803,9 @@ def apply_robustness_preset(cfg: AppConfig, preset: str) -> AppConfig:
         r.actuators.latency_steps = DP.uniform(0.0, 2.0, "ctrl steps", 0, 10)
         r.imu.orient_noise_std_rad = DP.uniform(0.002, 0.008, "rad", 0, 0.2)
         r.imu.gyro_noise_std_rads = DP.uniform(0.005, 0.025, "rad/s", 0, 1)
+        r.imu.mount_tilt_deg = DP.uniform(0.0, 1.0, "deg", 0, 10)
+        r.imu.dropout_prob = DP.uniform(0.0, 0.02, "prob", 0, 0.5)
+        r.actuators.loop_jitter_prob = DP.uniform(0.0, 0.1, "prob", 0, 0.5)
         t.ground_tilt_deg = DP.uniform(0.0, 4.0, "deg", 0.0, 20.0)
         t.rough_heightfield = True
         t.rough_amplitude_m = 0.008
@@ -736,6 +828,9 @@ def apply_robustness_preset(cfg: AppConfig, preset: str) -> AppConfig:
         r.actuators.latency_steps = DP.uniform(0.0, 3.0, "ctrl steps", 0, 10)
         r.imu.orient_noise_std_rad = DP.uniform(0.004, 0.014, "rad", 0, 0.2)
         r.imu.gyro_noise_std_rads = DP.uniform(0.01, 0.04, "rad/s", 0, 1)
+        r.imu.mount_tilt_deg = DP.uniform(0.0, 2.0, "deg", 0, 10)
+        r.imu.dropout_prob = DP.uniform(0.0, 0.05, "prob", 0, 0.5)
+        r.actuators.loop_jitter_prob = DP.uniform(0.0, 0.2, "prob", 0, 0.5)
         t.ground_tilt_deg = DP.uniform(0.0, 7.0, "deg", 0.0, 20.0)
         t.rough_heightfield = True
         t.rough_amplitude_m = 0.014
@@ -840,7 +935,7 @@ def make_stylesheet(theme: str = "dark") -> str:
                    padding: 5px 11px; }}
     QPushButton:hover {{ background: {t['hover']}; border-color: {t['accent2']}; }}
     QPushButton:pressed, QPushButton:checked {{ background: {t['accent2']}; color: white; border-color: {t['accent2']}; }}
-    QPushButton:disabled {{ opacity: 0.45; color: {t['muted']}; }}
+    QPushButton:disabled {{ color: {t['muted']}; }}
     QPushButton#danger {{ background: {t['danger']}; color: white; font-weight: 700; border: none; }}
     QPushButton#danger:hover {{ background: #f0595e; }}
     QPushButton#accent {{ background: {t['accent']}; color: #111419; font-weight: 700; border: none; }}

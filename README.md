@@ -32,6 +32,8 @@ native Qt widget.
 12. [Testing](#12-testing)
 13. [Engineering compromises & known limitations](#13-engineering-compromises--known-limitations)
 
+Review of the Gemini branch and the improvement plan: [`docs/gemini_review.md`](docs/gemini_review.md).
+
 ---
 
 ## 1. System architecture
@@ -83,6 +85,7 @@ native Qt widget.
 | `tools/fake_bench_arduino.py` | Virtual bench Arduino (serial pty) answering with the simulation - try the bench without hardware |
 | `gui_addons.py` | Tooltips, overlays, camera presets, screenshot/video export, verification & plugin dialogs, help |
 | `deployment_jetson/jetson_agent.py`, `robot_link.py`, `robot_panel.py` | Robot agent on the Jetson (fixed command set, access key, safety stop on disconnect), its client, and the *Robot (Jetson)* tab: upload, start/stop, prompts, live telemetry, E-STOP; plus a simulated robot on the PC |
+| `setup_wizard.py` | *Training setup wizard (simulator)*: robot, head CoM offset and shape, robustness criteria, parameter uncertainty, reward, training and export in 8 steps; sessions saved as `.bb8wizard.json` |
 | `bringup_wizard.py` | Step-by-step hardware bring-up (bench → sensors → motors → first balance) with automatic test runs, PASS/CHECK and saved progress |
 | `arduino_tools.py`, `hardware_widgets.py` | Arduino port detection, sketch upload via `arduino-cli`, wiring diagrams (bench and robot) |
 | `bench_rl_env.py`, `bench_rl_panel.py` | Reinforcement-learning tasks on the stepper bench (turn to target angles / follow speeds without losing steps), baselines, closed-loop run on the real bench; the *Train this bench* section of the Stepper Bench tab |
@@ -90,7 +93,6 @@ native Qt widget.
 | `diy_ppo/` | Kit to train your own PPO on the bench: `stepper_bench.xml` (+ rig and robot XML), PPO from scratch, Stable-Baselines3 version, XML-only env |
 | `friendly_errors.py`, `render_setup.py` | Plain-language error messages; software OpenGL fallback for the 3D view |
 | `main_gui.py` | The desktop application (`--self-test` for headless verification, `--fresh` for factory defaults) |
-| `build_exe.bat`, `bb8_studio.spec` | One-click Windows `.exe` build (PyInstaller) |
 | `deployment_jetson/` | Arduino firmware, Jetson Python & C++ runners, CMake, hardware config |
 | `tests/` | Headless smoke tests + scripted end-to-end GUI exercise |
 
@@ -120,31 +122,15 @@ On first start the app creates `./workspace/` and — because no `.onnx` exists 
 `workspace/initial_policy.onnx` (+ `.json`), a tanh network with orthogonal (or Xavier) weights.
 Training is initialised **from these exact weights**, so every run starts from a valid, inspectable ONNX file.
 
+The simulation starts **paused**: press **▶ Run Sim** (or Space) when you want it to run.
+New here? *File → Training setup wizard (simulator)* (Ctrl+Shift+W) walks through robot, robustness and
+training step by step.
+
 > **Linux without a display / remote CI:** `MUJOCO_GL=egl` (GPU) or `MUJOCO_GL=osmesa` (CPU) with
 > `QT_QPA_PLATFORM=offscreen`. On normal desktops nothing needs to be set.
 
-### Building a standalone Windows `.exe`
-
-Double-click **`build_exe.bat`** (or run it from a terminal in the repo folder). It needs 64-bit Python
-3.10–3.12 from python.org on `PATH`, and it does the following:
-
-1. Creates an isolated `.venv-build\` and installs `requirements.txt` + PyInstaller (~1 GB download on the first run).
-2. Runs a quick import/physics self-test.
-3. Builds with `bb8_studio.spec`.
-4. Launches the packaged exe with `--self-test`, which runs physics, the ONNX/C++ exports and a short
-   **multi-process** training run with SubprocVecEnv workers. This catches packaging problems before you
-   ship the exe.
-
-| Command | Result |
-|---|---|
-| `build_exe.bat` | `dist\BB8_RL_Studio\BB8_RL_Studio.exe`. Zip and ship the whole folder (~1.3–1.6 GB with CPU PyTorch). Starts fast. **Recommended.** |
-| `build_exe.bat onefile` | a single `dist\BB8_RL_Studio.exe`. Slower start-up, because PyTorch is unpacked to `%TEMP%` on every launch. |
-| `build_exe.bat console` | same, but keeps a console window for logs and tracebacks |
-| `build_exe.bat notest` | skips the post-build self-test |
-
-The packaged app creates its `workspace\` next to the exe. You can always re-check a build with
-`BB8_RL_Studio.exe --self-test`. The same spec also builds on Linux/macOS:
-`pyinstaller --noconfirm bb8_studio.spec`.
+Quick check that everything is installed correctly: `python main_gui.py --self-test` (physics, exports and a
+short multi-process training run).
 
 ---
 
@@ -218,6 +204,11 @@ core with an epoxy/sawdust shell, so weigh yours and set *Randomization → Ball
 (BB-8 proportions), 2.2 kg head mass, 58 mm omniwheels. Each stepper sits on the **inner side of its wheel**
 (its shaft points inward/up along +m<sub>i</sub>), tucked under the head plate.
 
+**Head shape** (*Robot tab* and wizard step 2): radius (½ the width), dome height, height of the lower
+cylindrical part, extra gap above the ball (all 0 = automatic BB-8 proportions), the nominal head CoM offset
+(x/y) and, if you measured it (bifilar pendulum), the head inertia Ixx/Iyy/Izz about its CoM (0 = estimated from
+mass and size; physically impossible values are rejected).
+
 For wheel *i* with azimuth α<sub>i</sub> ∈ {0°,120°,240°} and zenith θ (31° now, 40° target):
 
 * contact normal  n<sub>i</sub> = (sinθ cosα, sinθ sinα, cosθ),  contact point  p<sub>i</sub> = R n<sub>i</sub>
@@ -282,9 +273,9 @@ or **Normal(μ,σ)** (with safety clamps) and is **re-sampled on every reset** �
 | Ball | mass, sliding grip, torsional friction, rolling resistance, non-sphericity, dent depth (+count), CoM offset |
 | Omniwheels | longitudinal grip, lateral roller resistance, rolling resistance, **per-wheel diameter offset** and **per-wheel grip offset** (asymmetric wear) |
 | Head | total mass, CoG offset dx/dy/dz |
-| Actuators | supply-voltage torque scale, deadband, latency (control ticks), servo stiffness |
-| IMU/encoders | orientation noise & drift, yaw drift, gyro noise & bias walk, accel noise & bias walk, encoder velocity noise |
-| Terrain | ground grip factor (per tile when *Variable grip* is on) |
+| Actuators | supply-voltage torque scale, deadband, latency (control ticks), servo stiffness, **control-loop timing jitter** (a tick sometimes takes one physics step more or less) |
+| IMU/encoders | orientation noise & drift, yaw drift, gyro noise & bias walk, accel noise & bias walk, encoder velocity noise, **IMU mounting tilt** (constant attitude offset per episode), **stale samples** (the previous reading again, like an I²C hiccup) |
+| Terrain | ground grip factor (per tile when *Variable grip* is on), **ground slope** (the whole floor incl. rough heightfield and obstacles tilts; the robot is spawned on the surface by ray cast) |
 | Pushes | interval [s], magnitude [N], azimuth & elevation [deg], duration [s] — applied with `xfrc_applied` to head or ball |
 | Episode | initial tilt, initial yaw, training target X/Y |
 
@@ -292,6 +283,20 @@ Parameters that change geometry (dents, non-sphericity, wheel diameters in rolle
 MJCF regeneration + recompile at reset (~0.1–0.2 s); everything else is patched in place (`mj_setConst`).
 Ground friction is implemented with geom **priority** so that *ball surface × local ground grip* is what the
 contact actually uses.
+
+### Parameter uncertainty (±% on everything you set)
+
+*Network & Training tab → Parameter uncertainty* (also wizard step 5). On a chosen share of training episodes
+every physical value is shifted by a random ±% (each value independently): ball / wheel / head sizes and masses,
+zenith and wheel mounting angles, head CoM, motor data, and the centre of every randomization range above.
+Timing, rewards and observations are not changed. It covers the fact that your measurements are never exact.
+
+* **Change it while training runs** — it goes to all training environments at once and a pink marker shows on
+  the plots — or set **Start after N steps** so the policy first learns the nominal robot.
+* *Include sizes and angles* off = only masses, motor data and ranges (no model rebuilds).
+* It makes the task harder, so training takes considerably longer: raise *total timesteps*. Typical use:
+  ±3–5 % on 30–50 % of the episodes, switched on after the policy balances reliably.
+* The viewport always shows your exact numbers; evaluation during training uses the uncertainty when it is on.
 
 **Map selector**: *Standard Flat Ground* or *Obstacle Arena* (walls + seeded boxes/cylinders).
 **Layer checkboxes**: `Off (Ideal Nominal Physics)` collapses every distribution to its nominal value,
@@ -637,6 +642,8 @@ sudo ./bb8_jetson_runner ../robot_hw_config.json
 Variants: `-DUSE_ONNXRUNTIME=ON -DONNXRUNTIME_ROOT=/usr/local` (runs `policy_onnx` from the config instead of the
 compiled weights), `-DUSE_STEP_DIR=ON` (GPIO pulses via libgpiod). The runner uses `mlockall`, `SCHED_FIFO` and
 absolute-time `clock_nanosleep`, reports loop time and overruns, and also builds `libbb8_policy.so` for Python.
+The generated `compute_stepper_commands` (RL and classical) returns `false` on a NaN/Inf input or output; the
+runner then stops the motors, as it does for a tilt above the cut-off or an IMU timeout.
 
 ### 9.7 Software-in-the-loop check (on the PC, before touching hardware)
 
@@ -735,7 +742,7 @@ fills the key in on the PC automatically). In the app, tab **Robot (Jetson)**: e
 * **E-STOP** (red button, or **Esc** anywhere): stops the run and commands zero speed on every TMC2208.
   If the PC disconnects during a run, the agent stops the robot after 2 s (unless *Keep running* is ticked).
 * **Simulated robot on this PC** starts the same agent locally with the MuJoCo model instead of hardware, so the
-  whole workflow can be tried before the robot exists (needs the Python sources, not the .exe).
+  whole workflow can be tried before the robot exists.
 * Start at boot: `sudo cp bb8-agent.service /etc/systemd/system/ && sudo systemctl enable --now bb8-agent`
   (edit user / folder in the file first).
 
@@ -780,7 +787,7 @@ error), and where meaningful **Apply** (writes the measurement or the identified
 
 ## 11. Plugins (add-ons)
 
-Drop a `.py` file into `plugins/` (next to the `.exe` when packaged) and enable it in
+Drop a `.py` file into `plugins/` and enable it in
 *Tools → Plugin Manager*, where its settings can also be edited. Enabled plugins are loaded in the viewport
 **and in every training subprocess**. Hooks: `reward_term`, `on_reset`, `on_step`
 (`env.add_external_force(...)`, `env.set_target(...)`), `scene_xml`, `controller`, `gui_panel`, `gui_action`,
@@ -822,7 +829,18 @@ stop-on-disconnect safety); Python 3.6 compatibility of the robot-side scripts; 
 baselines, a bench training run through the real worker (separate workspace, ONNX with the action metadata), the
 DIY kit (the exported XML is a working motor model) and the trained-policy loop against the virtual Arduino;
 the bench network exported as C (compared with Python) and the Jetson runner compiled against a JETGPIO mock that
-simulates the TMC2208 + stepper on the bench pins (microsteps from MS1/MS2; encoder test, motor test, closed loop).
+simulates the TMC2208 + stepper on the bench pins (microsteps from MS1/MS2; encoder test, motor test, closed loop);
+parameter uncertainty (perturbed copies, per-episode use, live change), the ground slope with rough ground (no
+penetration, rolls downhill), IMU mounting tilt / stale samples / loop jitter, the head-shape options, and the
+robot C++ runner compiled with `-Werror` stopping on NaN sensor values.
+
+```bash
+QT_QPA_PLATFORM=offscreen python -m pytest -q tests/test_wizard_and_com.py
+```
+
+Head CoM offset (config, MJCF, classical balance), sloped floor, the C++ export safety and self-test, wizard
+criteria and session round trip, the push-recovery mission, and the wizard UI (head shape, realism options, live
+uncertainty, ball-mass range kept, sim stays paused).
 
 ```bash
 python tests/test_arduino_sketch.py
@@ -844,7 +862,8 @@ the viewport, menus, input validation, tooltips, presets, reset-tab, plugins (sc
 the verification dialog (predict / compare / apply), overlays, camera presets, headless mode and ESC reset,
 the wiring diagrams, a sketch upload through a fake `arduino-cli`, the 3D-view failure panel and the software
 rendering switch, the Robot tab against the simulated robot (mirrored into 3D + plots) and the bring-up wizard
-running a test step on it.
+running a test step on it; the sim not starting by itself; parameter uncertainty scheduled during a real
+training run.
 
 ---
 
@@ -871,5 +890,7 @@ running a test step on it.
   set (no shell) and uploads confined to the package folder. Do not expose port 8765 to the internet.
 * **Passive fall time** is only weakly sensitive to the head CoG height with a 50 cm ball (the ball radius
   dominates), so the verification catalog uses it as a check, not to identify the CoG.
+* **Parameter uncertainty** trains robustness to small errors, not to a different robot: the policy only sees the
+  current sample, so it cannot tell which perturbed robot it is on (see the plan in `docs/gemini_review.md`).
 * Policies are geometry-specific: retrain (or fine-tune from the session) after changing zenith angle,
   wheel size or ball radius.

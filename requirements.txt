@@ -14,6 +14,7 @@ imageio>=2.31          # 2.38.1  episode video export
 imageio-ffmpeg>=0.4.9  # bundled ffmpeg binary for MP4
 Pillow>=10             # 12.3.0  GIF fallback
 pyserial>=3.5          # 3.5     stepper bench (Arduino over USB)
+pytest>=7              #         tests/test_wizard_and_com.py (the other tests run as plain scripts)
 
 # Jetson Nano runtime (install ON the Jetson, see README section 9):
 #   numpy smbus2 pyserial onnxruntime(-gpu JetPack wheel) onnx

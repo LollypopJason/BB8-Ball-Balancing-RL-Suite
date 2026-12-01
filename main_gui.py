@@ -61,9 +61,10 @@ from bb8_gym_env import BB8BalanceEnv, ValidationRigSim, quat_to_rpy, rpy_to_qua
 from mjcf_generator import import_custom_model, list_model_tree
 from classical_controller import controller_from_config
 from deployment_package import build_jetson_package
-from gui_addons import (CAMERA_PRESETS, QUICK_START, ROW_TOOLTIPS, SHORTCUTS, Overlays, PluginManagerDialog,
-                        VerificationDialog, apply_camera_preset, export_timeline_video, render_offscreen, save_png,
-                        tooltip_for)
+from gui_addons import (CAMERA_PRESETS, QUICK_START, ROW_TOOLTIPS, SHORTCUTS, CppGuideDialog, ExportCppDialog,
+                        Overlays, PluginManagerDialog, VerificationDialog, apply_camera_preset, export_timeline_video,
+                        render_offscreen, save_png, tooltip_for)
+from cpp_guide import write_cpp_guide
 from plugins import load_plugins
 from bench_panel import BenchPanel
 from friendly_errors import install_excepthook, show_error
@@ -489,7 +490,7 @@ class TelemetryPanel(QtWidgets.QWidget):
             p = self.glw.addPlot(row=r, col=0)
             p.setTitle(title, size="9pt")
             p.showGrid(x=True, y=True, alpha=0.25)
-            p.addLegend(offset=(-5, 5), labelTextSize="7pt")
+            p.addLegend(offset=(-5, 5), labelTextSize="7pt", brush=pg.mkBrush(THEMES["dark"]["plot_bg"] + "d0"))
             if prev is not None:
                 p.setXLink(prev)
             prev = p
@@ -549,6 +550,12 @@ class TrainingPlots(QtWidgets.QWidget):
         super().__init__(parent)
         lay = QtWidgets.QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
+        self.empty_lbl = QtWidgets.QLabel("No training data yet. Start a run in Network & Training (or the "
+                                          "training setup wizard); one point is added per finished episode.")
+        self.empty_lbl.setObjectName("muted")
+        self.empty_lbl.setWordWrap(True)
+        self.empty_lbl.setContentsMargins(10, 8, 10, 4)
+        lay.addWidget(self.empty_lbl)
         self.glw = pg.GraphicsLayoutWidget()
         lay.addWidget(self.glw)
         self.data: Dict[str, List[float]] = {k: [] for k, _ in self.KEYS}
@@ -602,6 +609,7 @@ class TrainingPlots(QtWidgets.QWidget):
     def refresh(self):
         if not self._dirty or not self.steps:
             return
+        self.empty_lbl.setVisible(False)
         x = np.array(self.steps, float)
         for k, _ in self.KEYS:
             y = np.array(self.data[k])
@@ -616,6 +624,7 @@ class TrainingPlots(QtWidgets.QWidget):
 
     def clear(self):
         self.steps = []
+        self.empty_lbl.setVisible(True)
         self.data = {k: [] for k, _ in self.KEYS}
         for p, ln in self.markers:
             p.removeItem(ln)
@@ -651,7 +660,7 @@ class DistributionWidget(QtWidgets.QWidget):
         self.mode = QtWidgets.QComboBox()
         self.mode.addItems(["Constant", "Uniform", "Normal"])
         self.mode.setCurrentIndex(DIST_MODES.index(dp.mode) if dp.mode in DIST_MODES else 0)
-        self.mode.setFixedWidth(84)
+        self.mode.setFixedWidth(90)
         lay.addWidget(self.mode)
         self.a = self._spin(decimals)
         self.b = self._spin(decimals)
@@ -659,7 +668,7 @@ class DistributionWidget(QtWidgets.QWidget):
         lay.addWidget(self.b)
         self.units = QtWidgets.QLabel(dp.units)
         self.units.setObjectName("muted")
-        self.units.setMinimumWidth(34)
+        self.units.setMinimumWidth(24)
         lay.addWidget(self.units)
         self._load()
         self.mode.currentIndexChanged.connect(self._mode_changed)
@@ -673,7 +682,8 @@ class DistributionWidget(QtWidgets.QWidget):
         s.setRange(-1e6, 1e6)
         s.setSingleStep(10 ** (-max(1, decimals - 2)))
         s.setKeyboardTracking(False)
-        s.setMinimumWidth(70)
+        s.setObjectName("plain")      # stylesheet hides the arrows: typed values, the wheel still steps them
+        s.setMinimumWidth(58)
         return s
 
     def _load(self):
@@ -810,6 +820,10 @@ def ispin(value, lo, hi, step=1, suffix=""):
 
 
 def scroll(widget: QtWidgets.QWidget) -> QtWidgets.QScrollArea:
+    # long combo entries must not make a whole tab wider than its dock (that caused sideways scrolling)
+    for cb in widget.findChildren(QtWidgets.QComboBox):
+        cb.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        cb.setMinimumContentsLength(10)
     sa = QtWidgets.QScrollArea()
     sa.setWidgetResizable(True)
     sa.setWidget(widget)
@@ -922,7 +936,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._build_config_tabs()
 
         # right dock: telemetry, training curves, log
-        self.right_dock = QtWidgets.QDockWidget("Telemetry & Training", self)
+        self.right_dock = QtWidgets.QDockWidget("Telemetry && Training", self)
         self.right_dock.setObjectName("TelemetryDock")
         self.right_dock.setFeatures(QtWidgets.QDockWidget.DockWidgetMovable | QtWidgets.QDockWidget.DockWidgetFloatable)
         self.right_dock.setMinimumWidth(430)
@@ -1017,6 +1031,8 @@ class MainWindow(QtWidgets.QMainWindow):
         h.addAction(A("&Quick start", lambda: self._html_dialog("Quick start", QUICK_START), "F1"))
         h.addAction(A("&Keyboard && mouse shortcuts", self.show_shortcuts))
         h.addAction(A("&Wiring diagrams…", lambda: WiringDialog(self, "robot").exec()))
+        h.addAction(A("Using the &C++ policy in your own code…", self.show_cpp_guide, None,
+                      "Every input and output of the exported policy, with an example program"))
         h.addAction(A("&About", lambda: QtWidgets.QMessageBox.about(
             self, APP_NAME, f"<b>{APP_NAME}</b> v{APP_VERSION}<br>MuJoCo {mujoco.__version__} · "
                             f"PySide6 · Stable-Baselines3 · ONNX<br>3D rendering: {render_setup.STATE['mode']} "
@@ -1366,6 +1382,7 @@ class MainWindow(QtWidgets.QMainWindow):
         tb.addWidget(self.res_label)
         spacer = QtWidgets.QWidget()
         spacer.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Preferred)
+        spacer.setStyleSheet("background: transparent;")      # not a dark box in the toolbar
         tb.addWidget(spacer)
         self.theme_btn = QtWidgets.QPushButton("☀ Light")
         self.theme_btn.setCheckable(True)
@@ -1664,8 +1681,9 @@ class MainWindow(QtWidgets.QMainWindow):
         f.addRow("Extra gap above ball", self._bind(rc, "head_clearance_m", fspin(rc.head_clearance_m, 0.0, 0.1, 0.002, 3, "m"), "rebuild"))
         irow = QtWidgets.QHBoxLayout()
         for i, lbl in enumerate(("Ixx", "Iyy", "Izz")):
-            sp_ = fspin(rc.head_inertia_kgm2[i], 0.0, 2.0, 0.001, 5, "kg·m²")
+            sp_ = fspin(rc.head_inertia_kgm2[i], 0.0, 2.0, 0.001, 5)
             sp_.setSpecialValueText(f"{lbl} auto")
+            sp_.setMinimumWidth(60)
             sp_.setToolTip("Head inertia about its CoM. All three 'auto' = estimated from mass and size; enter "
                            "measured values (bifilar pendulum) for an accurate model.")
 
@@ -1674,7 +1692,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.config_changed("rebuild")
             sp_.valueChanged.connect(_set_I)
             irow.addWidget(sp_)
-        f.addRow("Head inertia", irow)
+        f.addRow("Head inertia [kg·m²]", irow)
         f.addRow("IMU height above ball top", self._bind(rc, "imu_height_m", fspin(rc.imu_height_m, 0, 0.4, 0.005, 3, "m"), "rebuild"))
         v.addWidget(g)
         g = QtWidgets.QGroupBox("JK42HS40-1704-83AF + TMC2208")
@@ -1934,7 +1952,7 @@ class MainWindow(QtWidgets.QMainWindow):
         f.addRow("…or every", self._bind(t, "autosave_every_minutes", fspin(t.autosave_every_minutes, 0.5, 600, 0.5, 1, "min"), "live"))
         f.addRow("Seed", self._bind(t, "seed", ispin(t.seed, 0, 2 ** 31 - 1), "live"))
         v.addWidget(g)
-        g = QtWidgets.QGroupBox("Warm start & curriculum (recommended)")
+        g = QtWidgets.QGroupBox("Warm start && curriculum (recommended)")
         f = QtWidgets.QFormLayout(g)
         ws = QtWidgets.QComboBox()
         ws.addItem("Behaviour-clone the classical controller, then RL", "bc_classical")
@@ -1984,12 +2002,12 @@ class MainWindow(QtWidgets.QMainWindow):
         v.addWidget(g)
         g = QtWidgets.QGroupBox("Export suite")
         gl = QtWidgets.QGridLayout(g)
-        for i, (txt, fn) in enumerate((("Export Best .onnx", self.export_best_onnx),
-                                       ("Export C++ Policy (.cpp / .h)", self.export_cpp),
-                                       ("Export Telemetry (.csv)", self.export_csv),
-                                       ("Export Complete Experiment Bundle (.zip)", self.export_bundle),
-                                       ("Export Jetson Deployment Package (.zip)", self.export_jetson_package),
-                                       ("Export Episode Video (.mp4)", self.export_video))):
+        for i, (txt, fn) in enumerate((("Best policy (.onnx)", self.export_best_onnx),
+                                       ("C++ policy (.cpp / .h)…", self.export_cpp),
+                                       ("Telemetry (.csv)", self.export_csv),
+                                       ("Experiment bundle (.zip)", self.export_bundle),
+                                       ("Jetson package (.zip)", self.export_jetson_package),
+                                       ("Episode video (.mp4)", self.export_video))):
             b = QtWidgets.QPushButton(txt)
             b.clicked.connect(fn)
             gl.addWidget(b, i // 2, i % 2)
@@ -2069,7 +2087,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.unc_start = QtWidgets.QSpinBox(minimum=0, maximum=2_000_000_000, singleStep=100_000, suffix=" steps")
         self.unc_start.setValue(u.start_after_steps)
         self.unc_start.setToolTip("Let the policy learn the basics first; uncertainty switches on at this step count")
-        self.unc_geom = QtWidgets.QCheckBox("Also sizes and angles (ball, wheels, zenith, head) - rebuilds those episodes")
+        self.unc_geom = QtWidgets.QCheckBox("Also sizes and angles (rebuilds the model)")
         self.unc_geom.setChecked(u.include_geometry)
         for w_ in (self.unc_pct, self.unc_frac, self.unc_start):
             w_.setKeyboardTracking(False)
@@ -2982,15 +3000,47 @@ class MainWindow(QtWidgets.QMainWindow):
         js = os.path.splitext(src)[0] + ".json"
         return PolicySnapshot.load_json(js) if os.path.isfile(js) else load_onnx_snapshot(src)
 
-    def export_cpp(self):
+    def export_cpp(self, folder: Optional[str] = None, guide: Optional[bool] = None, show: Optional[bool] = None):
+        """C++ export. Without arguments a small dialog asks for the folder and whether to add the guide."""
+        if isinstance(folder, bool):        # called from a button / menu: Qt passes `checked` as first argument
+            folder = None
         snap = self._current_snapshot()
         if snap is None:
-            return
-        d = QtWidgets.QFileDialog.getExistingDirectory(self, "Export C++ policy to folder",
-                                                       os.path.join(os.path.abspath(self.cfg.workspace_dir), "exports"))
-        if d:
-            files = generate_cpp(snap, d)
-            self.log(f"C++ policy written: {files['cpp']} , {files['h']}")
+            return None
+        if folder is None:
+            dlg = ExportCppDialog(self, os.path.join(os.path.abspath(self.cfg.workspace_dir), "exports"), self.settings)
+            if dlg.exec() != QtWidgets.QDialog.Accepted:
+                return None
+            folder, g, sh = dlg.result_values()
+            guide = g if guide is None else guide
+            show = sh if show is None else show
+        if not folder:
+            return None
+        files = generate_cpp(snap, folder)
+        self.log(f"C++ policy written: {files['cpp']} , {files['h']}")
+        if guide:
+            files.update(write_cpp_guide(snap, folder, self.cfg))
+            self.log(f"Implementation guide written: {files['guide']} (+ example_main.cpp, io_diagram.svg)")
+            if show:
+                self.show_cpp_guide(snap, folder)
+        return files
+
+    def show_cpp_guide(self, snap=None, folder: Optional[str] = None):
+        """Help -> Using the C++ policy: the guide for the current best policy (nothing is written)."""
+        if isinstance(snap, bool):          # menu action passes `checked`
+            snap = None
+        if snap is None:                    # preview: best policy if there is one, else the initial one (no question)
+            ws = os.path.abspath(self.cfg.workspace_dir)
+            src = os.path.join(ws, "best_policy.onnx")
+            src = src if os.path.isfile(src) else ensure_initial_policy(self.cfg)
+            js = os.path.splitext(src)[0] + ".json"
+            snap = PolicySnapshot.load_json(js) if os.path.isfile(js) else load_onnx_snapshot(src)
+        if snap is None:
+            return None
+        dlg = CppGuideDialog(self, snap, self.cfg, folder)
+        dlg.show()
+        self._cpp_guide_dlg = dlg          # keep a reference (non-modal)
+        return dlg
 
     def export_csv(self):
         dst, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Export telemetry", f"bb8_telemetry_{timestamp()}.csv",
@@ -3016,6 +3066,7 @@ class MainWindow(QtWidgets.QMainWindow):
         tmp = tempfile.mkdtemp(prefix="bb8_bundle_")
         onnx_p = export_onnx(snap, os.path.join(tmp, "bb8_policy.onnx"))
         cpp = generate_cpp(snap, tmp)
+        cpp.update(write_cpp_guide(snap, tmp, self.cfg))
         tel = self.recorder.to_csv(os.path.join(tmp, "telemetry.csv"))
         curves = os.path.join(tmp, "training_curves.csv")
         self.train_plots.to_csv(curves)
@@ -3025,6 +3076,8 @@ class MainWindow(QtWidgets.QMainWindow):
         prog = os.path.join(self.trainer.session_dir or "", "training_progress.csv")
         files = {"policy/bb8_policy.onnx": onnx_p, "policy/bb8_policy.json": snap.save_json(os.path.join(tmp, "p.json")),
                  "cpp/bb8_policy_inference.cpp": cpp["cpp"], "cpp/bb8_policy_inference.h": cpp["h"],
+                 "cpp/IMPLEMENTATION_GUIDE.md": cpp.get("guide"), "cpp/example_main.cpp": cpp.get("example"),
+                 "cpp/io_diagram.svg": cpp.get("diagram"),
                  "telemetry/telemetry.csv": tel, "telemetry/training_curves.csv": curves,
                  "telemetry/training_progress.csv": prog if os.path.isfile(prog) else None,
                  "model/bb8_model.xml": xml_p}
@@ -3122,10 +3175,25 @@ class MainWindow(QtWidgets.QMainWindow):
         self.cfg.viewer.theme = theme
         QtWidgets.QApplication.instance().setStyleSheet(make_stylesheet(theme))
         pg.setConfigOption("foreground", THEMES[theme]["plot_fg"])
+        pg.setConfigOption("background", THEMES[theme]["plot_bg"])      # plots created later (bench, robot tab)
         self.telemetry.apply_theme(theme)
         self.train_plots.apply_theme(theme)
+        self._theme_all_plots(theme)
         self.theme_btn.setText("☾ Dark" if theme == "light" else "☀ Light")
         self.theme_btn.setChecked(theme == "light")
+
+    def _theme_all_plots(self, theme: str) -> None:
+        """Every pyqtgraph view in the window (bench, robot tab, wizard...) follows the theme, not only the docks."""
+        t = THEMES[theme]
+        for gv in self.findChildren(pg.GraphicsView):
+            gv.setBackground(t["plot_bg"])
+            for item in gv.scene().items():
+                if isinstance(item, pg.AxisItem):
+                    item.setPen(t["plot_fg"])
+                    item.setTextPen(t["plot_fg"])
+                elif isinstance(item, pg.LegendItem):
+                    item.setBrush(pg.mkBrush(t["plot_bg"] + "d0"))
+                    item.setLabelTextColor(t["plot_fg"])
 
     # ------------------------------------------------------------- real robot mirror
     def begin_robot_mirror(self):

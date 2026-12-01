@@ -96,7 +96,7 @@ class RobotPanel(QtWidgets.QWidget):
         v.addWidget(g)
         # ---- files
         g = QtWidgets.QGroupBox("Send to the robot")
-        h = QtWidgets.QHBoxLayout(g)
+        h = QtWidgets.QGridLayout(g)
         self.btn_policy = QtWidgets.QPushButton("Send trained policy")
         self.btn_policy.setToolTip("Uploads workspace/best_policy.onnx (+ .json) as policy/best_policy.onnx")
         self.btn_policy.clicked.connect(self.send_policy)
@@ -106,8 +106,8 @@ class RobotPanel(QtWidgets.QWidget):
         self.btn_geom.clicked.connect(self.send_geometry)
         self.btn_log = QtWidgets.QPushButton("Get last run log")
         self.btn_log.clicked.connect(self.fetch_log)
-        for b in (self.btn_policy, self.btn_geom, self.btn_log):
-            h.addWidget(b)
+        for i, b in enumerate((self.btn_policy, self.btn_geom, self.btn_log)):
+            h.addWidget(b, i // 2, i % 2)
         v.addWidget(g)
         # ---- run
         g = QtWidgets.QGroupBox("Run")

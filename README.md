@@ -33,6 +33,7 @@ native Qt widget.
 13. [Engineering compromises & known limitations](#13-engineering-compromises--known-limitations)
 
 Review of the Gemini branch and the improvement plan: [`docs/gemini_review.md`](docs/gemini_review.md).
+Visual review of the app (what was fixed, what could be improved next): [`docs/ui_visual_overview.md`](docs/ui_visual_overview.md).
 
 ---
 
@@ -83,7 +84,8 @@ Review of the Gemini branch and the improvement plan: [`docs/gemini_review.md`](
 | `stepper_bench.py`, `bench_panel.py` | Bare stepper + encoder bench: synchronous stepper model (missed steps / stall), AS5600 model, test profiles, live Arduino link, comparison & identification |
 | `deployment_jetson/arduino_stepper_bench/` | Arduino sketch for the bench (TMC2208 STEP/DIR + AS5600), same profiles as the simulator |
 | `tools/fake_bench_arduino.py` | Virtual bench Arduino (serial pty) answering with the simulation - try the bench without hardware |
-| `gui_addons.py` | Tooltips, overlays, camera presets, screenshot/video export, verification & plugin dialogs, help |
+| `gui_addons.py` | Tooltips, overlays, camera presets, screenshot/video export, verification & plugin dialogs, C++ export dialog and guide viewer, help |
+| `cpp_guide.py` | Implementation guide for an exported C++ policy: Markdown guide, example control loop, input/output diagram |
 | `deployment_jetson/jetson_agent.py`, `robot_link.py`, `robot_panel.py` | Robot agent on the Jetson (fixed command set, access key, safety stop on disconnect), its client, and the *Robot (Jetson)* tab: upload, start/stop, prompts, live telemetry, E-STOP; plus a simulated robot on the PC |
 | `setup_wizard.py` | *Training setup wizard (simulator)*: robot, head CoM offset and shape, robustness criteria, parameter uncertainty, reward, training and export in 8 steps; sessions saved as `.bb8wizard.json` |
 | `bringup_wizard.py` | Step-by-step hardware bring-up (bench → sensors → motors → first balance) with automatic test runs, PASS/CHECK and saved progress |
@@ -440,13 +442,13 @@ grid view are used; results go to `workspace/stepper_bench_rl/` and never overwr
 
 | Button | Output |
 |---|---|
-| **Export Best .onnx** | copy of `best_policy.onnx` (asks the worker to snapshot the current policy first). Inputs `obs_raw [batch, n]` in **physical units** (normalisation & clipping are inside the graph); outputs `action [batch, 3]` ∈ [−1, 1] and `motor_cmd_rads` (or `motor_cmd_torque_nm`). Metadata: `obs_names`, `obs_scale`, `action_names`, `action_mode`, `layer_sizes`… Opset 17 / IR 8 for older JetPack ONNX Runtime builds. |
-| **Export C++ Policy (.cpp/.h)** | `bb8_policy_inference.cpp/.h`: C++11 + `<cmath>` only, weights as `static const float`, no heap. API: `bb8::compute_stepper_commands(float imu_roll_rad, float imu_pitch_rad, …, float enc1_vel_rads, …, float target_dx_m, …, float* out_motor1_step_rate, …, float* out_motor1_rads = nullptr, …)` plus `bb8::policy_forward()` and `extern "C" bb8_policy_forward_c()` (for ctypes). |
-| **Export Telemetry (.csv)** | timeline buffer (all channels) + training curves (+ the session's `training_progress.csv`). |
-| **Export Complete Experiment Bundle (.zip)** | `bb8_experiment_<timestamp>.zip`: policy (.onnx + .json), C++ (.cpp/.h), telemetry CSVs, the exact MuJoCo `.xml`, `config_snapshot.json` (every randomisation & hyper-parameter), manifest. |
+| **Best policy (.onnx)** | copy of `best_policy.onnx` (asks the worker to snapshot the current policy first). Inputs `obs_raw [batch, n]` in **physical units** (normalisation & clipping are inside the graph); outputs `action [batch, 3]` ∈ [−1, 1] and `motor_cmd_rads` (or `motor_cmd_torque_nm`). Metadata: `obs_names`, `obs_scale`, `action_names`, `action_mode`, `layer_sizes`… Opset 17 / IR 8 for older JetPack ONNX Runtime builds. |
+| **C++ policy (.cpp/.h)…** | `bb8_policy_inference.cpp/.h`: C++11 + `<cmath>` only, weights as `static const float`, no heap. API: `bb8::compute_commands(const SensorInput&)` → `MotorOutput` (recommended), `bb8::compute_stepper_commands(float imu_roll_rad, …, float* out_motor1_step_rate, …)` (positional, used by the Jetson runner; returns `false` on NaN/Inf), `bb8::policy_forward_safe()`, `bb8::policy_selftest()` and `extern "C" bb8_policy_forward_c()` (for ctypes). Option **Include an implementation guide** (on by default) adds `IMPLEMENTATION_GUIDE.md` (how to call it from your own code; every input with unit, frame, sign and where it comes from; the outputs; timing; safety; common mistakes), `example_main.cpp` (a complete fixed-rate control loop with four hardware functions to fill in; compiles as is) and `io_diagram.svg`. The same guide opens in the app, and *Help → Using the C++ policy in your own code* shows it for the current policy without exporting. |
+| **Telemetry (.csv)** | timeline buffer (all channels) + training curves (+ the session's `training_progress.csv`). |
+| **Experiment bundle (.zip)** | `bb8_experiment_<timestamp>.zip`: policy (.onnx + .json), C++ (.cpp/.h + implementation guide), telemetry CSVs, the exact MuJoCo `.xml`, `config_snapshot.json` (every randomisation & hyper-parameter), manifest. |
 | **Bench RL kit (.zip)** | `stepper_bench.xml`, `validation_rig.xml`, `bb8_robot.xml`, the stepper-bench RL environment and PPO scripts for training your own controller outside the app ([`diy_ppo/`](diy_ppo/README.md)) |
-| **Export Jetson Deployment Package (.zip)** | everything the robot needs, ready to `scp`: runners, Arduino sketch, CMake, the RL policy (ONNX + C++), the classical controller (Python + C++ with the *same* API), `DEPLOY.md` with the exact commands, and a **`robot_hw_config.json` generated from the simulator config** (geometry, rates, limits) — wiring fields of the template (I²C, UART, GPIO, signs, currents) are preserved, so geometry can no longer get out of sync by hand-copying. |
-| **Export Episode Video (.mp4/.gif)** | renders the recorded timeline at 1280×720 / 30 fps with the current camera and trail overlay. |
+| **Jetson package (.zip)** | everything the robot needs, ready to `scp`: runners, Arduino sketch, CMake, the RL policy (ONNX + C++ + implementation guide), the classical controller (Python + C++ with the *same* API), `DEPLOY.md` with the exact commands, and a **`robot_hw_config.json` generated from the simulator config** (geometry, rates, limits) — wiring fields of the template (I²C, UART, GPIO, signs, currents) are preserved, so geometry can no longer get out of sync by hand-copying. |
+| **Episode video (.mp4/.gif)** | renders the recorded timeline at 1280×720 / 30 fps with the current camera and trail overlay. |
 
 The ONNX graph and the C++ code are verified against the numpy reference forward pass in the tests
 (max error < 1e-5).
@@ -832,7 +834,8 @@ the bench network exported as C (compared with Python) and the Jetson runner com
 simulates the TMC2208 + stepper on the bench pins (microsteps from MS1/MS2; encoder test, motor test, closed loop);
 parameter uncertainty (perturbed copies, per-episode use, live change), the ground slope with rough ground (no
 penetration, rolls downhill), IMU mounting tilt / stale samples / loop jitter, the head-shape options, and the
-robot C++ runner compiled with `-Werror` stopping on NaN sensor values.
+robot C++ runner compiled with `-Werror` stopping on NaN sensor values; the C++ implementation guide for three
+policy shapes (default, masked inputs/outputs, torque mode) with its example program compiled and run.
 
 ```bash
 QT_QPA_PLATFORM=offscreen python -m pytest -q tests/test_wizard_and_com.py
@@ -863,7 +866,8 @@ the verification dialog (predict / compare / apply), overlays, camera presets, h
 the wiring diagrams, a sketch upload through a fake `arduino-cli`, the 3D-view failure panel and the software
 rendering switch, the Robot tab against the simulated robot (mirrored into 3D + plots) and the bring-up wizard
 running a test step on it; the sim not starting by itself; parameter uncertainty scheduled during a real
-training run.
+training run; the C++ export dialog with the implementation guide and the guide viewer; no group box, button or dock
+title losing its "&".
 
 ---
 

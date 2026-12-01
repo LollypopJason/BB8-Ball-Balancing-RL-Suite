@@ -64,6 +64,20 @@ def main():
     win.show()
     pump(app, 0.5)
     assert not win.sim_running and len(win.recorder) == 0, "the simulation must not start by itself"
+    # a single '&' in a group box / button / dock title is eaten by Qt (shown as an underscore shortcut)
+    import re
+    from setup_wizard import SetupTrainingWizard
+    wiz = SetupTrainingWizard(win)
+    single = re.compile(r"(?<!&)&(?!&)")
+    bad = []
+    for wd in win.findChildren(QtWidgets.QWidget):
+        txt = (wd.title() if isinstance(wd, QtWidgets.QGroupBox) else wd.text()
+               if isinstance(wd, QtWidgets.QAbstractButton) else wd.windowTitle()
+               if isinstance(wd, QtWidgets.QDockWidget) else "")
+        if txt and single.search(txt.replace("&&", "")):
+            bad.append(txt)
+    assert not bad, bad
+    wiz.close()
     win.toggle_sim()                                   # Run Sim
     pump(app, 1.0)
     env = win.sim
@@ -172,8 +186,26 @@ def main():
     patch_dialogs([os.path.join(TMP, "best.onnx"), os.path.join(TMP, "tel.csv")])
     win.export_best_onnx()
     assert os.path.isfile(os.path.join(TMP, "best.onnx"))
-    win.export_cpp()
-    assert os.path.isfile(os.path.join(TMP, "bb8_policy_inference.cpp"))
+    # C++ export through its options dialog, as a button click does (Qt passes checked=False)
+    cpp_dir = os.path.join(TMP, "cpp_export")
+
+    def _accept(dlg):
+        dlg.folder.setText(cpp_dir)
+        dlg.guide.setChecked(True)
+        dlg.show_guide.setChecked(True)
+        return QtWidgets.QDialog.Accepted
+    G.ExportCppDialog.exec = _accept
+    files = win.export_cpp(False)
+    for f in ("bb8_policy_inference.cpp", "bb8_policy_inference.h", "IMPLEMENTATION_GUIDE.md", "example_main.cpp",
+              "io_diagram.svg"):
+        assert os.path.isfile(os.path.join(cpp_dir, f)), f
+    assert files["guide"].endswith("IMPLEMENTATION_GUIDE.md")
+    gd = win._cpp_guide_dlg                      # the guide opens after the export
+    assert gd.isVisible() and gd.tabs.count() >= 3 and "compute_commands" in gd.example_text
+    gd.close()
+    gd = win.show_cpp_guide(False)               # Help menu preview: nothing written, no question asked
+    assert gd is not None and gd.folder is None
+    gd.close()
     win.set_mode("single")
     pump(app, 0.5)
     win.export_csv()

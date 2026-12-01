@@ -98,6 +98,8 @@ def build_jetson_package(cfg: AppConfig, out_dir: str, policy_onnx: Optional[str
             snap.save_json(os.path.join(root, "policy", "best_policy.json"))
             if snap.action_mode == "velocity":
                 generate_cpp(snap, os.path.join(root, "policy", "cpp"))
+                from cpp_guide import write_cpp_guide      # how to use it in your own code
+                write_cpp_guide(snap, os.path.join(root, "policy", "cpp"), cfg)
     else:
         hw["policy_onnx"] = ""
 
@@ -191,4 +193,6 @@ mkdir -p build && cd build
 cmake .. -DPOLICY_DIR=../policy/cpp        # RL policy   (or ../classical/cpp for the classical controller)
 make -j4 && sudo ./bb8_jetson_runner ../robot_hw_config.json
 ```
+{"Own code instead of this runner: `policy/cpp/IMPLEMENTATION_GUIDE.md` explains every input and output of the "
+ "policy, with a complete example loop (`example_main.cpp`)." if have_policy else ""}
 """

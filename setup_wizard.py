@@ -517,6 +517,13 @@ def _scroll(widget: QtWidgets.QWidget) -> QtWidgets.QScrollArea:
 # ============================================================================
 # Setup & Training Wizard Dialog
 # ============================================================================
+def _intro(html: str) -> QtWidgets.QLabel:
+    """Step introduction: wraps to the page width (unwrapped rich text made pages scroll sideways)."""
+    lbl = QtWidgets.QLabel(html)
+    lbl.setWordWrap(True)
+    return lbl
+
+
 class SetupTrainingWizard(QtWidgets.QDialog):
     """Non-modal 8-step guided configuration, robustness, training, and export wizard."""
 
@@ -578,7 +585,7 @@ class SetupTrainingWizard(QtWidgets.QDialog):
         top.setObjectName("card")
         tl = QtWidgets.QHBoxLayout(top)
         tl.setContentsMargins(10, 6, 10, 6)
-        self.lbl_session_title = QtWidgets.QLabel("🧭 Setup & Training Wizard")
+        self.lbl_session_title = QtWidgets.QLabel("🧭 Training setup wizard")
         self.lbl_session_title.setStyleSheet("font-size: 14px; font-weight: 700;")
         tl.addWidget(self.lbl_session_title)
         self.lbl_saved = QtWidgets.QLabel("Unsaved session")
@@ -659,7 +666,7 @@ class SetupTrainingWizard(QtWidgets.QDialog):
         w = QtWidgets.QWidget()
         v = QtWidgets.QVBoxLayout(w)
         hdr = QtWidgets.QLabel(
-            "<h2>Welcome to the BB-8 Setup & Training Wizard</h2>"
+            "<h2>Welcome to the BB-8 training setup wizard</h2>"
             "<p>Walk through configuring your robot, setting any <b>head unit centre-of-mass (CoM) offset</b>, "
             "choosing <b>training & robustness criteria</b> (randomized ground flatness, randomized head CoM offset "
             "relative to the ball's vertical axis, ball imperfections, pushes, sensor noise), training your RL policy, "
@@ -708,7 +715,7 @@ class SetupTrainingWizard(QtWidgets.QDialog):
     def _page_geometry(self) -> QtWidgets.QWidget:
         w = QtWidgets.QWidget()
         v = QtWidgets.QVBoxLayout(w)
-        v.addWidget(QtWidgets.QLabel(
+        v.addWidget(_intro(
             "<h3>Step 2 — Robot & Ball Geometry</h3>"
             "<p>Match the simulator to your physical ball and 3-omniwheel drive frame. "
             "Click <b>Apply Changes to Simulator</b> anytime to preview in the 3D viewport.</p>"
@@ -757,7 +764,7 @@ class SetupTrainingWizard(QtWidgets.QDialog):
     def _page_head_com(self) -> QtWidgets.QWidget:
         w = QtWidgets.QWidget()
         v = QtWidgets.QVBoxLayout(w)
-        v.addWidget(QtWidgets.QLabel(
+        v.addWidget(_intro(
             "<h3>Step 3 — Head Unit & Centre-of-Mass (CoM) Offset</h3>"
             "<p>Real BB-8 heads are rarely perfectly symmetric — batteries, Jetson boards, or eyes shift the "
             "centre of mass off the vertical axis of the ball. Set your head's nominal CoM offset below; both the "
@@ -780,7 +787,7 @@ class SetupTrainingWizard(QtWidgets.QDialog):
         top.addWidget(pad_box)
 
         # Right: exact numeric fields + equilibrium readout
-        num_box = QtWidgets.QGroupBox("Head Mass & CoM Coordinates")
+        num_box = QtWidgets.QGroupBox("Head Mass && CoM Coordinates")
         f = QtWidgets.QFormLayout(num_box)
         self.sp_head_mass = _fspin(self.cfg.robot.head_mass_kg, 0.2, 20.0, 0.05, 2, "kg")
         self.sp_head_mass.valueChanged.connect(self._on_com_spin_changed)
@@ -811,21 +818,22 @@ class SetupTrainingWizard(QtWidgets.QDialog):
         irow = QtWidgets.QHBoxLayout()
         self.sp_head_I = []
         for lbl in ("Ixx", "Iyy", "Izz"):
-            sp_ = _fspin(0.0, 0.0, 2.0, 0.001, 5, "kg·m²")
+            sp_ = _fspin(0.0, 0.0, 2.0, 0.001, 5, "")
             sp_.setSpecialValueText(f"{lbl} auto")
+            sp_.setMinimumWidth(60)
             sp_.setToolTip("Head inertia about its CoM. Leave all three on 'auto' to estimate it from mass and size; "
                            "enter measured values (bifilar pendulum) for a more accurate model.")
             sp_.valueChanged.connect(self._on_com_spin_changed)
             self.sp_head_I.append(sp_)
             irow.addWidget(sp_)
-        f.addRow("Head inertia", irow)
+        f.addRow("Head inertia [kg·m²]", irow)
 
         self.lbl_com_readout = QtWidgets.QLabel()
         self.lbl_com_readout.setWordWrap(True)
         self.lbl_com_readout.setStyleSheet("padding: 8px; border-radius: 6px; font-weight: 600;")
         f.addRow("Equilibrium lean", self.lbl_com_readout)
 
-        self.btn_toggle_cog_3d = QtWidgets.QPushButton("👁 Show CoG & Vertical Axis in 3D Viewport")
+        self.btn_toggle_cog_3d = QtWidgets.QPushButton("👁 Show CoG && Vertical Axis in 3D Viewport")
         self.btn_toggle_cog_3d.setCheckable(True)
         self.btn_toggle_cog_3d.toggled.connect(self._toggle_cog_overlay_in_main)
         f.addRow("", self.btn_toggle_cog_3d)
@@ -838,12 +846,12 @@ class SetupTrainingWizard(QtWidgets.QDialog):
     def _page_actuators(self) -> QtWidgets.QWidget:
         w = QtWidgets.QWidget()
         v = QtWidgets.QVBoxLayout(w)
-        v.addWidget(QtWidgets.QLabel(
+        v.addWidget(_intro(
             "<h3>Step 4 — Motors, IMU & Control Loop</h3>"
             "<p>Configure the stepper motors, driver microstepping, IMU mounting height, and control loop rate "
             "to match your Jetson Nano / hardware setup.</p>"
         ))
-        g = QtWidgets.QGroupBox("Stepper Motors & Drivers (JK42HS40 + TMC2208)")
+        g = QtWidgets.QGroupBox("Stepper Motors && Drivers (JK42HS40 + TMC2208)")
         f = QtWidgets.QFormLayout(g)
         self.sp_torque = _fspin(self.cfg.robot.stepper_holding_torque_nm, 0.05, 3.0, 0.01, 3, "N·m")
         self.sp_torque.valueChanged.connect(self._on_act_changed)
@@ -863,7 +871,7 @@ class SetupTrainingWizard(QtWidgets.QDialog):
         f.addRow("Action mode", self.cb_action_mode)
         v.addWidget(g)
 
-        g2 = QtWidgets.QGroupBox("IMU & Timing")
+        g2 = QtWidgets.QGroupBox("IMU && Timing")
         f = QtWidgets.QFormLayout(g2)
         self.sp_imu_z = _fspin(self.cfg.robot.imu_height_m * 1000.0, 0.0, 350.0, 5.0, 1, "mm")
         self.sp_imu_z.valueChanged.connect(self._on_act_changed)
@@ -879,7 +887,7 @@ class SetupTrainingWizard(QtWidgets.QDialog):
     def _page_robustness(self) -> QtWidgets.QWidget:
         w = QtWidgets.QWidget()
         v = QtWidgets.QVBoxLayout(w)
-        v.addWidget(QtWidgets.QLabel(
+        v.addWidget(_intro(
             "<h3>Step 5 — Training Mission & Robustness Criteria</h3>"
             "<p>Choose what the robot should optimize for and how tough the training environment should be. "
             "Each robustness criterion directly configures domain randomization, terrain flatness, and head CoM "
@@ -887,7 +895,7 @@ class SetupTrainingWizard(QtWidgets.QDialog):
         ))
 
         # Mission & Tier bar
-        top_g = QtWidgets.QGroupBox("Mission & Overall Robustness Preset")
+        top_g = QtWidgets.QGroupBox("Mission && Overall Robustness Preset")
         tf = QtWidgets.QFormLayout(top_g)
         self.cb_mission = QtWidgets.QComboBox()
         self.cb_mission.addItem("Stationary Balance & Drift Hold", "balance")
@@ -913,7 +921,7 @@ class SetupTrainingWizard(QtWidgets.QDialog):
         v.addWidget(top_g)
 
         # Criterion 1: Ground Flatness & Terrain
-        g_gnd = QtWidgets.QGroupBox("1. Ground Flatness & Terrain Variability")
+        g_gnd = QtWidgets.QGroupBox("1. Ground Flatness && Terrain Variability")
         gf = QtWidgets.QFormLayout(g_gnd)
         self.chk_ground_flat = QtWidgets.QCheckBox("Randomize floor slope / flatness every episode")
         self.chk_ground_flat.toggled.connect(self._on_criteria_changed)
@@ -940,7 +948,7 @@ class SetupTrainingWizard(QtWidgets.QDialog):
         # Criterion 2: Head CoM Uncertainty
         g_com = QtWidgets.QGroupBox("2. Randomized Head CoM Offset (relative to vertical axis of ball)")
         cf = QtWidgets.QFormLayout(g_com)
-        self.chk_head_com_rand = QtWidgets.QCheckBox("Randomize head CoM X/Y/Z & mass around nominal every episode")
+        self.chk_head_com_rand = QtWidgets.QCheckBox("Randomize head CoM X/Y/Z && mass around nominal every episode")
         self.chk_head_com_rand.toggled.connect(self._on_criteria_changed)
         cf.addRow(self.chk_head_com_rand)
         self.sp_hcom_xy = _fspin(10.0, 0.0, 40.0, 1.0, 1, "mm (1σ)")
@@ -957,7 +965,7 @@ class SetupTrainingWizard(QtWidgets.QDialog):
         # Criterion 3: Ball Imperfections
         g_ball = QtWidgets.QGroupBox("3. Ball Imperfections (hand-coated / uneven sphere)")
         bf = QtWidgets.QFormLayout(g_ball)
-        self.chk_ball_imp = QtWidgets.QCheckBox("Randomize ball shape, dents, internal CoM & mass")
+        self.chk_ball_imp = QtWidgets.QCheckBox("Randomize ball shape, dents, internal CoM && mass")
         self.chk_ball_imp.toggled.connect(self._on_criteria_changed)
         bf.addRow(self.chk_ball_imp)
         self.sp_ball_ns = _fspin(0.8, 0.0, 5.0, 0.2, 2, "% stretch")
@@ -975,7 +983,7 @@ class SetupTrainingWizard(QtWidgets.QDialog):
         v.addWidget(g_ball)
 
         # Criterion 4: External Pushes
-        g_push = QtWidgets.QGroupBox("4. External Pushes & Disturbances")
+        g_push = QtWidgets.QGroupBox("4. External Pushes && Disturbances")
         pf = QtWidgets.QFormLayout(g_push)
         self.chk_pushes = QtWidgets.QCheckBox("Apply random intermittent pushes to the head")
         self.chk_pushes.toggled.connect(self._on_criteria_changed)
@@ -989,9 +997,9 @@ class SetupTrainingWizard(QtWidgets.QDialog):
         v.addWidget(g_push)
 
         # Criterion 5: Actuator & Sensor Realism
-        g_act = QtWidgets.QGroupBox("5. Actuator, Battery & IMU Sensor Realism")
+        g_act = QtWidgets.QGroupBox("5. Actuator, Battery && IMU Sensor Realism")
         af = QtWidgets.QFormLayout(g_act)
-        self.chk_act_sens = QtWidgets.QCheckBox("Simulate battery voltage sag, command latency, IMU noise & wheel wear")
+        self.chk_act_sens = QtWidgets.QCheckBox("Simulate battery voltage sag, command latency, IMU noise && wheel wear")
         self.chk_act_sens.toggled.connect(self._on_criteria_changed)
         af.addRow(self.chk_act_sens)
         self.sp_vsag = _fspin(0.80, 0.4, 1.0, 0.05, 2, "× min torque")
@@ -1063,7 +1071,7 @@ class SetupTrainingWizard(QtWidgets.QDialog):
     def _page_rewards(self) -> QtWidgets.QWidget:
         w = QtWidgets.QWidget()
         v = QtWidgets.QVBoxLayout(w)
-        v.addWidget(QtWidgets.QLabel(
+        v.addWidget(_intro(
             "<h3>Step 6 — Episode & Reward Shaping</h3>"
             "<p>Select a reward style for how the robot balances, or fine-tune individual weights.</p>"
         ))
@@ -1083,7 +1091,7 @@ class SetupTrainingWizard(QtWidgets.QDialog):
         for key, lbl in (
             ("balanced", "Balanced ★"),
             ("tight_hold", "Tight Position Hold"),
-            ("smooth", "Smooth & Quiet"),
+            ("smooth", "Smooth && Quiet"),
             ("agile", "Fast Recovery"),
         ):
             b = QtWidgets.QPushButton(lbl)
@@ -1110,7 +1118,7 @@ class SetupTrainingWizard(QtWidgets.QDialog):
     def _page_training(self) -> QtWidgets.QWidget:
         w = QtWidgets.QWidget()
         v = QtWidgets.QVBoxLayout(w)
-        v.addWidget(QtWidgets.QLabel(
+        v.addWidget(_intro(
             "<h3>Step 7 — Training Plan & Live Execution</h3>"
             "<p>Review your training plan, apply settings to the simulator, and start training right here. "
             "You can pause, save your wizard session, and come back later at any time.</p>"
@@ -1149,10 +1157,10 @@ class SetupTrainingWizard(QtWidgets.QDialog):
         f.addRow("CPU governor", self.cb_cpu)
         v.addWidget(g)
 
-        g2 = QtWidgets.QGroupBox("Run & Monitor Training")
+        g2 = QtWidgets.QGroupBox("Run && Monitor Training")
         gl = QtWidgets.QVBoxLayout(g2)
         brow = QtWidgets.QHBoxLayout()
-        self.btn_w_start = QtWidgets.QPushButton("▶ Apply & Start Training")
+        self.btn_w_start = QtWidgets.QPushButton("▶ Apply && Start Training")
         self.btn_w_start.setObjectName("accent")
         self.btn_w_start.clicked.connect(self._start_training)
         self.btn_w_pause = QtWidgets.QPushButton("⏸ Pause")
@@ -1178,7 +1186,7 @@ class SetupTrainingWizard(QtWidgets.QDialog):
     def _page_export(self) -> QtWidgets.QWidget:
         w = QtWidgets.QWidget()
         v = QtWidgets.QVBoxLayout(w)
-        v.addWidget(QtWidgets.QLabel(
+        v.addWidget(_intro(
             "<h3>Step 8 — Robustness Evaluation & Deployment Export</h3>"
             "<p>Test your trained policy (or classical baseline) across multiple real-world stress conditions "
             "before exporting to ONNX, zero-dependency C++, or a complete Jetson Nano package.</p>"
@@ -1206,7 +1214,7 @@ class SetupTrainingWizard(QtWidgets.QDialog):
         gl.addWidget(self.eval_table)
         v.addWidget(g)
 
-        g2 = QtWidgets.QGroupBox("Export & Deploy")
+        g2 = QtWidgets.QGroupBox("Export && Deploy")
         grid = QtWidgets.QGridLayout(g2)
         exports = (
             ("Export Best Policy (.onnx)", self.mw.export_best_onnx),
@@ -1598,7 +1606,7 @@ class SetupTrainingWizard(QtWidgets.QDialog):
         self.step_list.setCurrentRow(idx)
         self.step_list.blockSignals(False)
         self.btn_back.setEnabled(idx > 0)
-        self.btn_next.setText("Finish & Save ✓" if idx == len(WIZARD_STEPS) - 1 else "Next →")
+        self.btn_next.setText("Finish && Save ✓" if idx == len(WIZARD_STEPS) - 1 else "Next →")
         self.chk_step_done.blockSignals(True)
         self.chk_step_done.setChecked(idx in self.session.completed_steps)
         self.chk_step_done.blockSignals(False)

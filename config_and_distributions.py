@@ -908,8 +908,36 @@ THEMES: Dict[str, Dict[str, str]] = {
 PLOT_PENS = ["#ff8a1f", "#35a7ff", "#3ccf7e", "#e5484d", "#b07cff", "#f5d142", "#38d9d9", "#ff5fa2"]
 
 
+def _qss_icon(name: str, svg: str) -> str:
+    """Write a small SVG used by the stylesheet (Qt style sheets can only load images from files)."""
+    import tempfile
+    d = os.path.join(tempfile.gettempdir(), "bb8_studio_qss")
+    os.makedirs(d, exist_ok=True)
+    p = os.path.join(d, name + ".svg")
+    try:
+        if not os.path.isfile(p) or open(p).read() != svg:
+            with open(p, "w") as f:
+                f.write(svg)
+    except OSError:
+        return ""
+    return p.replace("\\", "/")
+
+
 def make_stylesheet(theme: str = "dark") -> str:
     t = THEMES.get(theme, THEMES["dark"])
+    tick = _qss_icon("check_white", '<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 14 14">'
+                     '<path d="M3 7.4 5.8 10 11 4" fill="none" stroke="#ffffff" stroke-width="2" '
+                     'stroke-linecap="round" stroke-linejoin="round"/></svg>')
+    tick_img = f'image: url("{tick}");' if tick else ""
+
+    def chevron(direction: str, color: str) -> str:
+        pts = {"up": "3,6.5 5,4 7,6.5", "down": "3,3.5 5,6 7,3.5",
+               "left": "6.5,3 4,5 6.5,7", "right": "3.5,3 6,5 3.5,7"}[direction]
+        p = _qss_icon(f"chev_{direction}_{color.strip('#')}",
+                      '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 10 10">'
+                      f'<polyline points="{pts}" fill="none" stroke="{color}" stroke-width="1.6" '
+                      'stroke-linecap="round" stroke-linejoin="round"/></svg>')
+        return f'image: url("{p}");' if p else ""
     return f"""
     QWidget {{ background-color: {t['bg']}; color: {t['text']}; font-size: 12px; }}
     QMainWindow::separator {{ background: {t['border']}; width: 2px; height: 2px; }}
@@ -982,7 +1010,39 @@ def make_stylesheet(theme: str = "dark") -> str:
     QScrollBar::handle:vertical {{ background: {t['border']}; min-height: 24px; border-radius: 5px; margin: 2px; }}
     QScrollBar::handle:vertical:hover {{ background: {t['muted']}; }}
     QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
-    QCheckBox::indicator {{ width: 15px; height: 15px; border-radius: 3px; }}
+    QAbstractSpinBox::up-button, QAbstractSpinBox::down-button {{
+        subcontrol-origin: border; width: 16px; border-left: 1px solid {t['border']}; background: {t['panel2']}; }}
+    QAbstractSpinBox::up-button {{ subcontrol-position: top right; border-top-right-radius: 5px; }}
+    QAbstractSpinBox::down-button {{ subcontrol-position: bottom right; border-bottom-right-radius: 5px; }}
+    QAbstractSpinBox::up-button:hover, QAbstractSpinBox::down-button:hover {{ background: {t['hover']}; }}
+    QAbstractSpinBox::up-arrow {{ {chevron("up", t['text'])} width: 10px; height: 10px; }}
+    QAbstractSpinBox::down-arrow {{ {chevron("down", t['text'])} width: 10px; height: 10px; }}
+    QAbstractSpinBox::up-arrow:disabled, QAbstractSpinBox::up-arrow:off {{ {chevron("up", t['muted'])} }}
+    QAbstractSpinBox::down-arrow:disabled, QAbstractSpinBox::down-arrow:off {{ {chevron("down", t['muted'])} }}
+    QAbstractSpinBox#plain {{ padding: 3px 3px; }}
+    QAbstractSpinBox#plain::up-button, QAbstractSpinBox#plain::down-button {{ width: 0px; border: none; }}
+    QAbstractSpinBox#plain::up-arrow, QAbstractSpinBox#plain::down-arrow {{ image: none; width: 0px; }}
+    QComboBox::drop-down {{ subcontrol-origin: padding; subcontrol-position: top right; width: 18px;
+                            border-left: 1px solid {t['border']}; }}
+    QComboBox::down-arrow {{ {chevron("down", t['text'])} width: 10px; height: 10px; }}
+    QComboBox::down-arrow:disabled {{ {chevron("down", t['muted'])} }}
+    QTabBar QToolButton {{ background: {t['panel2']}; border: 1px solid {t['border']}; border-radius: 4px;
+                           padding: 0; margin: 1px; }}
+    QTabBar QToolButton:hover {{ background: {t['hover']}; }}
+    QTabBar QToolButton::left-arrow {{ {chevron("left", t['text'])} }}
+    QTabBar QToolButton::right-arrow {{ {chevron("right", t['text'])} }}
+    QTabBar QToolButton::left-arrow:disabled {{ {chevron("left", t['muted'])} }}
+    QTabBar QToolButton::right-arrow:disabled {{ {chevron("right", t['muted'])} }}
+    QLabel, QCheckBox, QRadioButton {{ background: transparent; }}
+    QCheckBox {{ spacing: 7px; }}
+    QCheckBox::indicator, QAbstractItemView::indicator {{
+        width: 14px; height: 14px; border: 1px solid {t['muted']}; border-radius: 3px; background: {t['panel2']}; }}
+    QCheckBox::indicator:hover, QAbstractItemView::indicator:hover {{ border-color: {t['accent2']}; }}
+    QCheckBox::indicator:checked, QAbstractItemView::indicator:checked {{
+        background: {t['accent2']}; border-color: {t['accent2']}; {tick_img} }}
+    QCheckBox::indicator:disabled {{ border-color: {t['border']}; background: {t['bg']}; }}
+    QCheckBox::indicator:checked:disabled {{ background: {t['muted']}; border-color: {t['muted']}; }}
+    QCheckBox:disabled {{ color: {t['muted']}; }}
     """
 
 

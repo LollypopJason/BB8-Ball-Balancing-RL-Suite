@@ -65,6 +65,8 @@ class BenchRLGroup(QtWidgets.QGroupBox):
         kit = QtWidgets.QPushButton("Export kit for your own PPO…")
         kit.setToolTip("stepper_bench.xml + the environment + PPO from scratch + Stable-Baselines3 script (.zip)")
         kit.clicked.connect(self.mw.export_bench_kit)
+        v.addLayout(row)
+        row = QtWidgets.QHBoxLayout()                     # exports on their own row: fits the dock width
         row.addWidget(kit)
         jc = QtWidgets.QPushButton("Export for the Jetson (C)…")
         jc.setToolTip("The trained network as plain C + a JETGPIO program that runs it closed loop on the Jetson Nano "

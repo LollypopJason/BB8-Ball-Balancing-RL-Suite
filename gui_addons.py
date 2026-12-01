@@ -9,6 +9,7 @@ gui_addons.py - user-friendliness add-ons for main_gui.py
 * ``render_offscreen`` / ``export_timeline_video`` - high-res screenshots and MP4 / GIF episode videos
 * ``VerificationDialog``            - real-world verification examples (predict / import / compare / apply)
 * ``PluginManagerDialog``           - enable / configure plugins
+* ``ExportCppDialog`` / ``CppGuideDialog`` - C++ export options and the implementation guide viewer
 * ``QUICK_START`` / ``SHORTCUTS``   - Help menu texts
 """
 from __future__ import annotations
@@ -692,3 +693,155 @@ SHORTCUTS = [
     ("Double-click", "Select part (inspector)"),
     ("Ctrl+click / drag", "Set the waypoint target"),
 ]
+
+
+# ============================================================================
+# C++ export: options + implementation guide viewer
+# ============================================================================
+class ExportCppDialog(QtWidgets.QDialog):
+    """Folder + 'write implementation guide' option for the C++ export. Choices are remembered."""
+
+    def __init__(self, parent, start_dir: str, settings: QtCore.QSettings):
+        super().__init__(parent)
+        self.setWindowTitle("Export C++ policy")
+        self.settings = settings
+        v = QtWidgets.QVBoxLayout(self)
+        info = QtWidgets.QLabel("Writes <b>bb8_policy_inference.h / .cpp</b> (C++11, no dependencies) for the current "
+                                "best policy.")
+        info.setWordWrap(True)
+        v.addWidget(info)
+        row = QtWidgets.QHBoxLayout()
+        self.folder = QtWidgets.QLineEdit(str(settings.value("export_cpp/folder", start_dir)))
+        browse = QtWidgets.QPushButton("Browse…")
+        browse.clicked.connect(self._browse)
+        row.addWidget(QtWidgets.QLabel("Folder"))
+        row.addWidget(self.folder, 1)
+        row.addWidget(browse)
+        v.addLayout(row)
+        self.guide = QtWidgets.QCheckBox("Include an implementation guide (how to call it from your own code, every "
+                                         "input and output, example program, diagram)")
+        self.guide.setChecked(str(settings.value("export_cpp/guide", "true")) == "true")
+        self.show_guide = QtWidgets.QCheckBox("Show the guide after exporting")
+        self.show_guide.setChecked(str(settings.value("export_cpp/show", "true")) == "true")
+        self.guide.toggled.connect(self.show_guide.setEnabled)
+        self.show_guide.setEnabled(self.guide.isChecked())
+        v.addWidget(self.guide)
+        v.addWidget(self.show_guide)
+        bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Cancel)
+        ok = bb.addButton("Export", QtWidgets.QDialogButtonBox.AcceptRole)
+        ok.setObjectName("primary")
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        v.addWidget(bb)
+        self.resize(560, self.sizeHint().height())
+
+    def _browse(self):
+        d = QtWidgets.QFileDialog.getExistingDirectory(self, "Export C++ policy to folder", self.folder.text())
+        if d:
+            self.folder.setText(d)
+
+    def result_values(self):
+        self.settings.setValue("export_cpp/folder", self.folder.text())
+        self.settings.setValue("export_cpp/guide", "true" if self.guide.isChecked() else "false")
+        self.settings.setValue("export_cpp/show", "true" if self.show_guide.isChecked() else "false")
+        return self.folder.text().strip(), self.guide.isChecked(), self.show_guide.isChecked()
+
+
+class CppGuideDialog(QtWidgets.QDialog):
+    """Shows the implementation guide of a policy: explanation, input/output table, example program."""
+
+    def __init__(self, parent, snap, cfg=None, folder: Optional[str] = None):
+        super().__init__(parent)
+        from cpp_guide import example_main_cpp, guide_markdown, io_diagram_svg, io_rows, output_rows
+        self.setWindowTitle("Using the C++ policy in your own code")
+        self.resize(1140, 780)
+        self.folder = folder
+        v = QtWidgets.QVBoxLayout(self)
+        tabs = QtWidgets.QTabWidget()
+        v.addWidget(tabs, 1)
+
+        # 1) explanation (the same Markdown that is written to IMPLEMENTATION_GUIDE.md)
+        doc = QtWidgets.QTextBrowser()
+        doc.setOpenExternalLinks(True)
+        doc.setMarkdown(guide_markdown(snap, cfg, with_files=folder is not None, with_diagram=False))
+        tabs.addTab(doc, "Guide")
+
+        # 2) inputs / outputs as a table + the diagram
+        io = QtWidgets.QWidget()
+        il = QtWidgets.QVBoxLayout(io)
+        rows = io_rows(snap)
+        t = QtWidgets.QTableWidget(len(rows) + 3, 6)
+        t.setHorizontalHeaderLabels(["#", "Field", "Unit", "Used", "Meaning", "Where it comes from"])
+        t.verticalHeader().setVisible(False)
+        t.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        t.setAlternatingRowColors(True)
+        mono = QtGui.QFontDatabase.systemFont(QtGui.QFontDatabase.FixedFont)
+        for i, r in enumerate(rows):
+            vals = [str(r["index"]), r["name"], r["unit"], "yes" if r["used"] else "-", r["meaning"], r["how"]]
+            for c, val in enumerate(vals):
+                it = QtWidgets.QTableWidgetItem(val)
+                if c == 1:
+                    it.setFont(mono)
+                if not r["used"]:
+                    it.setForeground(QtGui.QBrush(QtGui.QColor("#8b97ab")))
+                it.setToolTip(r["how"])
+                t.setItem(i, c, it)
+        for k, r in enumerate(output_rows(snap)):
+            i = len(rows) + k
+            unit = "N·m" if snap.action_mode == "torque" else "micro-steps/s"
+            vals = ["out", r["field"], unit, "yes" if r["used"] else "-", f"Motor {k + 1} command", r["meaning"]]
+            for c, val in enumerate(vals):
+                it = QtWidgets.QTableWidgetItem(val)
+                if c == 1:
+                    it.setFont(mono)
+                t.setItem(i, c, it)
+        t.setWordWrap(True)
+        for c, wdt in enumerate((34, 150, 78, 44, 200)):
+            t.setColumnWidth(c, wdt)
+        t.horizontalHeader().setStretchLastSection(True)
+        t.horizontalHeader().sectionResized.connect(lambda *_: t.resizeRowsToContents())   # wrap at the real width
+        il.addWidget(t, 1)
+        tabs.addTab(io, "Inputs && outputs")
+        tabs.currentChanged.connect(lambda _i: QtCore.QTimer.singleShot(0, t.resizeRowsToContents))
+        try:                       # the block diagram at full size (QtSvg ships with PySide6)
+            from PySide6 import QtSvgWidgets
+            svg = QtSvgWidgets.QSvgWidget()
+            svg.load(QtCore.QByteArray(io_diagram_svg(snap).encode("utf-8")))
+            svg.setFixedSize(svg.renderer().defaultSize())
+            sa = QtWidgets.QScrollArea()
+            sa.setWidget(svg)
+            sa.setAlignment(Qt.AlignHCenter)
+            tabs.addTab(sa, "Diagram")
+        except Exception:          # no SVG support: the table says the same
+            pass
+
+        # 3) example program
+        ex = QtWidgets.QPlainTextEdit(example_main_cpp(snap, cfg))
+        ex.setReadOnly(True)
+        ex.setFont(mono)
+        ex.setLineWrapMode(QtWidgets.QPlainTextEdit.NoWrap)
+        tabs.addTab(ex, "Example program")
+        self.example_text = ex.toPlainText()
+
+        row = QtWidgets.QHBoxLayout()
+        if folder:
+            lbl = QtWidgets.QLabel(f"Written to {folder}")
+            lbl.setObjectName("muted")
+            row.addWidget(lbl, 1)
+            ob = QtWidgets.QPushButton("Open folder")
+            ob.clicked.connect(lambda: QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(folder)))
+            row.addWidget(ob)
+        else:
+            lbl = QtWidgets.QLabel("Preview for the current best policy. File -> Export -> C++ policy writes these "
+                                   "files next to the code.")
+            lbl.setObjectName("muted")
+            row.addWidget(lbl, 1)
+        cp = QtWidgets.QPushButton("Copy example program")
+        cp.clicked.connect(lambda: QtWidgets.QApplication.clipboard().setText(self.example_text))
+        row.addWidget(cp)
+        close = QtWidgets.QPushButton("Close")
+        close.clicked.connect(self.accept)
+        row.addWidget(close)
+        v.addLayout(row)
+        self.tabs = tabs
+

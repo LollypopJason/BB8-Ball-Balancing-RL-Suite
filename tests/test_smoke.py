@@ -789,6 +789,43 @@ def test_jetson_cpp_runner_compiles_and_stops_on_bad_sensors():
         assert out[:2] == ["1", "0"] and all(float(x) == 0.0 for x in out[2:]), (v, out)
 
 
+def test_cpp_implementation_guide():
+    """Guide + example program for several policy shapes; the example must compile and run against the export."""
+    from cpp_guide import guide_markdown, io_rows, write_cpp_guide
+    gxx = shutil.which("g++")
+    for variant in ("default", "masked", "torque"):
+        c = default_config()
+        if variant == "masked":
+            c.network.obs_mask.update({"enc_pos": True, "target_err": False})
+            c.network.action_mask = [True, False, True]
+        if variant == "torque":
+            c.network.action_mode = "torque"
+        snap = build_cold_start_snapshot(c)
+        d = tempfile.mkdtemp()
+        files = generate_cpp(snap, d)
+        files.update(write_cpp_guide(snap, d, c))
+        md = open(files["guide"], encoding="utf-8").read()
+        used = [r["name"] for r in io_rows(snap) if r["used"]]
+        assert used == snap.obs_names
+        assert f"reads the **{len(used)}** marked" in md and "## Inputs" in md and "## Outputs" in md
+        for line in md.splitlines():                       # no broken Markdown table rows
+            if line.startswith("| ") and "---" not in line:
+                assert line.count("|") in (3, 8), line
+        if variant == "masked":
+            assert "leave them 0" in md and "Masked outputs (motor2)" in md
+        if variant == "torque":
+            assert "torque_nm[3]" in md and "step_rate[3]" not in md
+        svg = open(files["diagram"], encoding="utf-8").read()
+        assert svg.startswith("<svg") and svg.count("<text") > 40
+        if gxx:
+            exe = os.path.join(d, "loop")
+            subprocess.check_call([gxx, "-std=c++11", "-O2", "-Wall", "-Wextra", "-Werror", "-o", exe,
+                                   files["example"], files["cpp"]])
+            r = subprocess.run([exe, "120"], capture_output=True, text=True, timeout=30)
+            assert r.returncode == 0 and "norm =" in r.stdout, (variant, r.returncode, r.stderr)
+    assert "stepper-bench policy" in guide_markdown(type(snap)(["x"], [1.0], snap.weights, snap.biases))
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

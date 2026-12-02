@@ -27,7 +27,7 @@ from PySide6.QtCore import Qt
 
 THUMB_FILE = "thumbnail.png"
 THUMB_SIZE = QtCore.QSize(152, 95)
-KIND_LABEL = {"session": "Training session", "bench_session": "Stepper bench session",
+KIND_LABEL = {"project": "Project", "session": "Training session", "bench_session": "Stepper bench session",
               "wizard": "Wizard session", "preset": "Configuration preset"}
 
 
@@ -132,6 +132,8 @@ def read_training_session(path: str, kind: str = "session") -> Optional[SessionI
                                     if cfg.get("uncertainty", {}).get("percent", 0) else "off")}
     if meta.get("saved"):
         info.details["Saved"] = meta["saved"]
+    if meta.get("project_name"):
+        info.details["Project"] = meta["project_name"]
     header, rows, count = _tail_rows(os.path.join(path, "training_progress.csv"))
     if rows:
         col = {k: i for i, k in enumerate(header)}
@@ -163,9 +165,28 @@ def read_wizard_session(path: str) -> Optional[SessionInfo]:
     return info
 
 
+def read_project(path: str) -> Optional[SessionInfo]:
+    """A .bb8proj project file (robot + training setup)."""
+    if not os.path.isfile(path):
+        return None
+    from project import project_summary
+    sm = project_summary(path)
+    if not sm:
+        return None
+    info = SessionInfo(path=path, kind="project", name=sm.get("name") or os.path.basename(path),
+                       modified=os.path.getmtime(path), model=sm.get("model", ""),
+                       thumbnail=path + ".png" if os.path.isfile(path + ".png") else None)
+    info.details = {"Training steps": f"{sm.get('steps', 0):,}",
+                    "Uncertainty": f"±{sm['uncertainty']:g} %" if sm.get("uncertainty") else "off",
+                    "Notes": (sm.get("notes") or "")[:120]}
+    return info
+
+
 def read_preset(path: str) -> Optional[SessionInfo]:
     if not os.path.isfile(path):
         return None
+    if path.endswith(".bb8proj"):
+        return read_project(path)
     info = SessionInfo(path=path, kind="preset", name=os.path.basename(path), modified=os.path.getmtime(path))
     try:
         cfg = json.load(open(path))
@@ -202,7 +223,12 @@ def scan_sessions(workspace: str, extra_folders: Sequence[str] = (), presets: Se
                 s = read_wizard_session(os.path.join(root, f))
                 if s:
                     out.append(s)
-    for p in presets:
+    pdir = os.path.join(workspace, "projects")
+    proj = [os.path.join(pdir, f) for f in sorted(os.listdir(pdir)) if f.endswith(".bb8proj")] \
+        if os.path.isdir(pdir) else []
+    for p in list(proj) + list(presets):
+        if os.path.abspath(p) in seen:
+            continue
         s = read_preset(p)
         if s and os.path.abspath(p) not in seen:
             seen.add(os.path.abspath(p))
@@ -298,7 +324,7 @@ class _Tile(QtWidgets.QFrame):
 
 
 class StartWindow(QtWidgets.QDialog):
-    PLACES = [("recent", "Recent"), ("session", "Training sessions"), ("bench_session", "Stepper bench sessions"),
+    PLACES = [("recent", "Recent"), ("project", "Projects"), ("session", "Training sessions"), ("bench_session", "Stepper bench sessions"),
               ("wizard", "Wizard sessions"), ("preset", "Configuration presets")]
 
     def __init__(self, parent, workspace: str, settings: QtCore.QSettings, app_name: str = "", version: str = "",
@@ -353,7 +379,8 @@ class StartWindow(QtWidgets.QDialog):
         lbl.setObjectName("h2")
         left.addSpacing(6)
         left.addWidget(lbl)
-        for key, title, sub in (("open_preset_dialog", "Configuration file…", "A saved .json preset."),
+        for key, title, sub in (("open_preset_dialog", "Project file…", "A .bb8proj project (or an older .json "
+                                                                         "preset)."),
                                 ("open_folder_dialog", "Session folder…", "A training session saved anywhere.")):
             t = _Tile(title, sub)
             t.clicked.connect(lambda k=key: self._finish(k, None))
@@ -510,8 +537,10 @@ class StartWindow(QtWidgets.QDialog):
         return [v] if isinstance(v, str) else [x for x in v if x]
 
     def refresh(self):
-        presets = self.settings.value("recent_presets") or []
-        presets = [presets] if isinstance(presets, str) else list(presets)
+        presets = []
+        for key in ("recent_projects", "recent_presets"):
+            v = self.settings.value(key) or []
+            presets += [v] if isinstance(v, str) else list(v)
         self.items = scan_sessions(self.workspace, self._extra_folders(), presets)
         self._fill()
 
@@ -550,7 +579,9 @@ class StartWindow(QtWidgets.QDialog):
                                "session": os.path.join(self.workspace, "sessions"),
                                "bench_session": os.path.join(self.workspace, "stepper_bench_rl", "sessions"),
                                "wizard": os.path.join(self.workspace, "wizard_sessions"),
-                               "preset": "Recently opened configuration files"}.get(place, place[7:]))
+                               "preset": "Recently opened configuration files",
+                               "project": os.path.join(self.workspace, "projects")
+                               + "  (and recently opened projects)"}.get(place, place[7:]))
         items = self._visible()
         self.icons.clear()
         self.details_view.setSortingEnabled(False)
@@ -652,6 +683,8 @@ class StartWindow(QtWidgets.QDialog):
             self._finish("resume" if resume else "session", s.path)
         elif s.kind == "wizard":
             self._finish("wizard_session", s.path)
+        elif s.kind == "project":
+            self._finish("project", s.path)
         else:
             self._finish("preset", s.path)
 

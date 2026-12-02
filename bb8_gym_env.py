@@ -38,7 +38,7 @@ from gymnasium import spaces
 
 from config_and_distributions import (ALL_OBS_CHANNELS, ALL_OBS_SCALES, GRAVITY, AppConfig,
                                       active_action_indices, active_obs_indices, default_config, geometry_key,
-                                      perturb_config)
+                                      group_level, perturb_config)
 from mjcf_generator import (StructuralSample, build_xml, generate_validation_rig_xml, omniwheel_frames)
 from plugins import load_plugins
 
@@ -105,7 +105,9 @@ class BB8BalanceEnv(gym.Env):
         self.obs_idx = np.array(active_obs_indices(self.cfg.network.obs_mask), dtype=np.int64)
         self.act_idx = active_action_indices(self.cfg.network.action_mask)
         self.obs_scale = np.array(ALL_OBS_SCALES, dtype=np.float32)
-        self.observation_space = spaces.Box(-10.0, 10.0, shape=(len(self.obs_idx),), dtype=np.float32)
+        self.hist_k = max(1, int(getattr(self.cfg.network, "obs_history", 1) or 1))
+        self._hist: Optional[collections.deque] = None
+        self.observation_space = spaces.Box(-10.0, 10.0, shape=(len(self.obs_idx) * self.hist_k,), dtype=np.float32)
         self.action_space = spaces.Box(-1.0, 1.0, shape=(max(1, len(self.act_idx)),), dtype=np.float32)
 
         self._build(self._sample_structural(ideal=True))
@@ -123,10 +125,10 @@ class BB8BalanceEnv(gym.Env):
 
     def _sample_structural(self, ideal: bool) -> StructuralSample:
         rc, br, wr = self.cfg.robot, self.cfg.randomization.ball, self.cfg.randomization.wheels
-        radii = [rc.wheel_radius_m * (1.0 + self._draw(d, ideal)) for d in wr.diameter_offset_frac]
+        radii = [rc.wheel_radius_m * (1.0 + self._draw(d, ideal, "wheels")) for d in wr.diameter_offset_frac]
         return StructuralSample(ball_radius=rc.ball_radius_m,
-                                non_sphericity=self._draw(br.non_sphericity, ideal),
-                                dent_depth=self._draw(br.dent_depth_m, ideal),
+                                non_sphericity=self._draw(br.non_sphericity, ideal, "ball"),
+                                dent_depth=self._draw(br.dent_depth_m, ideal, "ball"),
                                 wheel_radii=radii, mesh_seed=int(self._rng.integers(1 << 30)))
 
     def _build(self, s: StructuralSample) -> None:
@@ -203,23 +205,25 @@ class BB8BalanceEnv(gym.Env):
     # --------------------------------------------------------- randomisation
     def _sample_params(self, ideal: bool) -> None:
         r, rng = self.cfg.randomization, self._rng
-        d = lambda dp: self._draw(dp, ideal)
+        d = lambda dp, g: self._draw(dp, ideal, g)
         p = {
-            "ball_mass": d(r.ball.mass_kg), "ball_slide": d(r.ball.sliding_grip),
-            "ball_torsion": d(r.ball.torsional_friction), "ball_roll": d(r.ball.rolling_resistance),
-            "ball_com_off": d(r.ball.com_offset_m),
-            "wheel_grip": d(r.wheels.longitudinal_grip),
-            "roller_res": d(r.wheels.lateral_roller_resistance),
-            "wheel_roll_res": d(r.wheels.rolling_resistance),
-            "wheel_grip_off": [d(x) for x in r.wheels.grip_offset_frac],
-            "head_mass": d(r.head.mass_kg),
-            "cog": np.array([d(r.head.cog_dx_m), d(r.head.cog_dy_m), d(r.head.cog_dz_m)]),
-            "v_scale": d(r.actuators.voltage_torque_scale), "deadband": d(r.actuators.deadband_rads),
-            "latency": int(round(d(r.actuators.latency_steps))), "kv_scale": d(r.actuators.kv_scale),
-            "loop_jitter": d(r.actuators.loop_jitter_prob),
-            "imu": {k: d(getattr(r.imu, k)) for k in r.imu.__dataclass_fields__},
+            "ball_mass": d(r.ball.mass_kg, "ball"), "ball_slide": d(r.ball.sliding_grip, "ball"),
+            "ball_torsion": d(r.ball.torsional_friction, "ball"), "ball_roll": d(r.ball.rolling_resistance, "ball"),
+            "ball_com_off": d(r.ball.com_offset_m, "ball"),
+            "wheel_grip": d(r.wheels.longitudinal_grip, "wheels"),
+            "roller_res": d(r.wheels.lateral_roller_resistance, "wheels"),
+            "wheel_roll_res": d(r.wheels.rolling_resistance, "wheels"),
+            "wheel_grip_off": [d(x, "wheels") for x in r.wheels.grip_offset_frac],
+            "head_mass": d(r.head.mass_kg, "head"),
+            "cog": np.array([d(r.head.cog_dx_m, "head"), d(r.head.cog_dy_m, "head"), d(r.head.cog_dz_m, "head")]),
+            "v_scale": d(r.actuators.voltage_torque_scale, "actuators"),
+            "deadband": d(r.actuators.deadband_rads, "actuators"),
+            "latency": int(round(d(r.actuators.latency_steps, "actuators"))),
+            "kv_scale": d(r.actuators.kv_scale, "actuators"),
+            "loop_jitter": d(r.actuators.loop_jitter_prob, "actuators"),
+            "imu": {k: d(getattr(r.imu, k), "imu") for k in r.imu.__dataclass_fields__},
             "tile_grip": {},
-            "ground_tilt_rad": math.radians(d(self.cfg.terrain.ground_tilt_deg)),
+            "ground_tilt_rad": math.radians(d(self.cfg.terrain.ground_tilt_deg, "terrain")),
             "ground_tilt_az": float(rng.uniform(0.0, 2.0 * math.pi)),
         }
         mt, maz = math.radians(p["imu"]["mount_tilt_deg"]), rng.uniform(0.0, 2.0 * math.pi)
@@ -227,7 +231,7 @@ class BB8BalanceEnv(gym.Env):
         com_dir = rng.normal(size=3)
         p["ball_com_vec"] = p["ball_com_off"] * com_dir / (np.linalg.norm(com_dir) + 1e-9)
         for g in self.ground_gids:
-            p["tile_grip"][g] = (self._draw(self.cfg.terrain.tile_grip_factor, ideal)
+            p["tile_grip"][g] = (self._draw(self.cfg.terrain.tile_grip_factor, ideal, "terrain")
                                  if (self.cfg.terrain.variable_grip or self.cfg.terrain.rough_heightfield) else 1.0)
         self.p = p
 
@@ -342,7 +346,7 @@ class BB8BalanceEnv(gym.Env):
             # flatten the spawn area so the robot starts level; scale roughness by curriculum difficulty
             yy, xx = np.meshgrid(np.linspace(-1, 1, nr), np.linspace(-1, 1, nc), indexing="ij")
             rr = np.sqrt(xx ** 2 + yy ** 2) * self.cfg.terrain.arena_half_size_m
-            w = np.clip((rr - 0.3) / 0.4, 0, 1) * max(0.0, self.difficulty)
+            w = np.clip((rr - 0.3) / 0.4, 0, 1) * self.group_level("terrain")
             z = 0.5 + (z - z.mean()) * w
             z = np.clip(z, 0, 1)
         m.hfield_data[adr:adr + nr * nc] = z.ravel()
@@ -350,6 +354,9 @@ class BB8BalanceEnv(gym.Env):
 
     # ------------------------------------------------------------- episode
     def _init_episode_state(self) -> None:
+        self.episode_count = getattr(self, "episode_count", -1) + 1
+        self.prev_tilt_deg: Optional[float] = None
+        self._hist = None                              # memory starts empty every episode
         self.step_count = 0
         self.sim_time = 0.0
         self.prev_action = np.zeros(3)
@@ -427,7 +434,7 @@ class BB8BalanceEnv(gym.Env):
         self.plugins.run_reset(self)
         self.prev_dist = self._target_dist()
         obs_full = self._observe()
-        return self._mask_obs(obs_full), self._info(obs_full, 0.0)
+        return self._stack(self._mask_obs(obs_full)), self._info(obs_full, 0.0)
 
     def _ground_height(self, x: float, y: float) -> float:
         """Height of whatever surface is below (x, y) - floor, heightfield, tile, ramp, tilted or not."""
@@ -444,13 +451,22 @@ class BB8BalanceEnv(gym.Env):
         return 10.0 - dist if dist >= 0 else 0.0
 
     # ---------------------------------------------------------------- API
-    def _draw(self, dp, ideal: bool) -> float:
-        """Sample a DistributionParameter, shrunk toward its nominal value by the curriculum difficulty."""
+    def group_level(self, group: Optional[str]) -> float:
+        """How strongly a randomisation group is active now (robustness schedule x curriculum difficulty)."""
+        if group is None:
+            return max(0.0, self.difficulty)
+        return group_level(getattr(self.cfg, "robustness", None), group, self.difficulty)
+
+    def _draw(self, dp, ideal: bool, group: Optional[str] = None) -> float:
+        """Sample a DistributionParameter, shrunk toward its nominal value by its group's ramp level."""
         x = dp.draw(self._rng, ideal)
-        if ideal or self.difficulty >= 1.0:
+        if ideal:
+            return x
+        lvl = self.group_level(group)
+        if lvl >= 1.0:
             return x
         nom = dp.nominal()
-        return nom + max(0.0, self.difficulty) * (x - nom)
+        return nom + lvl * (x - nom)
 
     def set_uncertainty(self, percent: float, episode_fraction: Optional[float] = None,
                         include_geometry: Optional[bool] = None) -> None:
@@ -514,7 +530,7 @@ class BB8BalanceEnv(gym.Env):
         if d.time >= self.push_next_t:
             self._manual_push_bid = None
             bid = self.head_bid if dc.target_body == "head" else self.ball_bid
-            mag = dc.magnitude_n.sample(self._rng) * self.difficulty
+            mag = dc.magnitude_n.sample(self._rng) * self.group_level("pushes")
             az = math.radians(dc.azimuth_deg.sample(self._rng))
             el = math.radians(dc.elevation_deg.sample(self._rng))
             self.push_force = mag * np.array([math.cos(el) * math.cos(az), math.cos(el) * math.sin(az), math.sin(el)])
@@ -591,7 +607,20 @@ class BB8BalanceEnv(gym.Env):
         info = self._info(obs_full, reward, terms)
         if terminated or truncated:
             info["episode_stats"] = self.episode_stats()
-        return self._mask_obs(obs_full), float(reward), terminated, bool(truncated), info
+            self.last_episode = {"s": round(float(d.time), 1), "fell": bool(self.fallen),
+                                 "ret": round(float(self.episode_return), 1)}
+        return self._stack(self._mask_obs(obs_full)), float(reward), terminated, bool(truncated), info
+
+    def console_snapshot(self) -> Dict[str, Any]:
+        """Small live summary for the app's training console (sent twice a second, only while it is open)."""
+        p = self.p if isinstance(self.p, dict) else {}
+        return {"ep": int(getattr(self, "episode_count", 0)), "t": round(float(self.data.time), 2),
+                "tilt": round(math.degrees(self.head_tilt()), 2), "ret": round(float(self.episode_return), 1),
+                "last": getattr(self, "last_episode", None), "shifted": bool(getattr(self, "perturbed", False)),
+                "push": round(float(np.linalg.norm(getattr(self, "push_force", np.zeros(3)))), 1),
+                "draw": {"ball": round(float(p.get("ball_mass", 0.0)), 2), "head": round(float(p.get("head_mass", 0.0)), 2),
+                         "slope": round(math.degrees(float(p.get("ground_tilt_rad", 0.0))), 1),
+                         "latency": int(p.get("latency", 0)), "volt": round(float(p.get("v_scale", 1.0)), 2)}}
 
     def _wheel_speeds(self) -> np.ndarray:
         if self.roller_mode:
@@ -724,6 +753,16 @@ class BB8BalanceEnv(gym.Env):
         self.last_raw = {"rpy": rpy, "gyro": gyro, "acc": acc, "enc_v": enc_v, "enc_p": enc_p, "tgt": tgt}
         return np.concatenate([rpy, gyro, acc, enc_v, enc_p, tgt, self.prev_action]).astype(np.float64)
 
+    def _stack(self, frame: np.ndarray) -> np.ndarray:
+        """Memory: the last hist_k normalised frames, newest first (the first frame of an episode is repeated)."""
+        if self.hist_k <= 1:
+            return frame
+        if self._hist is None:
+            self._hist = collections.deque([frame] * self.hist_k, maxlen=self.hist_k)
+        else:
+            self._hist.appendleft(frame)
+        return np.concatenate(list(self._hist)).astype(np.float32)
+
     def _mask_obs(self, full: np.ndarray) -> np.ndarray:
         o = (full * self.obs_scale)[self.obs_idx]
         return np.clip(o, -10.0, 10.0).astype(np.float32)
@@ -739,6 +778,16 @@ class BB8BalanceEnv(gym.Env):
             "action": -w.action * float(a @ a),
             "action_rate": -w.action_rate * float((a - self.prev_action) @ (a - self.prev_action)),
         }
+        # progressive shaping: + for every degree closer to upright, - for every degree further away
+        # (difference of a potential: it cannot be collected by wobbling), plus a small penalty for hanging
+        # at the same non-zero tilt
+        tdeg = math.degrees(tilt)
+        prev = self.prev_tilt_deg if self.prev_tilt_deg is not None else tdeg
+        if w.tilt_progress:
+            t["tilt_progress"] = w.tilt_progress * (prev - tdeg)
+        if w.stagnation and tdeg > w.stagnation_deadzone_deg and abs(tdeg - prev) < 0.02:
+            t["stagnation"] = -w.stagnation
+        self.prev_tilt_deg = tdeg
         if self.plugins.rewards:
             t.update(self.plugins.reward_terms(self))
         pos = self.ball_pos()[:2]

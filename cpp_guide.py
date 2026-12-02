@@ -60,8 +60,17 @@ SOURCE_OF_GROUP = {"imu_rpy": "IMU", "imu_gyro": "IMU", "imu_accel": "IMU", "enc
                    "enc_pos": "Encoders", "target_err": "Odometry", "prev_cmd": "Previous output"}
 
 
+def _frame(snap) -> list:
+    """Channels of one reading (a policy with memory also gets the older readings: name@t-1, ...)."""
+    return [n for n in snap.obs_names if "@t-" not in n]
+
+
+def _history(snap) -> int:
+    return max(1, int((snap.meta or {}).get("obs_history", 1) or 1))
+
+
 def _is_robot_policy(snap) -> bool:
-    return all(n in SCALE_OF for n in snap.obs_names)
+    return all(n in SCALE_OF for n in _frame(snap))
 
 
 def _geometry(cfg: Optional[AppConfig]) -> dict:
@@ -80,7 +89,7 @@ def io_rows(snap) -> List[dict]:
         g = GROUP_OF[c]
         meaning, how = CHANNEL_INFO.get(c, (c, ""))
         sat = snap.obs_clip / SCALE_OF[c] if SCALE_OF[c] else float("inf")
-        rows.append({"index": i, "name": c, "unit": g.units, "used": c in snap.obs_names, "meaning": meaning,
+        rows.append({"index": i, "name": c, "unit": g.units, "used": c in _frame(snap), "meaning": meaning,
                      "how": how, "source": SOURCE_OF_GROUP.get(g.key, ""), "saturates": sat})
     return rows
 
@@ -152,7 +161,9 @@ def io_diagram_svg(snap, title: str = "") -> str:
     o.append(f'<rect x="{x_pol}" y="{pol_y0}" width="{pol_w}" height="{pol_y1 - pol_y0}" rx="6" fill="#fff7ee" '
              f'stroke="{accent}" stroke-width="2"/>')
     for k, (txt, weight, size) in enumerate((("bb8::compute_commands()", 600, 12), (f"MLP {sizes}", 400, 11.5),
-                                             (f"{snap.n_obs} inputs used", 400, 11.5), ("NaN/Inf -> valid=false", 400,
+                                             (f"{len(_frame(snap))} inputs used" + (f", memory {_history(snap)}"
+                                                                                    if _history(snap) > 1 else ""),
+                                              400, 11.5), ("NaN/Inf -> valid=false", 400,
                                                                                         11.5))):
         o.append(f'<text x="{x_pol + pol_w / 2}" y="{pol_mid - 24 + k * 18}" text-anchor="middle" font-weight="{weight}" '
                  f'font-size="{size}" fill="{ink}">{txt}</text>')
@@ -274,6 +285,7 @@ struct Encoders {{                       // speed from the angle difference, lik
 
 int main(int argc, char** argv) {{
     const long cycles = argc > 1 ? std::atol(argv[1]) : -1;          // -1 = run until stopped
+    bb8::reset_history();                                            // policies with memory start fresh
     if (!bb8::policy_selftest()) {{                                    // compiled math == trained network?
         std::fprintf(stderr, "policy_selftest failed - wrong compiler flags or corrupted export\\n");
         return 1;
@@ -427,6 +439,17 @@ def guide_markdown(snap, cfg: Optional[AppConfig] = None, basename: str = "bb8_p
           "in place, keep target = start point (0, 0).\n")
     else:
         a("This policy does not read `target_dx_m` / `target_dy_m`; leave them 0.\n")
+    hk = _history(snap)
+    if hk > 1:
+        a("## Memory\n")
+        a(f"This policy remembers the last **{hk} readings** (current one plus {hk - 1} older ones, "
+          f"{1000.0 * (hk - 1) / hz:g} ms back). `compute_commands` / `compute_stepper_commands` keep that history "
+          "inside the generated code, so you still pass only the current reading.\n")
+        a("* Call `bb8::reset_history()` before you enable the motors (and after any pause), so old readings from "
+          "before the pause are not used.")
+        a("* The history is shared by the whole program: run one robot per program, from one thread.")
+        a(f"* `policy_forward_safe` takes the stacked vector ({snap.n_obs} values: current reading first, then "
+          "the older ones) if you manage the history yourself.\n")
     a("## Timing\n")
     a(f"* Call exactly every {1000.0 / hz:g} ms. Use an absolute-time sleep (`sleep_until`, `clock_nanosleep`) so "
       "errors do not add up.")
@@ -449,7 +472,9 @@ def guide_markdown(snap, cfg: Optional[AppConfig] = None, basename: str = "bb8_p
     a(f"| `bool {fn}(20 floats, 3 or 6 output pointers)` | Positional version, used by the Jetson runner. "
       "Returns false on NaN/Inf. |")
     a("| `bool policy_forward_safe(const float* obs, float* act_norm)` | Only the network: `obs` = the "
-      f"{snap.n_obs} *used* inputs in table order, physical units; `act_norm` in [-1, 1]. |")
+      f"{snap.n_obs} values (the {len(_frame(snap))} *used* inputs in table order"
+      + (f", for each of the last {_history(snap)} readings, newest first" if _history(snap) > 1 else "")
+      + "), physical units; `act_norm` in [-1, 1]. |")
     a("| `bool policy_selftest(float tol = 1e-4f)` | Start-up check. |")
     a("| `extern \"C\" bb8_policy_forward_c / bb8_policy_selftest_c` | Calling from C, Python (ctypes) or another "
       "language. |\n")

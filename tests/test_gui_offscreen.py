@@ -150,7 +150,8 @@ def main():
     win.grid_count.setValue(4)
     win.set_mode("grid")
     pump(app, 0.8)
-    assert len(win.grid_envs) == 4
+    # before training the grid shows no demo robots (they looked like training), only an explanation
+    assert len(win.grid_envs) == 0 and win.stack.currentWidget() is win.grid_idle
 
     # training streamed into the grid
     win.cfg.training.n_envs = 2
@@ -324,6 +325,21 @@ def main():
     assert abs(win.cfg.robot.zenith_angle_deg - 31.0) < 1e-9
     win.open_preset(preset)
     assert abs(win.cfg.robot.zenith_angle_deg - 38.0) < 1e-9
+    # project files: the setup lives in the file, not on the PC
+    proj = os.path.join(TMP, "projects", "slope_test.bb8proj")
+    QtWidgets.QFileDialog.getSaveFileName = staticmethod(lambda *a, **k: (proj, ""))
+    win.cfg.robot.ball_radius_m = 0.26
+    win.config_changed("live")
+    assert win.project_dirty and win.windowTitle().startswith("Untitled project *")
+    assert win.save_project_as() and os.path.isfile(proj) and not win.project_dirty
+    assert win.windowTitle().startswith("slope_test  -")
+    win.reset_sections(["robot"])
+    win.open_preset(proj)
+    assert abs(win.cfg.robot.ball_radius_m - 0.26) < 1e-9 and win.project_path == proj
+    from start_window import scan_sessions
+    assert any(i.kind == "project" and i.path == proj for i in scan_sessions(win.cfg.workspace_dir, presets=[proj]))
+    win.cfg.robot.ball_radius_m = 0.25
+    win.save_project()
     # plugins: enable all examples -> scene, panel tab, controller entry
     win.cfg.plugins.enabled = ["wind_gusts.py", "slalom_course.py", "power_meter_panel.py", "sine_sweep_controller.py",
                                "heading_hold_reward.py"]

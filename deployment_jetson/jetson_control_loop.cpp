@@ -25,6 +25,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <algorithm>
 
 #include <fcntl.h>
 #include <linux/i2c-dev.h>
@@ -314,10 +315,14 @@ int main(int argc, char** argv) {
   std::string act_json = meta.LookupCustomMetadataMap("action_names", alloc);
 #endif
   std::vector<int> obs_idx, act_idx;
+  size_t n_inputs = 0;                       // a policy with memory also lists older readings (name@t-1, ...)
   for (size_t q = obs_json.find('"'); q != std::string::npos; q = obs_json.find('"', q + 1)) {
     size_t r = obs_json.find('"', q + 1); std::string n = obs_json.substr(q + 1, r - q - 1); q = r;
+    ++n_inputs;
     for (int i = 0; i < 20; ++i) if (n == kAllObs[i]) obs_idx.push_back(i);
   }
+  const size_t hist_k = obs_idx.empty() ? 1 : std::max<size_t>(1, n_inputs / obs_idx.size());
+  std::vector<std::vector<float>> hist;      // newest first
   for (size_t q = act_json.find('"'); q != std::string::npos; q = act_json.find('"', q + 1)) {
     size_t r = act_json.find('"', q + 1); act_idx.push_back(act_json[r - 1] - '1'); q = r;
   }
@@ -367,7 +372,10 @@ int main(int argc, char** argv) {
     float full[20] = {imu.rpy[0], imu.rpy[1], imu.rpy[2], imu.gyro[0], imu.gyro[1], imu.gyro[2], imu.acc[0],
                       imu.acc[1], imu.acc[2], enc_vel[0], enc_vel[1], enc_vel[2], enc_pos[0], enc_pos[1], enc_pos[2],
                       tdx, tdy, prev_cmd[0], prev_cmd[1], prev_cmd[2]};
-    std::vector<float> obs; for (int i : obs_idx) obs.push_back(full[i]);
+    std::vector<float> frame; for (int i : obs_idx) frame.push_back(full[i]);
+    if (hist.empty()) hist.assign(hist_k, frame);  // first reading: repeat it
+    else { hist.pop_back(); hist.insert(hist.begin(), frame); }
+    std::vector<float> obs; for (const auto& h : hist) obs.insert(obs.end(), h.begin(), h.end());
     int64_t shape[2] = {1, (int64_t)obs.size()};
     Ort::Value in = Ort::Value::CreateTensor<float>(mem, obs.data(), obs.size(), shape, 2);
     auto out = session.Run(Ort::RunOptions{nullptr}, in_names, &in, 1, out_names, 1);

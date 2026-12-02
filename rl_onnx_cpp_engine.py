@@ -23,6 +23,7 @@ Neural-network, training and export engine.
 """
 from __future__ import annotations
 
+import collections
 import csv
 import json
 import math
@@ -108,14 +109,50 @@ def _io_spec(cfg: AppConfig):
     idx = active_obs_indices(cfg.network.obs_mask)
     names = [ALL_OBS_CHANNELS[i] for i in idx]
     scale = [float(ALL_OBS_SCALES[i]) for i in idx]
+    k = max(1, int(getattr(cfg.network, "obs_history", 1) or 1))
+    if k > 1:                                    # memory: older frames follow the current one, newest first
+        names = names + [f"{n}@t-{j}" for j in range(1, k) for n in names]
+        scale = scale * k
     acts = [ACTION_CHANNELS[i] for i in active_action_indices(cfg.network.action_mask)]
     return names, scale, acts
+
+
+def obs_history(snap) -> int:
+    """How many readings the policy sees (1 = only the current one)."""
+    return max(1, int((getattr(snap, "meta", None) or {}).get("obs_history", 1) or 1))
+
+
+def frame_names(snap) -> List[str]:
+    """The channels of one reading (without the @t-j memory copies)."""
+    return [n for n in snap.obs_names if "@t-" not in n]
+
+
+class _History:
+    """Newest-first stack of the last k frames; the first frame of an episode is repeated."""
+
+    def __init__(self, k: int):
+        self.k = max(1, int(k))
+        self.buf = None
+
+    def reset(self) -> None:
+        self.buf = None
+
+    def __call__(self, frame: np.ndarray) -> np.ndarray:
+        if self.k <= 1:
+            return frame
+        if self.buf is None:
+            self.buf = collections.deque([frame] * self.k, maxlen=self.k)
+        else:
+            self.buf.appendleft(frame)
+        return np.concatenate(list(self.buf))
 
 
 def _task_meta(cfg: AppConfig) -> dict:
     """How to use a policy outside the app (stored in the .json / ONNX metadata)."""
     if not is_bench_task(cfg):
+        k = max(1, int(getattr(cfg.network, "obs_history", 1) or 1))
         return {
+            "obs_history": k,
             "control_hz": float(cfg.robot.control_hz),
             "head_cog_offset_x_m": float(cfg.robot.head_cog_offset_x_m),
             "head_cog_offset_y_m": float(cfg.robot.head_cog_offset_y_m),
@@ -284,14 +321,20 @@ class PolicyRunner:
         if snap is None:
             raise ValueError("No policy snapshot available")
         self.snap = snap
-        if all(n in ALL_OBS_CHANNELS for n in snap.obs_names):
-            self.idx = np.array([ALL_OBS_CHANNELS.index(n) for n in snap.obs_names], dtype=np.int64)
+        frame = frame_names(snap)
+        if all(n in ALL_OBS_CHANNELS for n in frame):
+            self.idx = np.array([ALL_OBS_CHANNELS.index(n) for n in frame], dtype=np.int64)
         else:                                    # task with its own observation layout (stepper bench)
-            self.idx = np.arange(len(snap.obs_names), dtype=np.int64)
+            self.idx = np.arange(len(frame), dtype=np.int64)
+        self.hist = _History(obs_history(snap))
         self.source = onnx_path or snap.meta.get("source", "snapshot")
 
+    def reset(self) -> None:
+        """New episode: forget the remembered readings (policies with memory)."""
+        self.hist.reset()
+
     def __call__(self, obs_full_raw: np.ndarray) -> np.ndarray:
-        x = np.asarray(obs_full_raw, np.float32)[self.idx][None, :]
+        x = self.hist(np.asarray(obs_full_raw, np.float32)[self.idx])[None, :]
         if self.sess is not None:
             return self.sess.run(["action"], {"obs_raw": x})[0][0]
         return self.snap.forward(x)[0]
@@ -364,6 +407,8 @@ constexpr float kStepsPerRad       = {_f(snap.steps_per_rad)};   // 200 full ste
 constexpr float kControlHz         = {_f(ctrl_hz)};   // training control loop rate [Hz]
 constexpr float kHeadCogOffsetX    = {_f(cog_x)};   // nominal head CoM X offset [m]
 constexpr float kHeadCogOffsetY    = {_f(cog_y)};   // nominal head CoM Y offset [m]
+constexpr int   kObsHistory        = {obs_history(snap)};   // readings the policy remembers (1 = no memory)
+constexpr int   kFrameInputs       = {len(frame_names(snap))};   // channels of one reading
 
 /** Typed sensor input bundle (avoids 20+ positional float arguments). */
 struct SensorInput {{
@@ -384,6 +429,9 @@ struct MotorOutput {{
  *  Input order: {", ".join(snap.obs_names)}
  *  Output order: {", ".join(snap.action_names)} */
 void policy_forward(const float* obs_raw, float* action_norm);
+
+/** Forget the remembered readings. Call before (re)enabling the motors. No effect without memory. */
+void reset_history();
 
 /** Safe raw policy: returns false and writes zeros to action_norm if obs_raw/action_norm is null
  *  or if any input channel is NaN/Inf (e.g. I2C bus glitch on IMU/encoder). */
@@ -433,8 +481,37 @@ extern "C" int  bb8_policy_selftest_c(float tol);
         for (int k = 0; k < {n_in}; ++k) acc += kW{i}[o][k] * {src}[k];
         {dst}[o] = {act};
     }}""")
-    gather = "\n".join(f"    obs[{j}] = {name};" for j, name in enumerate(snap.obs_names))
-    gather_struct = "\n".join(f"    obs[{j}] = in.{name};" for j, name in enumerate(snap.obs_names))
+    hk, frame = obs_history(snap), frame_names(snap)
+    nf = len(frame)
+    if hk <= 1:
+        gather = "\n".join(f"    obs[{j}] = {name};" for j, name in enumerate(frame))
+        gather_struct = "\n".join(f"    obs[{j}] = in.{name};" for j, name in enumerate(frame))
+    else:                                        # memory: current reading -> ring of the last hk readings
+        gather = (f"    float frame[{nf}];\n" + "\n".join(f"    frame[{j}] = {name};" for j, name in enumerate(frame))
+                  + "\n    stack_frame(frame, obs);")
+        gather_struct = (f"    float frame[{nf}];\n" + "\n".join(f"    frame[{j}] = in.{name};"
+                                                                   for j, name in enumerate(frame))
+                         + "\n    stack_frame(frame, obs);")
+    history_cpp = ("void reset_history() {}\n" if hk <= 1 else f"""// memory: the last {hk} readings, newest first (one robot per program: not shared between threads)
+static float g_hist[{hk}][{nf}];
+static bool g_hist_full = false;
+
+void reset_history() {{ g_hist_full = false; }}
+
+static void stack_frame(const float* frame, float* obs) {{
+    if (!g_hist_full) {{                           // first call after start / reset: repeat the reading
+        for (int j = 0; j < {hk}; ++j)
+            for (int i = 0; i < {nf}; ++i) g_hist[j][i] = frame[i];
+        g_hist_full = true;
+    }} else {{
+        for (int j = {hk} - 1; j > 0; --j)
+            for (int i = 0; i < {nf}; ++i) g_hist[j][i] = g_hist[j - 1][i];
+        for (int i = 0; i < {nf}; ++i) g_hist[0][i] = frame[i];
+    }}
+    for (int j = 0; j < {hk}; ++j)
+        for (int i = 0; i < {nf}; ++i) obs[j * {nf} + i] = g_hist[j][i];
+}}
+""")
     outs = []
     struct_outs = []
     for j, a in enumerate(act_all):
@@ -471,6 +548,7 @@ static const float kObsClip = {_f(snap.obs_clip)};
 {chr(10).join(layers_cpp)}
 }}  // namespace
 
+{history_cpp}
 void policy_forward(const float* obs_raw, float* action_norm) {{
     if (!obs_raw || !action_norm) return;
     float x[{snap.n_obs}];
@@ -622,19 +700,21 @@ def _teacher_rollout_worker(args) -> dict:
     X, Y, Rw, E = [], [], [], []
     ep = 0
     while len(X) < n_samples:
-        env.reset(seed=int(rng.integers(1 << 30)))
+        obs_m, info = env.reset(seed=int(rng.integers(1 << 30)))
         teacher = controller_from_config(cfg, teacher_params)
         drive_student = student is not None and rng.random() > beta
-        obs_full = env._observe()
+        if student is not None:
+            student.reset()
+        obs_full = info["obs_full"]
         for _ in range(env.max_steps):
             a = teacher(obs_full)
-            X.append(env._mask_obs(obs_full))
+            X.append(obs_m)                      # exactly what the policy sees (incl. its memory frames)
             Y.append(a[act_idx])
             if drive_student:
                 ex_m = np.clip(np.asarray(student(obs_full)) + rng.normal(0.0, 0.3 * noise, size=len(act_idx)), -1, 1)
             else:
                 ex_m = np.clip(a + rng.normal(0.0, noise, size=3), -1, 1)[act_idx]
-            _, r, term, trunc, info = env.step(ex_m)
+            obs_m, r, term, trunc, info = env.step(ex_m)
             Rw.append(r)
             E.append(ep)
             obs_full = info["obs_full"]
@@ -785,9 +865,16 @@ class SB3PolicyFn:
             return
         self.idx = np.array(active_obs_indices(cfg.network.obs_mask))
         self.scale = np.asarray(ALL_OBS_SCALES, np.float32)
+        self.hist = _History(getattr(cfg.network, "obs_history", 1))
+
+    def reset(self) -> None:
+        if hasattr(self, "hist"):
+            self.hist.reset()
 
     def __call__(self, obs_full):
         x = np.clip((np.asarray(obs_full, np.float32) * self.scale)[self.idx], -10, 10)
+        if hasattr(self, "hist"):
+            x = self.hist(x)
         a, _ = self.model.predict(x, deterministic=True)
         return a
 
@@ -999,22 +1086,77 @@ def _training_loop(cfg: AppConfig, msg_q, cmd_q, pause_ev, stop_ev, resume_path,
                                                        f"{u['start_after']:,} steps"))})
             self.unc_active = (active, pct)
 
+        def announce_levels(self) -> None:
+            """Curriculum / ramp state to the app: difficulty + how strongly each randomisation group is on,
+            with a log line whenever a group switches on or reaches full strength."""
+            from config_and_distributions import RAMP_GROUPS, all_group_levels
+            lv = all_group_levels(getattr(cfg, "robustness", None), self.difficulty)
+            prev = getattr(self, "levels_prev", None) or {k: 0.0 for k in lv}
+            names = dict(RAMP_GROUPS)
+            for k, v in lv.items():
+                if prev.get(k, 0.0) <= 1e-9 < v:
+                    _send(msg_q, {"type": "log", "text": f"Randomisation ON: {names.get(k, k)} "
+                                                         f"({v * 100:.0f} %) at {self.num_timesteps:,} steps"})
+                if prev.get(k, 0.0) < 0.999 <= v:
+                    _send(msg_q, {"type": "log", "text": f"Randomisation at full strength: {names.get(k, k)} "
+                                                         f"at {self.num_timesteps:,} steps"})
+            self.levels_prev = lv
+            _send(msg_q, {"type": "curriculum", "difficulty": self.difficulty, "timesteps": self.num_timesteps,
+                          "levels": lv})
+
         def _on_training_start(self) -> None:
             self.training_env.env_method("set_difficulty", self.difficulty)
             self.apply_uncertainty()
-            _send(msg_q, {"type": "curriculum", "difficulty": self.difficulty, "timesteps": self.num_timesteps})
+            self.announce_levels()
             self.last_eval = self.num_timesteps
             self.evaluate()        # baseline = the warm-started (or cold-start) policy
+
+        def _eval_score(self, policy_fn):
+            """(score, ev, extra): on the exact robot, and - with 'select on worst' while the uncertainty is
+            active - also on robots shifted by it; the score is the WORSE of the two."""
+            nominal = cfg.copy()
+            nominal.uncertainty.percent = 0.0
+            ev = evaluate_policy(policy_fn, nominal, episodes=tc.eval_episodes, seed=777,
+                                 difficulty=self.difficulty, max_seconds=tc.eval_seconds)
+            score, extra = self._score(ev), {}
+            if getattr(tc, "select_on_worst", True) and cfg.uncertainty.percent > 0 and not is_bench_task(cfg):
+                pert = cfg.copy()
+                pert.uncertainty.episode_fraction = 1.0           # every evaluation episode on a shifted robot
+                if hasattr(policy_fn, "reset"):
+                    policy_fn.reset()
+                ev_p = evaluate_policy(policy_fn, pert, episodes=tc.eval_episodes, seed=778,
+                                       difficulty=self.difficulty, max_seconds=tc.eval_seconds)
+                s_p = self._score(ev_p)
+                extra = {"score_nominal": score, "score_perturbed": s_p,
+                         "perturbed_survival_s": ev_p["mean_survival_s"], "perturbed_falls": ev_p["falls"]}
+                score = min(score, s_p)
+            return score, ev, extra
+
+        def auto_uncertainty(self, ev) -> None:
+            """Automatic uncertainty ramp: up while the robot copes, down when it does not."""
+            u = cfg.uncertainty
+            if not getattr(u, "auto", False) or is_bench_task(cfg) or self.num_timesteps < self.unc["start_after"]:
+                return
+            frac = ev["mean_survival_s"] / max(ev["max_episode_s"], 1e-6)
+            pct = self.unc["percent"]
+            if frac >= u.auto_up_at:
+                pct = min(u.auto_max, pct + u.auto_step)
+            elif frac < u.auto_down_below:
+                pct = max(0.0, pct - u.auto_step)
+            if abs(pct - self.unc["percent"]) > 1e-9:
+                _send(msg_q, {"type": "log", "text": f"Automatic uncertainty: ±{self.unc['percent']:g} % -> ±{pct:g} % "
+                                                     f"(evaluation survival {frac * 100:.0f} %)"})
+                self.unc["percent"] = pct
+                self.apply_uncertainty()
 
         def evaluate(self) -> None:
             """Deterministic evaluation on fixed seeds at the current difficulty. 'Best' = fewest falls,
             then a score from survival, drift and tilt - noisy training returns are NOT used for this."""
-            ev = evaluate_policy(SB3PolicyFn(self.model, cfg), cfg, episodes=tc.eval_episodes, seed=777,
-                                 difficulty=self.difficulty, max_seconds=tc.eval_seconds)
-            score = self._score(ev)
+            score, ev, extra = self._eval_score(SB3PolicyFn(self.model, cfg))
             improved = score > self.best
             _send(msg_q, {"type": "eval", "timesteps": self.num_timesteps, "difficulty": self.difficulty,
-                          "score": score, "improved": improved, **ev})
+                          "score": score, "improved": improved, **ev, **extra})
+            self.auto_uncertainty(ev)
             if improved:
                 self.best = score
                 self.best_snap = snapshot_from_sb3(self.model, cfg)
@@ -1031,9 +1173,7 @@ def _training_loop(cfg: AppConfig, msg_q, cmd_q, pause_ev, stop_ev, resume_path,
             model cannot replace it just because 'best' was reset."""
             self.best = -math.inf
             if getattr(self, "best_snap", None) is not None:
-                ev = evaluate_policy(PolicyRunner(self.best_snap), cfg, episodes=tc.eval_episodes, seed=777,
-                                     difficulty=self.difficulty, max_seconds=tc.eval_seconds)
-                self.best = self._score(ev)
+                self.best = self._eval_score(PolicyRunner(self.best_snap))[0]
                 _send(msg_q, {"type": "log", "text": f"Previous best re-scored at difficulty {self.difficulty:.2f}: "
                                                      f"{self.best:.1f}"})
 
@@ -1041,6 +1181,8 @@ def _training_loop(cfg: AppConfig, msg_q, cmd_q, pause_ev, stop_ev, resume_path,
             self.surv.append(survival_s)
             self.eps_at_level += 1
             w = tc.curriculum_window
+            if getattr(getattr(cfg, "robustness", None), "ramp_by", "curriculum") == "progress":
+                return                                       # difficulty follows the training steps instead
             if not tc.curriculum or self.difficulty >= 1.0 or self.eps_at_level < w:
                 return
             ep_len = cfg.bench_rl.episode_s if is_bench_task(cfg) else cfg.episode.max_episode_s
@@ -1051,9 +1193,25 @@ def _training_loop(cfg: AppConfig, msg_q, cmd_q, pause_ev, stop_ev, resume_path,
                 self.eps_at_level = 0
                 self.rebase_best()           # 'best' is only meaningful at the current difficulty
                 self.last_eval = -10 ** 12  # evaluate the current model at the new difficulty on the next step
-                _send(msg_q, {"type": "curriculum", "difficulty": self.difficulty, "timesteps": self.num_timesteps})
                 _send(msg_q, {"type": "log", "text": f"Curriculum -> difficulty {self.difficulty:.2f} "
                                                      f"(survival {frac * 100:.0f}% of episode)"})
+                self.announce_levels()
+
+        def progress_ramp(self) -> None:
+            """ramp_by = 'progress': the difficulty follows the share of training steps done (5 % steps)."""
+            if not tc.curriculum or getattr(getattr(cfg, "robustness", None), "ramp_by", "") != "progress":
+                return
+            start = tc.curriculum_start
+            frac = min(1.0, self.num_timesteps / max(1, tc.total_timesteps))
+            target = round((start + (1.0 - start) * frac) * 20.0) / 20.0
+            if target > self.difficulty + 1e-9:
+                self.difficulty = min(1.0, target)
+                self.training_env.env_method("set_difficulty", self.difficulty)
+                self.rebase_best()
+                self.last_eval = -10 ** 12
+                _send(msg_q, {"type": "log", "text": f"Ramp -> difficulty {self.difficulty:.2f} "
+                                                     f"({frac * 100:.0f} % of the training steps)"})
+                self.announce_levels()
 
         # -- helpers ----------------------------------------------------
         def save(self, tag: str, req: Optional[int] = None) -> str:
@@ -1084,6 +1242,8 @@ def _training_loop(cfg: AppConfig, msg_q, cmd_q, pause_ev, stop_ev, resume_path,
                 if kind == "set_visual":
                     self.visual = bool(c.get("on", True))
                     self.grid_count = int(c.get("count", self.grid_count))
+                elif kind == "set_console":
+                    self.console = bool(c.get("on", True))
                 elif kind == "save":
                     self.save("manual", c.get("req"))
                 elif kind == "set_uncertainty":          # live change from the GUI / wizard
@@ -1162,7 +1322,15 @@ def _training_loop(cfg: AppConfig, msg_q, cmd_q, pause_ev, stop_ev, resume_path,
             if self.visual and now - self.t_frame > 1 / 25.0:
                 self.t_frame = now
                 self.stream_frames()
+            if getattr(self, "console", False) and now - getattr(self, "t_console", 0.0) > 0.5:
+                self.t_console = now
+                try:
+                    agents = self.training_env.env_method("console_snapshot")
+                except Exception:                    # task without console data (stepper bench)
+                    agents = []
+                _send(msg_q, {"type": "agents", "agents": agents, "timesteps": self.num_timesteps})
             if now - self.t_status > 1.0:
+                self.progress_ramp()
                 fps = (self.num_timesteps - self.fps_steps) / max(now - self.fps_t, 1e-6)
                 self.fps_steps, self.fps_t, self.t_status = self.num_timesteps, now, now
                 _send(msg_q, {"type": "status", "state": "running", "timesteps": self.num_timesteps, "fps": fps,

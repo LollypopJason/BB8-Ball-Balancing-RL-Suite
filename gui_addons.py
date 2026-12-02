@@ -29,6 +29,17 @@ from PySide6.QtCore import Qt
 # Tooltips  (key = "<DataclassName>.<field>"  or a DistributionWidget row label)
 # ============================================================================
 TOOLTIPS: Dict[str, str] = {
+    "TrainingConfig.classical_integral": "Integral gain of the classical controller's position error. Removes the "
+                                         "steady drift on slopes and with an offset head CoM (5 deg slope: 3.4 m -> "
+                                         "0.2 m in 20 s at 4). 0 = off. Applies to the classical controller in the 3D "
+                                         "view, its C++ / Jetson export and the evaluation baseline.",
+    "UncertaintyConfig.auto_max": "Upper limit for the automatic uncertainty ramp.",
+    "RewardWeights.tilt_progress": "Progressive reward: + this per degree the tilt gets closer to 0, - the same per "
+                                   "degree it grows (a difference, so wobbling earns nothing). 0 = off.",
+    "RewardWeights.stagnation": "Small penalty per control step the robot hangs at the same tilt outside the dead "
+                                "zone (pushes it to actively return to upright). 0 = off.",
+    "RewardWeights.stagnation_deadzone_deg": "Tilt below this counts as upright: no stagnation penalty. With "
+                                             "randomised head mass / CoM a correct robot leans 1-1.5 deg.",
     # robot geometry
     "RobotGeometryConfig.wheel_diameter_m": "Outer diameter of the omniwheels (58 mm stock). Changes the transmission ratio R/r.",
     "RobotGeometryConfig.wheel_width_m": "Axial width of the omniwheel (two roller rows).",
@@ -753,7 +764,7 @@ class ExportCppDialog(QtWidgets.QDialog):
 class CppGuideDialog(QtWidgets.QDialog):
     """Shows the implementation guide of a policy: explanation, input/output table, example program."""
 
-    def __init__(self, parent, snap, cfg=None, folder: Optional[str] = None):
+    def __init__(self, parent, snap, cfg=None, folder: Optional[str] = None, note: Optional[str] = None):
         super().__init__(parent)
         from cpp_guide import example_main_cpp, guide_markdown, io_diagram_svg, io_rows, output_rows
         self.setWindowTitle("Using the C++ policy in your own code")
@@ -835,8 +846,9 @@ class CppGuideDialog(QtWidgets.QDialog):
             ob.clicked.connect(lambda: QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(folder)))
             row.addWidget(ob)
         else:
-            lbl = QtWidgets.QLabel("Preview for the current best policy. File -> Export -> C++ policy writes these "
-                                   "files next to the code.")
+            lbl = QtWidgets.QLabel(note or "Preview for the current best policy. File -> Export -> C++ policy writes "
+                                           "these files next to the code.")
+            lbl.setWordWrap(True)
             lbl.setObjectName("muted")
             row.addWidget(lbl, 1)
         cp = QtWidgets.QPushButton("Copy example program")
@@ -848,3 +860,179 @@ class CppGuideDialog(QtWidgets.QDialog):
         v.addLayout(row)
         self.tabs = tabs
 
+
+
+# ============================================================================
+# Sensitivity report (which measured values matter)
+# ============================================================================
+class _SensitivityWorker(QtCore.QThread):
+    progressed = QtCore.Signal(int, int, str)
+    finished_ok = QtCore.Signal(object, object)
+    failed = QtCore.Signal(str)
+
+    def __init__(self, factory, cfg, percent, episodes, seconds):
+        super().__init__()
+        self.args = (factory, cfg, percent, episodes, seconds)
+        self.cancel = False
+
+    def run(self):
+        from sensitivity import run_sensitivity
+        factory, cfg, percent, episodes, seconds = self.args
+        try:
+            base, rows = run_sensitivity(factory, cfg, percent, episodes, seconds,
+                                         progress=lambda d, t, l: (self.progressed.emit(d, t, l), not self.cancel)[1])
+            self.finished_ok.emit(base, rows)
+        except Exception as e:                       # noqa: BLE001 - shown in the dialog
+            self.failed.emit(f"{type(e).__name__}: {e}")
+
+
+class SensitivityDialog(QtWidgets.QDialog):
+    """Tools -> Sensitivity report: one value at a time -x % / +x %, everything else exact."""
+
+    def __init__(self, mw):
+        super().__init__(mw)
+        import pyqtgraph as pg
+        self.mw, self.pg = mw, pg
+        self.setWindowTitle("Sensitivity report: which values must be measured precisely")
+        self.resize(980, 720)
+        v = QtWidgets.QVBoxLayout(self)
+        info = QtWidgets.QLabel(
+            "Each value below is changed on its own by −x % and +x % while the controller still believes your "
+            "numbers (as with a measurement error). Everything else is exact, no pushes. The longest bars are "
+            "the values worth measuring carefully.")
+        info.setWordWrap(True)
+        v.addWidget(info)
+        row = QtWidgets.QHBoxLayout()
+        self.ctrl = QtWidgets.QComboBox()
+        if mw.has_trained_model():
+            self.ctrl.addItem("Trained model (best so far)", "best")
+        self.ctrl.addItem("Classical controller", "classical")
+        self.pct = QtWidgets.QSpinBox(minimum=2, maximum=40, value=10, suffix=" %", singleStep=2)
+        self.eps = QtWidgets.QSpinBox(minimum=1, maximum=10, value=3, suffix=" episodes")
+        self.secs = QtWidgets.QSpinBox(minimum=3, maximum=60, value=10, suffix=" s each")
+        for lbl, w_ in (("Controller", self.ctrl), ("Change", self.pct), ("", self.eps), ("", self.secs)):
+            if lbl:
+                row.addWidget(QtWidgets.QLabel(lbl))
+            row.addWidget(w_)
+        row.addStretch(1)
+        self.btn_run = QtWidgets.QPushButton("Run")
+        self.btn_run.setObjectName("accent")
+        self.btn_run.clicked.connect(self.run)
+        self.btn_cancel = QtWidgets.QPushButton("Cancel")
+        self.btn_cancel.setEnabled(False)
+        self.btn_cancel.clicked.connect(self._cancel)
+        row.addWidget(self.btn_run)
+        row.addWidget(self.btn_cancel)
+        v.addLayout(row)
+        self.bar = QtWidgets.QProgressBar()
+        self.bar.setFormat("%v / %m")
+        self.status = QtWidgets.QLabel("")
+        self.status.setObjectName("muted")
+        v.addWidget(self.bar)
+        v.addWidget(self.status)
+        self.plot = pg.PlotWidget()
+        self.plot.setMouseEnabled(False, False)
+        self.plot.setLabel("bottom", "effect (s of survival lost + 5 per fall + 2 per m extra drift + 0.5 per deg "
+                                     "extra peak tilt)")
+        v.addWidget(self.plot, 2)
+        self.table = QtWidgets.QTableWidget(0, 7)
+        self.table.setHorizontalHeaderLabels(["Value", "−x %: survival", "falls", "peak tilt",
+                                              "+x %: survival", "falls", "peak tilt"])
+        self.table.verticalHeader().setVisible(False)
+        self.table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        self.table.horizontalHeader().setStretchLastSection(True)
+        v.addWidget(self.table, 1)
+        bb = QtWidgets.QHBoxLayout()
+        self.btn_csv = QtWidgets.QPushButton("Save as CSV…")
+        self.btn_csv.setEnabled(False)
+        self.btn_csv.clicked.connect(self._save)
+        close = QtWidgets.QPushButton("Close")
+        close.clicked.connect(self.close)
+        bb.addStretch(1)
+        bb.addWidget(self.btn_csv)
+        bb.addWidget(close)
+        v.addLayout(bb)
+        self.worker = None
+        self.result = None
+
+    def _factory(self):
+        if self.ctrl.currentData() == "best":
+            from rl_onnx_cpp_engine import PolicyRunner
+            from config_and_distributions import task_workspace
+            p = os.path.join(task_workspace(self.mw.cfg), "best_policy.onnx")
+            return lambda cfg: PolicyRunner(onnx_path=p)
+        from classical_controller import controller_from_config
+        return lambda cfg: controller_from_config(cfg)
+
+    def run(self):
+        self.btn_run.setEnabled(False)
+        self.btn_cancel.setEnabled(True)
+        self.btn_csv.setEnabled(False)
+        self.worker = _SensitivityWorker(self._factory(), self.mw.cfg.copy(), float(self.pct.value()),
+                                         self.eps.value(), float(self.secs.value()))
+        self.worker.progressed.connect(self._progress)
+        self.worker.finished_ok.connect(self._done)
+        self.worker.failed.connect(self._failed)
+        self.worker.start()
+
+    def _cancel(self):
+        if self.worker is not None:
+            self.worker.cancel = True
+            self.status.setText("Cancelling after the current run…")
+
+    def _progress(self, done, total, label):
+        self.bar.setRange(0, total)
+        self.bar.setValue(done)
+        self.status.setText(f"Running: {label}")
+
+    def _failed(self, msg):
+        self.btn_run.setEnabled(True)
+        self.btn_cancel.setEnabled(False)
+        self.status.setText("Failed: " + msg)
+
+    def _done(self, base, rows):
+        self.btn_run.setEnabled(True)
+        self.btn_cancel.setEnabled(False)
+        if base is None:
+            self.status.setText("Cancelled.")
+            return
+        self.result = (base, rows, self.pct.value())
+        self.btn_csv.setEnabled(bool(rows))
+        self.status.setText(f"Exact robot: survives {base['survival_s']:.1f} of {base['episode_s']:.0f} s, peak "
+                            f"tilt {base['max_tilt_deg']:.1f}°, drift {base['drift_m']:.2f} m. "
+                            + (f"Most sensitive: {rows[0].label}." if rows else ""))
+        pg = self.pg
+        self.plot.clear()
+        n = len(rows)
+        vals = [r.impact(base) for r in rows][::-1]
+        bars = pg.BarGraphItem(x0=0, y=list(range(n)), height=0.6, width=vals,
+                               brush=pg.mkBrush("#35a7ff"))
+        self.plot.addItem(bars)
+        ax = self.plot.getAxis("left")
+        ax.setTicks([[(i, r.label) for i, r in enumerate(rows[::-1])]])
+        ax.setWidth(170)
+        self.plot.setYRange(-0.6, n - 0.4, padding=0)
+        self.table.setRowCount(n)
+        for i, r in enumerate(rows):
+            vals_ = [r.label, f"{r.minus['survival_s']:.1f} s", str(r.minus["falls"]),
+                     f"{r.minus['max_tilt_deg']:.1f}°", f"{r.plus['survival_s']:.1f} s", str(r.plus["falls"]),
+                     f"{r.plus['max_tilt_deg']:.1f}°"]
+            for c, val in enumerate(vals_):
+                self.table.setItem(i, c, QtWidgets.QTableWidgetItem(val))
+        self.table.resizeColumnsToContents()
+
+    def _save(self):
+        if not self.result:
+            return
+        from sensitivity import save_csv
+        p, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Save sensitivity report", "sensitivity_report.csv",
+                                                     "CSV (*.csv)")
+        if p:
+            save_csv(p, self.result[0], self.result[1], self.result[2])
+            self.status.setText(f"Saved {p}")
+
+    def closeEvent(self, ev):
+        if self.worker is not None and self.worker.isRunning():
+            self.worker.cancel = True
+            self.worker.wait(30000)
+        super().closeEvent(ev)

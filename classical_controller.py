@@ -185,7 +185,10 @@ class ClassicalBalanceController:
 def controller_from_config(cfg, params: Optional[ControllerParams] = None) -> ClassicalBalanceController:
     """Build from an AppConfig (simulator side), automatically compensating for nominal head CoM offset."""
     rc = cfg.robot
-    p = ControllerParams(**asdict(params)) if params is not None else ControllerParams()
+    if params is not None:
+        p = ControllerParams(**asdict(params))
+    else:
+        p = ControllerParams(k_int=float(getattr(getattr(cfg, "training", None), "classical_integral", 0.0) or 0.0))
     dx = float(getattr(rc, "head_cog_offset_x_m", 0.0))
     dy = float(getattr(rc, "head_cog_offset_y_m", 0.0))
     if (dx != 0.0 or dy != 0.0) and p.tilt_offset_x == 0.0 and p.tilt_offset_y == 0.0:

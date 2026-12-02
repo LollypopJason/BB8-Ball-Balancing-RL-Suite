@@ -32,6 +32,7 @@ Dependencies on the Jetson:  pip3 install numpy smbus2 pyserial onnxruntime  (Je
 Run (real-time priority recommended):  sudo chrt -f 80 python3 jetson_control_loop.py --policy best_policy.onnx
 """
 import argparse
+import collections
 import csv
 import ctypes
 import json
@@ -654,7 +655,11 @@ def main():
     else:
         p = args.policy or cfg["policy_onnx"]
         policy = OnnxPolicy(p if os.path.isabs(p) or os.path.exists(p) else os.path.join(here, p))
-    idx = np.array([ALL_OBS_CHANNELS.index(n) for n in policy.obs_names])
+    # policies with memory list older readings as name@t-1, name@t-2 ...: build them from a history here
+    frame = [n for n in policy.obs_names if "@t-" not in n]
+    hist_k = max(1, len(policy.obs_names) // max(1, len(frame)))
+    hist = collections.deque(maxlen=hist_k)
+    idx = np.array([ALL_OBS_CHANNELS.index(n) for n in frame])
     act_idx = [int(n[-1]) - 1 for n in policy.action_names]
     print(f"Policy inputs ({len(idx)}): {policy.obs_names}\nPolicy outputs: {policy.action_names}")
 
@@ -701,7 +706,14 @@ def main():
             else:
                 tgt = np.zeros(2)
             obs_full = np.concatenate([rpy, gyro, acc, enc_v, enc_p, tgt, prev_cmd]).astype(np.float32)
-            a = np.clip(policy(obs_full[idx]), -1.0, 1.0)
+            x = obs_full[idx]
+            if hist_k > 1:                       # newest first; the first reading is repeated
+                if not hist:
+                    hist.extend([x] * hist_k)
+                else:
+                    hist.appendleft(x)
+                x = np.concatenate(list(hist))
+            a = np.clip(policy(x), -1.0, 1.0)
             act = np.zeros(3)
             for j, i in enumerate(act_idx):
                 act[i] = a[j]

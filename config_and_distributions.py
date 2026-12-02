@@ -36,7 +36,7 @@ import numpy as np
 
 APP_NAME = "BB-8 RL Suite & Deployment Studio"
 APP_VERSION = "1.0.0"
-CONFIG_SCHEMA_VERSION = 1
+CONFIG_SCHEMA_VERSION = 2       # bump + add a step to CONFIG_MIGRATIONS whenever a saved field changes meaning
 
 # ----------------------------------------------------------------------------
 # Hardware ground-truth constants (datasheet values, used as defaults)
@@ -343,6 +343,11 @@ class RewardWeights:
     target_progress: float = 5.0
     target_reached_bonus: float = 2.0
     fall_penalty: float = 50.0
+    # progressive shaping: reward every degree the tilt gets closer to 0 (and the same penalty back when it
+    # grows - potential based, so it cannot be farmed); a small penalty for hanging at the same non-zero tilt
+    tilt_progress: float = 0.5              # per degree of tilt reduced (0 = off)
+    stagnation: float = 0.05                # per control step stuck at the same tilt outside the dead zone (0 = off)
+    stagnation_deadzone_deg: float = 2.0    # below this counts as upright (a randomised head CoM needs ~1-1.5 deg lean)
 
 
 @dataclass
@@ -373,6 +378,9 @@ class NetworkConfig:
     obs_mask: Dict[str, bool] = field(default_factory=lambda: {g.key: g.default_on for g in OBS_GROUPS})
     action_mask: List[bool] = field(default_factory=lambda: [True, True, True])
     action_mode: str = "velocity"           # "velocity" (step-rate) | "torque"
+    # memory: the policy sees the last N readings (newest first) instead of only the current one, so it can
+    # tell how this particular (randomised / uncertain) robot responds. 1 = off (only the current reading).
+    obs_history: int = 1
 
 
 @dataclass
@@ -413,6 +421,13 @@ class TrainingConfig:
     curriculum_step: float = 0.25
     curriculum_threshold: float = 0.85        # mean survival / max episode length needed to advance
     curriculum_window: int = 40               # episodes averaged for the decision
+    # 'best' model = the better score on BOTH the exact robot and robots shifted by the parameter uncertainty
+    # (only while uncertainty is active): a model that only works on your exact numbers is never kept
+    select_on_worst: bool = True
+    # classical controller: integral of the position error - removes the steady drift on slopes and with an
+    # offset head CoM (measured: 5 deg slope 3.4 m -> 0.2 m drift in 20 s). 0 = off. The warm-start teacher stays
+    # memoryless on purpose (so the network can copy it exactly); this applies to the classical controller itself.
+    classical_integral: float = 4.0
     seed: int = 0
     device: str = "cpu"
 
@@ -473,6 +488,51 @@ class StepperBenchConfig:
     rotate_z_deg: float = 0.0
 
 
+# randomisation groups that can be ramped in one after another (key, label)
+RAMP_GROUPS = [("imu", "IMU noise / drift / mounting"), ("actuators", "Motors: voltage, latency, deadband"),
+               ("ball", "Ball: mass, grip, shape"), ("wheels", "Omniwheels: grip, wear"),
+               ("head", "Head: mass, CoM"), ("terrain", "Ground: slope, grip, roughness"),
+               ("pushes", "Pushes")]
+
+
+@dataclass
+class GroupRamp:
+    """When a randomisation group becomes active (in curriculum difficulty or training progress, 0..1)."""
+    start: float = 0.0                      # below this the group stays at its nominal value
+    full: float = 1.0                       # from here on the group uses `strength` of its configured range
+    strength: float = 1.0                   # robustness share at full (1 = the whole range you set)
+
+
+@dataclass
+class RobustnessSchedule:
+    """Ramp the randomisations in one after another instead of all at once (Randomization tab)."""
+    staggered: bool = True                  # False = every group follows the difficulty together (old behaviour)
+    ramp_by: str = "curriculum"             # "curriculum" (as the robot succeeds) | "progress" (training steps)
+    imu: GroupRamp = field(default_factory=lambda: GroupRamp(0.0, 0.4))
+    actuators: GroupRamp = field(default_factory=lambda: GroupRamp(0.1, 0.5))
+    ball: GroupRamp = field(default_factory=lambda: GroupRamp(0.2, 0.6))
+    wheels: GroupRamp = field(default_factory=lambda: GroupRamp(0.25, 0.65))
+    head: GroupRamp = field(default_factory=lambda: GroupRamp(0.3, 0.7))
+    terrain: GroupRamp = field(default_factory=lambda: GroupRamp(0.5, 0.9))
+    pushes: GroupRamp = field(default_factory=lambda: GroupRamp(0.6, 1.0))
+
+
+def group_level(sched: "RobustnessSchedule", group: str, difficulty: float) -> float:
+    """How strongly a group is randomised (0 = nominal value, 1 = its full range) at this difficulty."""
+    d = min(1.0, max(0.0, float(difficulty)))
+    g = getattr(sched, group, None) if sched is not None else None
+    if g is None or not sched.staggered:
+        return d * (g.strength if g is not None else 1.0)
+    if d <= g.start:
+        return 0.0
+    span = max(1e-6, g.full - g.start)
+    return float(g.strength) * min(1.0, (d - g.start) / span)
+
+
+def all_group_levels(sched: "RobustnessSchedule", difficulty: float) -> Dict[str, float]:
+    return {k: group_level(sched, k, difficulty) for k, _ in RAMP_GROUPS}
+
+
 @dataclass
 class UncertaintyConfig:
     """'Uncertainty %': on a fraction of the episodes EVERY value you set (geometry, masses, CoM, motor data and the
@@ -483,6 +543,13 @@ class UncertaintyConfig:
     episode_fraction: float = 0.3           # share of episodes that get a perturbed robot ("every now and then")
     start_after_steps: int = 0              # only from this many training steps on (learn the basics first)
     include_geometry: bool = True           # also ball / wheel / zenith / head dimensions (rebuilds those episodes)
+    # automatic ramp: after each evaluation raise the percent by auto_step while the robot survives >= auto_up_at of
+    # the evaluation episode, lower it below auto_down_below (never above auto_max)
+    auto: bool = False
+    auto_max: float = 10.0
+    auto_step: float = 1.0
+    auto_up_at: float = 0.9
+    auto_down_below: float = 0.5
 
 
 @dataclass
@@ -536,6 +603,7 @@ class AppConfig:
     bench: StepperBenchConfig = field(default_factory=StepperBenchConfig)
     bench_rl: BenchRLConfig = field(default_factory=BenchRLConfig)
     uncertainty: UncertaintyConfig = field(default_factory=UncertaintyConfig)
+    robustness: RobustnessSchedule = field(default_factory=RobustnessSchedule)
     workspace_dir: str = "workspace"
 
     # convenience ----------------------------------------------------------
@@ -550,7 +618,9 @@ class AppConfig:
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "AppConfig":
-        return _from_dict(cls, d)
+        cfg = _from_dict(cls, migrate_config_dict(d))
+        cfg.schema_version = CONFIG_SCHEMA_VERSION
+        return cfg
 
     @classmethod
     def from_json(cls, s: str) -> "AppConfig":
@@ -566,6 +636,30 @@ class AppConfig:
     def load(cls, path: str) -> "AppConfig":
         with open(path, "r", encoding="utf-8") as f:
             return cls.from_json(f.read())
+
+
+def _migrate_v1_to_v2(d: Dict[str, Any]) -> Dict[str, Any]:
+    """v1 (before Dec 2026): no field changed meaning; new fields (reward shaping, randomisation ramps,
+    observation history, ...) take their defaults. Kept as the template for real migrations."""
+    return d
+
+
+# version -> function that turns a dict of that version into the next version
+CONFIG_MIGRATIONS = {1: _migrate_v1_to_v2}
+
+
+def migrate_config_dict(d: Dict[str, Any]) -> Dict[str, Any]:
+    """Bring a saved configuration dict (project, session, preset, wizard) up to CONFIG_SCHEMA_VERSION.
+    Files from a newer app version load forgivingly (unknown fields are ignored)."""
+    if not isinstance(d, dict):
+        return d
+    d = dict(d)
+    v = int(d.get("schema_version", 1) or 1)
+    while v < CONFIG_SCHEMA_VERSION and v in CONFIG_MIGRATIONS:
+        d = CONFIG_MIGRATIONS[v](d)
+        v += 1
+    d["schema_version"] = max(v, int(d.get("schema_version", 1) or 1))
+    return d
 
 
 def _from_dict(cls, d):
@@ -1043,6 +1137,8 @@ def make_stylesheet(theme: str = "dark") -> str:
     QPushButton#estop {{ background: {t['danger']}; color: white; font-weight: 700; font-size: 15px; border: none; }}
     QPushButton#estop:disabled {{ background: {t['panel2']}; color: {t['muted']}; border: 1px solid {t['border']}; }}
     QFrame#promptBox {{ background: {t['warn_bg']}; border: 1px solid {t['warn']}; border-radius: 6px; }}
+    QGroupBox[training="true"] {{ border: 1px solid {t['accent']}; }}
+    QGroupBox[training="true"]::title {{ color: {t['accent']}; }}
     QFrame#trainBanner {{ background: {t['panel']}; border: 1px solid {t['accent']}; border-left: 4px solid {t['accent']};
                           border-radius: 6px; }}
     QFrame#trainBanner[paused="true"] {{ border-color: {t['warn']}; }}

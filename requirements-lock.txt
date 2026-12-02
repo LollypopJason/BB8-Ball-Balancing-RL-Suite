@@ -1,0 +1,42 @@
+# Exact versions the suite was last tested with (Python 3.13, Linux / Windows).
+#   pip install -r requirements-lock.txt
+# requirements.txt keeps the minimum versions; use this file to reproduce a known-good install.
+# PyTorch: the CPU build is enough. To avoid the large CUDA download on Linux install it first:
+#   pip install torch==2.15.0 --index-url https://download.pytorch.org/whl/cpu
+mujoco==3.17.0
+gymnasium==1.4.0
+numpy==2.5.3
+torch==2.15.0
+stable-baselines3==2.9.2
+onnx==1.23.2
+onnxruntime==1.29.0
+PySide6==6.12.0
+pyqtgraph==0.14.0
+psutil==7.2.2
+imageio==2.38.1
+imageio-ffmpeg==0.8.1
+Pillow==12.3.0
+pyserial==3.5
+pytest==9.2.0
+# pulled in by the packages above (pinned so a fresh install matches)
+absl-py==2.5.1
+cloudpickle==3.1.2
+etils==1.15.0
+farama-notifications==0.0.6
+filelock==4.2.9
+flatbuffers==25.12.19
+fsspec==2026.9.0
+glfw==2.11.0
+Jinja2==3.1.6
+MarkupSafe==3.0.3
+ml-dtypes==0.6.0
+mpmath==1.3.0
+networkx==3.7
+packaging==26.3
+pluggy==1.7.0
+protobuf==7.36.1
+PyOpenGL==3.1.10
+Pygments==2.21.0
+shiboken6==6.12.0
+sympy==1.14.0
+typing_extensions==4.16.0

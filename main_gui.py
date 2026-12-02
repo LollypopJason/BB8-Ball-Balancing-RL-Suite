@@ -13,7 +13,7 @@ BB-8 RL Suite & Deployment Studio - native PySide6 (Qt6) desktop application.
 * Model switcher: Validation Rig / Parametric BB-8 / Custom import (MJCF, URDF, STL, OBJ).
 * Interactive part inspector with emissive highlight + live property & XML editor.
 * Domain-randomisation editor (Constant / Uniform / Normal for every parameter).
-* Training session controls (Start / Pause / Resume / Stop / Save / Load), live plots.
+* Training session controls (Start / Stop / Save / Open, queue), live plots, training console.
 * Timeline scrubber synchronised with the 3D view and telemetry cursors.
 * One-click exports: best .onnx, C++ policy (.cpp/.h), telemetry .csv, experiment .zip.
 * ESC / "Reset & Kill Workers": immediate halt of all workers + optional factory reset.
@@ -29,23 +29,19 @@ if __name__ == "__main__":
     # Frozen (PyInstaller .exe) child processes must be intercepted before Qt / torch are imported.
     multiprocessing.freeze_support()
 
-import collections
-import csv
-import json
 import math
 import os
-import shutil
 import sys
 import tempfile
 import time
 import traceback
 import xml.etree.ElementTree as ET
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Dict, List, Optional
 
 import numpy as np
 
 from PySide6 import QtCore, QtGui, QtWidgets
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import Qt, QTimer
 
 import render_setup
 if __name__ == "__main__":
@@ -54,22 +50,16 @@ if __name__ == "__main__":
 import mujoco
 import pyqtgraph as pg
 
-from config_and_distributions import (APP_NAME, APP_VERSION, DIST_MODES, OBS_GROUPS, PLOT_PENS, THEMES, AppConfig,
-                                      DistributionParameter, apply_ideal_preset, apply_robustness_preset,
-                                      create_experiment_bundle, default_config, ensure_workspace, is_bench_task,
-                                      make_stylesheet, task_workspace, timestamp, RAMP_GROUPS, RobustnessSchedule,
-                                      group_level, all_group_levels)
-from bb8_gym_env import BB8BalanceEnv, ValidationRigSim, quat_to_rpy, rpy_to_quat, wrap_pi
+from config_and_distributions import (APP_NAME, APP_VERSION, OBS_GROUPS, PLOT_PENS, THEMES, AppConfig,
+                                      apply_robustness_preset, default_config, ensure_workspace, make_stylesheet,
+                                      task_workspace, RAMP_GROUPS, RobustnessSchedule, group_level)
+from bb8_gym_env import BB8BalanceEnv, ValidationRigSim, rpy_to_quat
 from mjcf_generator import import_custom_model, list_model_tree
 from classical_controller import controller_from_config
 from deployment_package import build_jetson_package
-from gui_addons import (CAMERA_PRESETS, QUICK_START, ROW_TOOLTIPS, SHORTCUTS, CppGuideDialog, ExportCppDialog,
-                        SensitivityDialog,
-                        Overlays, PluginManagerDialog, VerificationDialog, apply_camera_preset, export_timeline_video,
-                        render_offscreen, save_png, tooltip_for)
-from cpp_guide import write_cpp_guide
-from start_window import THUMB_FILE, StartWindow
-from project import PROJECT_EXT, load_project, save_project
+from gui_addons import (CAMERA_PRESETS, QUICK_START, ROW_TOOLTIPS, SHORTCUTS, Overlays, PluginManagerDialog,
+                        VerificationDialog, apply_camera_preset, tooltip_for)
+from project import load_project
 from training_console import TrainingConsole
 from plugins import load_plugins
 from bench_panel import BenchPanel
@@ -78,8 +68,7 @@ from hardware_widgets import UploadDialog, WiringDialog
 from robot_panel import RobotPanel
 from stepper_bench import StepperBenchSim
 from rl_onnx_cpp_engine import (PolicyRunner, PolicySnapshot, TrainingController, allowed_cores,
-                                ensure_initial_policy, export_onnx, generate_cpp, load_onnx_snapshot,
-                                load_session, process_tree_rss_mb, save_session)
+                                ensure_initial_policy, generate_cpp, process_tree_rss_mb)
 
 try:
     import psutil
@@ -87,931 +76,18 @@ except ImportError:  # pragma: no cover
     psutil = None
 
 
-# ============================================================================
-# MuJoCo viewport widget
-# ============================================================================
-def _alive(obj) -> bool:
-    """False for Qt objects already deleted (e.g. buttons of a rebuilt settings tab)."""
-    try:
-        import shiboken6
-        return shiboken6.isValid(obj)
-    except Exception:
-        return True
-
-
-def move_camera(model, action, dx: float, dy: float, scene, cam) -> None:
-    """mjv_moveCamera across MuJoCo versions: 3.x dropped the scene argument in newer releases."""
-    try:
-        mujoco.mjv_moveCamera(model, action, dx, dy, cam)
-    except TypeError:
-        mujoco.mjv_moveCamera(model, action, dx, dy, scene, cam)
-
-
-def safe_event(fn):
-    """An exception inside a Qt event handler can take the whole app down (PySide6): log it instead."""
-    import functools
-
-    @functools.wraps(fn)
-    def wrapper(self, *a, **k):
-        try:
-            return fn(self, *a, **k)
-        except Exception as e:                       # noqa: BLE001 - never let the 3D view crash the app
-            w = self.window()
-            if hasattr(w, "log") and not getattr(self, "_event_error_logged", False):
-                self._event_error_logged = True
-                w.log(f"3D view: {type(e).__name__}: {e} (interaction ignored)")
-            return None
-    return wrapper
-
-
-class MjViewport(QtWidgets.QWidget):
-    bodySelected = Signal(int, int)        # body id, geom id
-    targetPicked = Signal(float, float)
-    softwareRenderingRequested = Signal()
-
-    def __init__(self, parent=None, interactive: bool = True, label: str = "", max_size=(1920, 1200)):
-        super().__init__(parent)
-        self.setMinimumSize(160, 120)
-        self.setFocusPolicy(Qt.ClickFocus)
-        self.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Expanding)
-        self.model: Optional[mujoco.MjModel] = None
-        self.data: Optional[mujoco.MjData] = None
-        self.renderer: Optional[mujoco.Renderer] = None
-        self.cam = mujoco.MjvCamera()
-        self.opt = mujoco.MjvOption()
-        self.interactive = interactive
-        self.label = label
-        self.overlay = ""
-        self.highlight_geoms: set = set()
-        self.follow_body = -1
-        self.max_size = max_size
-        self.image: Optional[QtGui.QImage] = None
-        self.error: Optional[str] = None
-        self.enabled = True
-        self.hfield_upload: Optional[int] = None
-        self.overlay_fn: Optional[Callable] = None      # extra scene geoms (gui_addons.Overlays)
-        self._press = None
-        self._btn = None
-        self.fail_panel: Optional[QtWidgets.QFrame] = None
-        self.error_detail = ""
-
-    # ---- renderer failure help -------------------------------------------
-    def _show_failure(self, err: Exception) -> None:
-        self.error_detail = f"{type(err).__name__}: {err}"
-        self.error = "3D view unavailable"
-        if not self.interactive:                       # small grid tiles: text only
-            self.error = f"3D view unavailable ({err})"
-            return
-        if self.fail_panel is None:
-            self.fail_panel = self._build_fail_panel()
-        self._fail_msg.setText(self._failure_text())
-        self.fail_panel.show()
-        self._place_fail_panel()
-
-    def _failure_text(self) -> str:
-        sw = render_setup.STATE["mode"].startswith("software")
-        hints = "".join(f"<li>{h}</li>" for h in render_setup.environment_hints())
-        return (f"<h3 style='margin:0'>The 3D view could not start</h3>"
-                f"<p>This computer did not give the app a working OpenGL graphics context. Everything else "
-                f"(simulation, training, plots, hardware) keeps working.</p><b>Likely cause</b><ul>{hints}</ul>"
-                + ("" if sw else "<p><b>Software rendering</b> draws the 3D view on the CPU instead. It is slower "
-                                 "but works almost everywhere.</p>")
-                + f"<p style='color:#8a93a0;font-size:8pt'>Technical: {self.error_detail}<br>"
-                  f"Rendering mode: {render_setup.STATE['mode']} ({render_setup.STATE['detail']})</p>")
-
-    def _build_fail_panel(self) -> QtWidgets.QFrame:
-        fr = QtWidgets.QFrame(self)
-        fr.setObjectName("failPanel")
-        fr.setStyleSheet("#failPanel{background:#161a20;border:1px solid #ff8a3d;border-radius:8px}"
-                         "#failPanel QLabel{color:#e6e9ee}")
-        lay = QtWidgets.QVBoxLayout(fr)
-        self._fail_msg = QtWidgets.QLabel()
-        self._fail_msg.setWordWrap(True)
-        self._fail_msg.setTextFormat(Qt.RichText)
-        lay.addWidget(self._fail_msg)
-        row = QtWidgets.QHBoxLayout()
-        self.btn_software = QtWidgets.QPushButton("Use software rendering (restart)")
-        self.btn_software.setObjectName("important")
-        self.btn_software.clicked.connect(self.softwareRenderingRequested.emit)
-        self.btn_software.setVisible(not render_setup.STATE["mode"].startswith("software"))
-        retry = QtWidgets.QPushButton("Try again")
-        retry.clicked.connect(self.retry_render)
-        copy = QtWidgets.QPushButton("Copy details")
-        copy.clicked.connect(lambda: QtWidgets.QApplication.clipboard().setText(
-            QtGui.QTextDocument(self._fail_msg.text()).toPlainText()))
-        hide = QtWidgets.QPushButton("Continue without 3D")
-        hide.clicked.connect(fr.hide)
-        for b in (self.btn_software, retry, copy, hide):
-            row.addWidget(b)
-        lay.addLayout(row)
-        return fr
-
-    def _place_fail_panel(self):
-        if self.fail_panel is not None:
-            w = min(self.width() - 24, 640)
-            self.fail_panel.setFixedWidth(max(200, w))
-            self.fail_panel.adjustSize()
-            self.fail_panel.move((self.width() - self.fail_panel.width()) // 2,
-                                 max(8, (self.height() - self.fail_panel.height()) // 2))
-
-    def resizeEvent(self, ev):
-        super().resizeEvent(ev)
-        if self.fail_panel is not None and self.fail_panel.isVisible():
-            self._place_fail_panel()
-
-    def retry_render(self):
-        self.error = None
-        self.enabled = True
-        if self.fail_panel is not None:
-            self.fail_panel.hide()
-        self.render_now()
-
-    # ---- model / renderer ---------------------------------------------
-    def set_model(self, model, data, keep_camera: bool = False, follow_body: int = -1) -> None:
-        self.release()
-        self.model, self.data = model, data
-        self.follow_body = follow_body
-        self.highlight_geoms = set()
-        if not keep_camera and model is not None:
-            mujoco.mjv_defaultFreeCamera(model, self.cam)
-            self.cam.distance = 2.4
-            self.cam.elevation = -14
-            self.cam.azimuth = 150
-            self.cam.lookat[:] = [0, 0, 0.36]
-        self.error = None
-        self.enabled = True
-
-    def release(self) -> None:
-        if self.renderer is not None:
-            try:
-                self.renderer.close()
-            except Exception:
-                pass
-        self.renderer = None
-
-    def _ensure_renderer(self) -> bool:
-        if self.model is None:
-            return False
-        dpr = self.devicePixelRatioF()
-        w = max(64, min(int(self.width() * dpr), self.max_size[0]))
-        h = max(48, min(int(self.height() * dpr), self.max_size[1]))
-        w, h = w - w % 4, h - h % 2
-        if self.renderer is not None and (self.renderer.width, self.renderer.height) == (w, h):
-            return True
-        self.release()
-        g = self.model.vis.global_
-        g.offwidth, g.offheight = max(g.offwidth, w), max(g.offheight, h)
-        self.renderer = mujoco.Renderer(self.model, h, w)
-        return True
-
-    def render_now(self) -> None:
-        if not self.enabled or self.model is None or not self.isVisible():
-            self.update()
-            return
-        try:
-            if not self._ensure_renderer():
-                return
-            if self.follow_body >= 0:
-                p = self.data.xpos[self.follow_body]
-                self.cam.lookat[:] = 0.85 * self.cam.lookat + 0.15 * np.array([p[0], p[1], p[2] + 0.12])
-            r = self.renderer
-            r.update_scene(self.data, camera=self.cam, scene_option=self.opt)
-            if self.highlight_geoms:
-                scn = r.scene
-                for i in range(scn.ngeom):
-                    g = scn.geoms[i]
-                    if g.objtype == mujoco.mjtObj.mjOBJ_GEOM and g.objid in self.highlight_geoms:
-                        g.rgba[:] = (1.0, 0.15, 0.85, 1.0)
-                        g.emission = 0.9
-            if self.overlay_fn is not None:
-                try:
-                    self.overlay_fn(r.scene)
-                except Exception:
-                    pass
-            if self.hfield_upload is not None:
-                try:
-                    r._gl_context.make_current()
-                    mujoco.mjr_uploadHField(self.model, r._mjr_context, self.hfield_upload)
-                except Exception:
-                    pass
-                self.hfield_upload = None
-            px = r.render()
-            h, w, _ = px.shape
-            self.image = QtGui.QImage(np.ascontiguousarray(px).data, w, h, 3 * w,
-                                      QtGui.QImage.Format_RGB888).copy()
-        except Exception as e:  # GL unavailable etc. -> keep app usable, explain and offer software rendering
-            self.enabled = False
-            self.release()
-            self._show_failure(e)
-        self.update()
-
-    def paintEvent(self, ev):
-        p = QtGui.QPainter(self)
-        p.fillRect(self.rect(), QtGui.QColor("#0b0d10"))
-        if self.image is not None:
-            p.drawImage(self.rect(), self.image)
-        p.setPen(QtGui.QColor("#ffb066"))
-        f = p.font()
-        f.setPointSize(9)
-        p.setFont(f)
-        text = "\n".join(t for t in (self.label, self.overlay) if t)
-        if text:
-            p.drawText(self.rect().adjusted(8, 6, -8, -6), Qt.AlignLeft | Qt.AlignTop, text)
-        if self.error and not (self.fail_panel is not None and self.fail_panel.isVisible()):
-            p.setPen(QtGui.QColor("#ff6b6b"))
-            p.drawText(self.rect().adjusted(8, 8, -8, -8),
-                       (Qt.AlignCenter if not self.interactive else Qt.AlignBottom | Qt.AlignHCenter) | Qt.TextWordWrap,
-                       self.error + ("  (View → Use software rendering)" if self.interactive else ""))
-        p.end()
-
-    # ---- mouse --------------------------------------------------------
-    def _select(self, x: float, y: float):
-        if self.renderer is None or self.model is None:
-            return -1, -1, None
-        aspect = self.width() / max(1, self.height())
-        relx, rely = x / max(1, self.width()), (self.height() - y) / max(1, self.height())
-        selpnt = np.zeros(3)
-        geomid = np.zeros(1, dtype=np.int32)
-        flexid = np.zeros(1, dtype=np.int32)
-        skinid = np.zeros(1, dtype=np.int32)
-        body = mujoco.mjv_select(self.model, self.data, self.opt, aspect, relx, rely, self.renderer.scene,
-                                 selpnt, geomid, flexid, skinid)
-        return int(body), int(geomid[0]), selpnt
-
-    @safe_event
-    def mousePressEvent(self, ev):
-        self._press = ev.position()
-        self._btn = ev.button()
-        if self.interactive and ev.button() == Qt.LeftButton and ev.modifiers() & Qt.ControlModifier:
-            self._pick_target(ev.position())
-
-    def _pick_target(self, pos):
-        b, g, pnt = self._select(pos.x(), pos.y())
-        if g >= 0 and pnt is not None:
-            self.targetPicked.emit(float(pnt[0]), float(pnt[1]))
-
-    @safe_event
-    def mouseDoubleClickEvent(self, ev):
-        if not self.interactive:
-            return
-        b, g, _ = self._select(ev.position().x(), ev.position().y())
-        self.bodySelected.emit(b, g)
-
-    @safe_event
-    def mouseMoveEvent(self, ev):
-        if self._press is None or self.model is None or self.renderer is None:
-            return
-        pos = ev.position()
-        if self.interactive and self._btn == Qt.LeftButton and ev.modifiers() & Qt.ControlModifier:
-            self._pick_target(pos)
-            return
-        dx = (pos.x() - self._press.x()) / max(1, self.height())
-        dy = (pos.y() - self._press.y()) / max(1, self.height())
-        self._press = pos
-        shift = bool(ev.modifiers() & Qt.ShiftModifier)
-        if self._btn == Qt.LeftButton:
-            act = mujoco.mjtMouse.mjMOUSE_ROTATE_H if shift else mujoco.mjtMouse.mjMOUSE_ROTATE_V
-        elif self._btn == Qt.RightButton:
-            act = mujoco.mjtMouse.mjMOUSE_MOVE_H if shift else mujoco.mjtMouse.mjMOUSE_MOVE_V
-            self.follow_body = -1 if self.interactive else self.follow_body
-        else:
-            act = mujoco.mjtMouse.mjMOUSE_ZOOM
-        move_camera(self.model, act, dx, dy, self.renderer.scene, self.cam)
-        if not self.parent_is_running():
-            self.render_now()
-
-    @safe_event
-    def mouseReleaseEvent(self, ev):
-        self._press = None
-        self._btn = None
-
-    @safe_event
-    def wheelEvent(self, ev):
-        if self.model is None or self.renderer is None:
-            return
-        steps = ev.angleDelta().y() / 120.0
-        move_camera(self.model, mujoco.mjtMouse.mjMOUSE_ZOOM, 0, 0.05 * steps, self.renderer.scene, self.cam)  # wheel up = closer
-        if not self.parent_is_running():
-            self.render_now()
-
-    def parent_is_running(self) -> bool:
-        w = self.window()
-        return bool(getattr(w, "sim_running", False))
-
-    def resizeEvent(self, ev):
-        super().resizeEvent(ev)
-        if self.model is not None and self.enabled:
-            QTimer.singleShot(0, self.render_now)
-
-
-# ============================================================================
-# Grid of viewports (up to 8 agents)
-# ============================================================================
-class GridViewer(QtWidgets.QWidget):
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.layout_ = QtWidgets.QGridLayout(self)
-        self.layout_.setSpacing(3)
-        self.layout_.setContentsMargins(0, 0, 0, 0)
-        self.slots: List[Dict[str, Any]] = []
-
-    def set_count(self, n: int) -> None:
-        self.release()
-        for s in self.slots:
-            s["view"].setParent(None)
-            s["view"].deleteLater()
-        self.slots = []
-        cols = 1 if n == 1 else 2 if n <= 4 else 4
-        for i in range(n):
-            v = MjViewport(self, interactive=False, label=f"Agent {i + 1}", max_size=(800, 600))
-            self.layout_.addWidget(v, i // cols, i % cols)
-            self.slots.append({"view": v, "model": None, "data": None, "version": None})
-
-    def update_slot(self, i: int, state: dict, xml: Optional[str] = None, model=None, data=None) -> None:
-        if i >= len(self.slots):
-            return
-        s = self.slots[i]
-        try:
-            if model is not None:
-                if s["model"] is not model:
-                    s["model"], s["data"] = model, data
-                    bid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "ball")
-                    s["view"].set_model(model, data, follow_body=bid)
-            else:
-                if xml is not None:
-                    m = mujoco.MjModel.from_xml_string(xml)
-                    d = mujoco.MjData(m)
-                    s["model"], s["data"] = m, d
-                    bid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, "ball")
-                    s["view"].set_model(m, d, follow_body=bid)
-                if s["model"] is None or state is None:
-                    return
-                m, d = s["model"], s["data"]
-                if len(state["qpos"]) != m.nq:
-                    return
-                d.qpos[:] = state["qpos"]
-                d.mocap_pos[:] = state["mocap_pos"]
-                if "hfield" in state and m.nhfield > 0 and len(state["hfield"]) == len(m.hfield_data):
-                    m.hfield_data[:] = state["hfield"]
-                    s["view"].hfield_upload = 0
-                mujoco.mj_kinematics(m, d)
-                mujoco.mj_camlight(m, d)
-            if state is not None:
-                s["view"].overlay = f"t={state.get('time', 0):.1f}s  tilt={state.get('tilt_deg', 0):.1f}°  " \
-                                    f"R={state.get('return', 0):.0f}"
-            s["view"].render_now()
-        except Exception as e:
-            s["view"].error = str(e)
-
-    def release(self) -> None:
-        for s in self.slots:
-            s["view"].release()
-            s["model"] = s["data"] = None
-
-
-# ============================================================================
-# Timeline recorder
-# ============================================================================
-class TimelineRecorder:
-    def __init__(self, max_frames: int = 6000):
-        self.frames: collections.deque = collections.deque(maxlen=max_frames)
-        self._cache = None
-
-    def clear(self):
-        self.frames.clear()
-        self._cache = None
-
-    def add(self, t: float, qpos, mocap, vals: Dict[str, float]):
-        self.frames.append({"t": t, "qpos": np.array(qpos), "mocap": np.array(mocap), "vals": vals})
-        self._cache = None
-
-    def __len__(self):
-        return len(self.frames)
-
-    def arrays(self) -> Dict[str, np.ndarray]:
-        if self._cache is None:
-            if not self.frames:
-                self._cache = {"t": np.zeros(0)}
-            else:
-                keys = list(self.frames[-1]["vals"].keys())
-                out = {"t": np.array([f["t"] for f in self.frames])}
-                for k in keys:
-                    out[k] = np.array([f["vals"].get(k, np.nan) for f in self.frames], dtype=float)
-                self._cache = out
-        return self._cache
-
-    def to_csv(self, path: str) -> str:
-        arr = self.arrays()
-        keys = list(arr.keys())
-        with open(path, "w", newline="") as f:
-            w = csv.writer(f)
-            w.writerow(keys)
-            for i in range(len(arr["t"])):
-                w.writerow([f"{arr[k][i]:.6g}" for k in keys])
-        return path
-
-
-# ============================================================================
-# Telemetry + training plots
-# ============================================================================
-PLOT_ROWS = [
-    ("Attitude [deg]", ["tilt_deg", "roll_deg", "pitch_deg", "yaw_deg"]),
-    ("Wheel speed [rad/s]", ["cmd1", "cmd2", "cmd3", "enc1", "enc2", "enc3", "cmd_rads", "enc_vel_rads"]),
-    ("Torque [N·m]", ["tq1", "tq2", "tq3", "motor_torque_nm", "torque_limit_nm"]),
-    ("IMU gyro [rad/s] / ball", ["gx", "gy", "gz", "ball_speed_meas_rads", "ball_speed_pred_rads"]),
-    ("Reward / slip / bench lag", ["reward", "target_dist", "slip_ratio", "lag_full_steps"]),
-]
-
-
-# fixed y-ranges for "Fixed scales" (row title -> (lo, hi)); the reward row always autoscales
-FIXED_RANGES = {"Attitude [deg]": (-10, 10), "Wheel speed [rad/s]": (-45, 45), "Torque [N·m]": (-0.5, 0.5),
-                "IMU gyro [rad/s] / ball": (-1.5, 1.5)}
-
-
-class TelemetryPanel(QtWidgets.QWidget):
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        lay = QtWidgets.QVBoxLayout(self)
-        lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(2)
-        top = QtWidgets.QHBoxLayout()
-        top.setContentsMargins(8, 4, 8, 0)
-        self.fixed = QtWidgets.QCheckBox("Fixed scales")
-        self.fixed.setToolTip("Same y-range every time (tilt ±10°, wheel speed ±45 rad/s, torque ±0.5 N·m, gyro "
-                              "±1.5 rad/s) instead of zooming in on whatever the signal does")
-        self.fixed.toggled.connect(self.set_fixed_scales)
-        top.addStretch(1)
-        top.addWidget(self.fixed)
-        lay.addLayout(top)
-        self.glw = pg.GraphicsLayoutWidget()
-        lay.addWidget(self.glw)
-        self.plots, self.curves, self.cursors = [], {}, []
-        self.legend: Dict[int, List[Tuple[str, str, bool]]] = {}
-        prev = None
-        for r, (title, keys) in enumerate(PLOT_ROWS):
-            p = self.glw.addPlot(row=r, col=0)
-            p.setTitle(title, size="9pt")
-            p.showGrid(x=True, y=True, alpha=0.25)
-            if prev is not None:
-                p.setXLink(prev)
-            if r == len(PLOT_ROWS) - 1:
-                p.setLabel("bottom", "time [s]")
-                p.getAxis("bottom").enableAutoSIPrefix(False)
-            prev = p
-            cur = pg.InfiniteLine(angle=90, movable=False, pen=pg.mkPen("#ff3fd2", width=1.5))
-            cur.setVisible(False)
-            p.addItem(cur)
-            self.plots.append((p, keys))
-            self.cursors.append(cur)
-
-    def refresh(self, arr: Dict[str, np.ndarray], live: bool, window_s: float = 10.0):
-        t = arr.get("t", np.zeros(0))
-        if len(t) == 0:
-            for c in self.curves.values():
-                c.setData([], [])
-            return
-        for p, keys in self.plots:
-            ci = 0
-            for k in keys:
-                if k not in arr:
-                    continue
-                if (id(p), k) not in self.curves:
-                    style = Qt.DashLine if k.startswith("cmd") else Qt.SolidLine
-                    col = PLOT_PENS[(ci + (3 if k.startswith("enc") else 0)) % len(PLOT_PENS)]
-                    pen = pg.mkPen(col, width=1.3, style=style)
-                    self.curves[(id(p), k)] = p.plot([], [], pen=pen)
-                    self.legend.setdefault(id(p), []).append((k, col, style == Qt.DashLine))
-                    self._update_title(p)
-                self.curves[(id(p), k)].setData(t, arr[k])
-                ci += 1
-        if live:
-            self.plots[0][0].setXRange(max(0.0, t[-1] - window_s), t[-1] + 0.05, padding=0)
-        for c in self.cursors:
-            c.setVisible(not live)
-
-    def _update_title(self, p):
-        """Legend in the title line, so it never covers the curves."""
-        title = next(t for t, _k in PLOT_ROWS if id(p) == id(self._plot_for(t)))
-        keys = "&nbsp;&nbsp;".join(
-            f"<span style='color:{c}'>{'╌╌' if dash else '──'}</span>&nbsp;{k}" for k, c, dash in self.legend[id(p)])
-        p.setTitle(f"{title}&nbsp;&nbsp;&nbsp;<span style='font-size:7.5pt'>{keys}</span>", size="9pt")
-
-    def _plot_for(self, title):
-        for (p, _keys), (t, _k) in zip(self.plots, PLOT_ROWS):
-            if t == title:
-                return p
-        return None
-
-    def set_fixed_scales(self, on: bool):
-        for (p, _keys), (title, _k) in zip(self.plots, PLOT_ROWS):
-            rng = FIXED_RANGES.get(title)
-            if on and rng:
-                p.setYRange(*rng, padding=0)
-                p.enableAutoRange(axis="y", enable=False)
-            else:
-                p.enableAutoRange(axis="y", enable=True)
-
-    def set_cursor(self, t: float):
-        for c in self.cursors:
-            c.setValue(t)
-            c.setVisible(True)
-
-    def clear(self):
-        for (pid, k), c in list(self.curves.items()):
-            c.setData([], [])
-
-    def apply_theme(self, theme: str):
-        t = THEMES[theme]
-        self.glw.setBackground(t["plot_bg"])
-        for p, _ in self.plots:
-            for ax in ("left", "bottom"):
-                p.getAxis(ax).setPen(t["plot_fg"])
-                p.getAxis(ax).setTextPen(t["plot_fg"])
-
-
-class TrainingPlots(QtWidgets.QWidget):
-    KEYS = [("return", "Episode return"), ("survival_s", "Survival time [s]"),
-            ("mean_tilt_deg", "Mean tilt [deg]"), ("final_target_dist", "Waypoint distance [m]"),
-            ("difficulty", "Curriculum difficulty (0 = nominal physics, 1 = full randomisation)")]
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        lay = QtWidgets.QVBoxLayout(self)
-        lay.setContentsMargins(0, 0, 0, 0)
-        self.empty_lbl = QtWidgets.QLabel("No training data yet. Start a run in the Training tab (or the "
-                                          "training setup wizard); one point is added per finished episode.")
-        self.empty_lbl.setObjectName("muted")
-        self.empty_lbl.setWordWrap(True)
-        self.empty_lbl.setContentsMargins(10, 8, 10, 4)
-        lay.addWidget(self.empty_lbl)
-        self.glw = pg.GraphicsLayoutWidget()
-        lay.addWidget(self.glw)
-        self.data: Dict[str, List[float]] = {k: [] for k, _ in self.KEYS}
-        self.steps: List[int] = []
-        self.items = {}
-        self.plots = []
-        self.markers = []
-        prev = None
-        for r, (k, title) in enumerate(self.KEYS):
-            p = self.glw.addPlot(row=r, col=0)
-            p.setTitle(title, size="9pt")
-            p.showGrid(x=True, y=True, alpha=0.25)
-            if prev is not None:
-                p.setXLink(prev)
-            prev = p
-            sc = p.plot([], [], pen=None, symbol="o", symbolSize=3, symbolBrush=(47, 164, 255, 90), symbolPen=None)
-            ma = p.plot([], [], pen=pg.mkPen("#ff8a1f", width=2))
-            self.items[k] = (sc, ma)
-            self.plots.append(p)
-        # when which randomisation is active (from the worker's curriculum / ramp messages)
-        rp = self.glw.addPlot(row=len(self.KEYS), col=0)
-        rp.showGrid(x=True, y=True, alpha=0.25)
-        rp.setXLink(prev)
-        rp.setYRange(0, 105, padding=0)
-        rp.setLabel("bottom", "training steps")
-        rp.getAxis("bottom").enableAutoSIPrefix(False)
-        self.ramp_plot = rp
-        self.ramp_lines = {}
-        names = []
-        for i, (key, label) in enumerate(RAMP_GROUPS + [("uncertainty", "Uncertainty ±%")]):
-            col = PLOT_PENS[i % len(PLOT_PENS)]
-            dash = key == "uncertainty"
-            self.ramp_lines[key] = rp.plot([], [], pen=pg.mkPen(col, width=2 if not dash else 1.5,
-                                                                 style=Qt.DashLine if dash else Qt.SolidLine))
-            names.append(f"<span style='color:{col}'>{'╌╌' if dash else '──'}</span>&nbsp;{label.split(':')[0]}")
-        rp.setTitle("Randomisation active [%]&nbsp;&nbsp;<span style='font-size:7pt'>" + "&nbsp; ".join(names)
-                    + "</span>", size="9pt")
-        self.plots.append(rp)
-        self.level_hist: List[Tuple[int, Dict[str, float]]] = []
-        self.unc_hist: List[Tuple[int, float]] = []
-        self._dirty = False
-
-    def set_task(self, bench_task: str = ""):
-        """Relabel the plots for the stepper-bench task (same message keys, different meaning)."""
-        unit = "rad/s" if bench_task == "speed" else "deg"
-        titles = dict(self.KEYS)
-        if bench_task:
-            titles.update(survival_s="Time until stall [s] (full episode = no lost steps)",
-                          mean_tilt_deg=f"Mean tracking error [{unit}]",
-                          final_target_dist=f"Final error [{unit}]")
-        for p, (k, _t) in zip(self.plots, self.KEYS):
-            p.setTitle(titles[k], size="9pt")
-
-    def add_marker(self, timesteps: int, difficulty: Optional[float], text: str = ""):
-        """Vertical line on every plot where the curriculum raised the difficulty (or uncertainty changed)."""
-        color = "#b07cff" if difficulty is not None else "#ff5fa2"
-        label = f"d={difficulty:.2f}" if difficulty is not None else text
-        for p in self.plots:
-            ln = pg.InfiniteLine(pos=timesteps, angle=90, movable=False,
-                                 pen=pg.mkPen(color, width=1, style=Qt.DashLine),
-                                 label=label if p is self.plots[0] else None,
-                                 labelOpts={"position": 0.9 if difficulty is not None else 0.75, "color": color})
-            p.addItem(ln)
-            self.markers.append((p, ln))
-
-    def add(self, msg: dict):
-        self.steps.append(msg.get("timesteps", 0))
-        for k, _ in self.KEYS:
-            self.data[k].append(float(msg.get(k, np.nan)))
-        self._dirty = True
-
-    def add_levels(self, timesteps: int, levels: Dict[str, float]) -> None:
-        self.level_hist.append((int(timesteps), dict(levels)))
-        self._draw_levels()
-
-    def add_uncertainty(self, timesteps: int, percent: float) -> None:
-        self.unc_hist.append((int(timesteps), float(percent)))
-        self._draw_levels()
-
-    def _draw_levels(self, upto: Optional[int] = None) -> None:
-        """Step lines: each value holds until the next change, extended to the newest training step."""
-        end = max([upto or 0] + [t for t, _ in self.level_hist] + [t for t, _ in self.unc_hist] +
-                  (self.steps[-1:] if self.steps else []))
-
-        def steps_xy(pts):
-            xs, ys = [], []
-            for i, (t, v) in enumerate(pts):
-                if i:
-                    xs.append(t)
-                    ys.append(ys[-1])
-                xs.append(t)
-                ys.append(v)
-            if pts:
-                xs.append(max(end, pts[-1][0]))
-                ys.append(ys[-1])
-            return xs, ys
-        for key, _label in RAMP_GROUPS:
-            xs, ys = steps_xy([(t, 100.0 * lv.get(key, 0.0)) for t, lv in self.level_hist])
-            self.ramp_lines[key].setData(xs, ys)
-        xs, ys = steps_xy(self.unc_hist)
-        self.ramp_lines["uncertainty"].setData(xs, ys)
-
-    def refresh(self):
-        if not self._dirty or not self.steps:
-            return
-        self._draw_levels()
-        self.empty_lbl.setVisible(False)
-        x = np.array(self.steps, float)
-        for k, _ in self.KEYS:
-            y = np.array(self.data[k])
-            sc, ma = self.items[k]
-            sc.setData(x[-4000:], y[-4000:])
-            n = min(50, len(y))
-            if n >= 2:
-                kern = np.ones(n) / n
-                m = np.convolve(np.nan_to_num(y), kern, mode="valid")
-                ma.setData(x[n - 1:], m)
-        self._dirty = False
-
-    def clear(self):
-        self.steps = []
-        self.level_hist, self.unc_hist = [], []
-        for ln in self.ramp_lines.values():
-            ln.setData([], [])
-        self.empty_lbl.setVisible(True)
-        self.data = {k: [] for k, _ in self.KEYS}
-        for p, ln in self.markers:
-            p.removeItem(ln)
-        self.markers = []
-        for sc, ma in self.items.values():
-            sc.setData([], [])
-            ma.setData([], [])
-
-    def to_csv(self, path: str):
-        with open(path, "w", newline="") as f:
-            w = csv.writer(f)
-            w.writerow(["timesteps"] + [k for k, _ in self.KEYS])
-            for i, s in enumerate(self.steps):
-                w.writerow([s] + [self.data[k][i] for k, _ in self.KEYS])
-
-    def apply_theme(self, theme: str):
-        self.glw.setBackground(THEMES[theme]["plot_bg"])
-
-
-# ============================================================================
-# DistributionParameter editor widget
-# ============================================================================
-class DistributionWidget(QtWidgets.QWidget):
-    changed = Signal()
-
-    def __init__(self, dp: DistributionParameter, decimals: int = 4, parent=None, help_text: str = ""):
-        super().__init__(parent)
-        self.dp = dp
-        self.help_text = help_text
-        lay = QtWidgets.QHBoxLayout(self)
-        lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(3)
-        self.mode = QtWidgets.QComboBox()
-        self.mode.addItems(["Constant", "Uniform", "Normal"])
-        self.mode.setCurrentIndex(DIST_MODES.index(dp.mode) if dp.mode in DIST_MODES else 0)
-        self.mode.setFixedWidth(88)
-        lay.addWidget(self.mode)
-        self.a = self._spin(decimals)
-        self.b = self._spin(decimals)
-        self.dash = QtWidgets.QLabel("–")
-        self.dash.setObjectName("muted")
-        lay.addWidget(self.a)
-        lay.addWidget(self.dash)
-        lay.addWidget(self.b)
-        self.units = QtWidgets.QLabel(dp.units)
-        self.units.setObjectName("muted")
-        self.units.setMinimumWidth(24)
-        lay.addWidget(self.units)
-        self._load()
-        self.mode.currentIndexChanged.connect(self._mode_changed)
-        self.a.valueChanged.connect(self._store)
-        self.b.valueChanged.connect(self._store)
-
-    @staticmethod
-    def _spin(decimals):
-        s = QtWidgets.QDoubleSpinBox()
-        s.setDecimals(decimals)
-        s.setRange(-1e6, 1e6)
-        s.setSingleStep(10 ** (-max(1, decimals - 2)))
-        s.setKeyboardTracking(False)
-        s.setObjectName("plain")      # stylesheet hides the arrows: typed values, the wheel still steps them
-        s.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        s.setMinimumWidth(52)
-        return s
-
-    def _load(self):
-        self.a.blockSignals(True)
-        self.b.blockSignals(True)
-        m = self.dp.mode
-        if m == "uniform":                       # min – max
-            self.a.setPrefix("")
-            self.b.setPrefix("")
-            self.a.setValue(self.dp.low)
-            self.b.setValue(self.dp.high)
-            self.b.setVisible(True)
-            self.dash.setVisible(True)
-        elif m == "normal":
-            self.a.setPrefix("μ ")
-            self.b.setPrefix("σ ")
-            self.a.setValue(self.dp.mean)
-            self.b.setValue(self.dp.std)
-            self.b.setVisible(True)
-            self.dash.setVisible(False)
-        else:
-            self.a.setPrefix("")
-            self.a.setValue(self.dp.value)
-            self.b.setVisible(False)
-            self.dash.setVisible(False)
-        self.a.setToolTip({"uniform": "minimum", "normal": "mean μ"}.get(m, "value"))
-        self.b.setToolTip({"uniform": "maximum", "normal": "standard deviation σ"}.get(m, ""))
-        tip = f"{self.dp.describe()}  (clamped to [{self.dp.clamp_low:g}, {self.dp.clamp_high:g}])"
-        self.setToolTip((self.help_text + "\n\n" if self.help_text else "") + "Current: " + tip +
-                        "\nConstant / Uniform(min, max) / Normal(mean, std) - re-sampled at every episode reset.")
-        self.a.blockSignals(False)
-        self.b.blockSignals(False)
-
-    def _mode_changed(self, i):
-        nom = self.dp.nominal()
-        self.dp.mode = DIST_MODES[i]
-        if self.dp.mode == "constant":
-            self.dp.value = nom
-        elif self.dp.mode == "uniform" and self.dp.high <= self.dp.low:
-            span = abs(nom) * 0.1 or 0.1
-            self.dp.low, self.dp.high = nom - span, nom + span
-        elif self.dp.mode == "normal":
-            self.dp.mean = nom
-            if self.dp.std <= 0:
-                self.dp.std = abs(nom) * 0.05 or 0.01
-        self._load()
-        self.changed.emit()
-
-    def _store(self):
-        m = self.dp.mode
-        if m == "uniform":
-            self.dp.low, self.dp.high = self.a.value(), self.b.value()
-        elif m == "normal":
-            self.dp.mean, self.dp.std = self.a.value(), max(0.0, self.b.value())
-        else:
-            self.dp.value = self.a.value()
-        self.setToolTip((self.help_text + "\n\n" if self.help_text else "") + "Current: " + self.dp.describe())
-        self.changed.emit()
-
-
-# ============================================================================
-# Simple physics wrapper for imported custom models
-# ============================================================================
-class GenericSim:
-    """Free physics for custom imports. When IMU + wheel joints are bound, it also builds
-    the standard full observation vector so exported policies can be test-driven."""
-
-    def __init__(self, xml: str, cfg: AppConfig):
-        self.cfg = cfg
-        self.xml = xml
-        self.model = mujoco.MjModel.from_xml_string(xml)
-        self.data = mujoco.MjData(self.model)
-        self.model_version = 1
-        self.dt_ctrl = cfg.robot.frame_skip * self.model.opt.timestep
-        m = self.model
-        self.has_imu = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_SENSOR, "imu_quat") >= 0
-        self.n_motor = sum(1 for i in range(3) if mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_ACTUATOR, f"motor{i + 1}") >= 0)
-        self.prev = np.zeros(3)
-        mujoco.mj_forward(m, self.data)
-
-    def reset(self):
-        mujoco.mj_resetData(self.model, self.data)
-        mujoco.mj_forward(self.model, self.data)
-
-    def observe(self) -> np.ndarray:
-        m, d = self.model, self.data
-        if not self.has_imu:
-            return np.zeros(20)
-        a = lambda n: m.sensor_adr[mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_SENSOR, n)]
-        q = d.sensordata[a("imu_quat"):a("imu_quat") + 4]
-        rpy = np.array(quat_to_rpy(q))
-        gyro = d.sensordata[a("imu_gyro"):a("imu_gyro") + 3]
-        acc = d.sensordata[a("imu_accel"):a("imu_accel") + 3]
-        ev, ep = np.zeros(3), np.zeros(3)
-        for i in range(self.n_motor):
-            j = m.actuator_trnid[i, 0]
-            ev[i] = d.qvel[m.jnt_dofadr[j]]
-            ep[i] = d.qpos[m.jnt_qposadr[j]]
-        return np.concatenate([rpy, gyro, acc, ev, wrap_pi(ep), np.zeros(2), self.prev])
-
-    def step(self, action: np.ndarray):
-        a = np.zeros(3)
-        a[:min(3, len(action))] = np.clip(action[:3], -1, 1)
-        self.prev = a
-        if self.n_motor:
-            self.data.ctrl[:self.n_motor] = a[:self.n_motor] * self.cfg.robot.stepper_max_speed_rads
-        for _ in range(self.cfg.robot.frame_skip):
-            mujoco.mj_step(self.model, self.data)
-
-    def get_render_state(self):
-        return {"qpos": self.data.qpos.copy(), "mocap_pos": self.data.mocap_pos.copy(), "time": self.data.time,
-                "model_version": self.model_version}
-
-
-# ============================================================================
-# Form helpers
-# ============================================================================
-def fspin(value, lo, hi, step=0.01, decimals=3, suffix=""):
-    s = QtWidgets.QDoubleSpinBox()
-    s.setRange(lo, hi)
-    s.setDecimals(decimals)
-    s.setSingleStep(step)
-    s.setValue(value)
-    s.setKeyboardTracking(False)
-    s.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-    if suffix:
-        s.setSuffix(" " + suffix)
-    return s
-
-
-def mmspin(value_m, lo_m, hi_m, step_m=0.001, decimals=1):
-    """Length field shown in mm; ``_bind`` stores it back in metres (property si_scale)."""
-    s = fspin(value_m * 1000.0, lo_m * 1000.0, hi_m * 1000.0, step_m * 1000.0, decimals, "mm")
-    s.setProperty("si_scale", 0.001)
-    return s
-
-
-def ispin(value, lo, hi, step=1, suffix=""):
-    s = QtWidgets.QSpinBox()
-    s.setRange(lo, hi)
-    s.setSingleStep(step)
-    s.setValue(value)
-    s.setKeyboardTracking(False)
-    s.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-    if suffix:
-        s.setSuffix(" " + suffix)
-    return s
-
-
-def scroll(widget: QtWidgets.QWidget) -> QtWidgets.QScrollArea:
-    # long combo entries must not make a whole tab wider than its dock (that caused sideways scrolling)
-    for cb in widget.findChildren(QtWidgets.QComboBox):
-        cb.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        cb.setMinimumContentsLength(10)
-    # one label column per tab: the fields of all groups start at the same x
-    labels = []
-    for fl in widget.findChildren(QtWidgets.QFormLayout):
-        fl.setLabelAlignment(Qt.AlignLeft | Qt.AlignVCenter)
-        for r in range(fl.rowCount()):
-            it = fl.itemAt(r, QtWidgets.QFormLayout.LabelRole)
-            if it is not None and isinstance(it.widget(), QtWidgets.QLabel):
-                labels.append(it.widget())
-    if labels:
-        wmax = min(175, max(lb.sizeHint().width() for lb in labels))
-        for lb in labels:
-            lb.setMinimumWidth(wmax)
-    sa = QtWidgets.QScrollArea()
-    sa.setWidgetResizable(True)
-    sa.setWidget(widget)
-    return sa
-
-
-# ============================================================================
-# Main window
-# ============================================================================
-MODEL_INDEX = {"validation_rig": 0, "bb8": 1, "custom": 2, "stepper_bench": 3}
-HELP_DEFAULT = ("<span>Point at or click a field to see what it does here. Search finds a setting in any tab.</span>")
-
-
-class MainWindow(QtWidgets.QMainWindow):
+# The window is split over several modules: widgets (gui_widgets), project files (gui_project), training and
+# the queue (gui_training), exports (gui_export), undo / changed markers (gui_settings_history).
+from gui_widgets import (_alive, MjViewport, GridViewer, TimelineRecorder, TelemetryPanel, TrainingPlots,
+                         DistributionWidget, GenericSim, fspin, mmspin, ispin, scroll, MODEL_INDEX, HELP_DEFAULT,
+                         _config_paths)
+from gui_project import ProjectMixin
+from gui_training import TrainingMixin
+from gui_export import ExportMixin
+from gui_settings_history import SettingsHistoryMixin
+
+
+class MainWindow(ProjectMixin, TrainingMixin, ExportMixin, SettingsHistoryMixin, QtWidgets.QMainWindow):
     def __init__(self, cfg: Optional[AppConfig] = None):
         super().__init__()
         self.cfg = cfg or default_config()
@@ -1048,6 +124,7 @@ class MainWindow(QtWidgets.QMainWindow):
         ensure_initial_policy(self.cfg)    # cold-start ONNX on startup
         self._build_ui()
         self._build_menus()
+        self._update_undo_actions()
         self.viewport.overlay_fn = lambda scn: self.overlays.draw(
             scn, self.viewport.model, self.viewport.data, self.sim if isinstance(self.sim, BB8BalanceEnv) else None)
         self.apply_theme(self.cfg.viewer.theme)
@@ -1124,7 +201,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self.left_dock.setFeatures(QtWidgets.QDockWidget.DockWidgetMovable | QtWidgets.QDockWidget.DockWidgetFloatable)
         self.left_dock.setMinimumWidth(430)
         self.addDockWidget(Qt.LeftDockWidgetArea, self.left_dock)
+        from training_queue import TrainingQueue
+        self.train_queue = TrainingQueue(self.cfg.workspace_dir)
+        self._train_failed = self._train_stopped = False
+        self._undo_stack, self._redo_stack, self._undo_timer, self._undo_base = [], [], None, None
         self._build_config_tabs()
+        self._reset_undo()
 
         # right dock: telemetry, training curves, log
         self.right_dock = QtWidgets.QDockWidget("Telemetry && Training", self)
@@ -1186,6 +268,16 @@ class MainWindow(QtWidgets.QMainWindow):
                 self._model_exports.append(act)
         m.addSeparator()
         m.addAction(A("&Quit", self.close, "Ctrl+Q"))
+        e = mb.addMenu("&Edit")
+        self.act_undo = A("&Undo setting change", self.undo_config, "Ctrl+Z",
+                          "Undo the last change in the settings panel (also tab resets and presets)")
+        self.act_redo = A("&Redo setting change", self.redo_config, "Ctrl+Y")
+        self.act_redo.setShortcuts([QtGui.QKeySequence("Ctrl+Y"), QtGui.QKeySequence("Ctrl+Shift+Z")])
+        e.addAction(self.act_undo)
+        e.addAction(self.act_redo)
+        e.addSeparator()
+        e.addAction(A("Show only &changed settings", self.show_changed_settings, None,
+                      "List every setting that differs from the factory default"))
         v = mb.addMenu("&View")
         for key in ("single", "grid", "headless", "console"):
             v.addAction(self.mode_actions[key])
@@ -1217,8 +309,12 @@ class MainWindow(QtWidgets.QMainWindow):
                       "Guided step-by-step robot setup, Head CoM offset, robustness criteria & training"))
         t.addAction(A("Hardware &bring-up wizard (real robot)…", self.open_bringup_wizard, "Ctrl+B",
                       "Step by step from the first motor test to the first balance on the real robot"))
+        t.addAction(A("Training &queue…", self.open_queue, None,
+                      "Line up several training runs (settings or project files) that train one after another"))
         t.addAction(A("&Sensitivity report…", self.open_sensitivity, None,
                       "Which measured values matter: change one at a time by ±x % and see how the controller copes"))
+        t.addAction(A("Compare robot &log with simulator…", self.open_replay, None,
+                      "Replay a real run's wheel commands in the simulator and see how well the model predicts the tilt"))
         t.addAction(A("Real-world &verification examples…", self.open_verification, None,
                       "Quick real-robot experiments with simulator predictions"))
         t.addAction(A("Robot (Jetson) connection", lambda: self.right_tabs.setCurrentWidget(self._robot_tab)))
@@ -1286,148 +382,6 @@ class MainWindow(QtWidgets.QMainWindow):
         rows = "".join(f"<tr><td><b>{k}</b></td><td>{v}</td></tr>" for k, v in SHORTCUTS)
         self._html_dialog("Keyboard & mouse", f"<h3>Shortcuts</h3><table cellpadding=4>{rows}</table>")
 
-    # ------------------------------------------------- presets / settings
-    def _presets_dir(self) -> str:
-        d = os.path.join(os.path.abspath(self.cfg.workspace_dir), "presets")
-        os.makedirs(d, exist_ok=True)
-        return d
-
-    def _projects_dir(self) -> str:
-        d = os.path.join(os.path.abspath(self.cfg.workspace_dir), "projects")
-        os.makedirs(d, exist_ok=True)
-        return d
-
-    # ---- project file state: what is open, unsaved changes
-    def project_name(self) -> str:
-        return (self.project_meta or {}).get("name") or (
-            os.path.splitext(os.path.basename(self.project_path))[0] if self.project_path else "Untitled project")
-
-    def mark_dirty(self, dirty: bool = True) -> None:
-        if getattr(self, "_loading_project", False):
-            return
-        self.project_dirty = dirty
-        self._update_title()
-
-    def _update_title(self) -> None:
-        base = f"{self.project_name()}{' *' if getattr(self, 'project_dirty', False) else ''}  -  {APP_NAME}"
-        self._title_base = base
-        frac = getattr(self, "_title_frac", None)
-        self.setWindowTitle(base if frac is None else f"{base}  -  Training {100 * frac:.0f} %")
-
-    def maybe_save_changes(self, what: str = "continue") -> bool:
-        """Ask before unsaved project changes are lost. False = the user cancelled."""
-        if not getattr(self, "project_dirty", False):
-            return True
-        if QtGui.QGuiApplication.platformName() == "offscreen":     # tests / headless: nobody to ask
-            return True
-        r = QtWidgets.QMessageBox.question(
-            self, "Unsaved changes", f"Save the changes to “{self.project_name()}” before you {what}?",
-            QtWidgets.QMessageBox.Save | QtWidgets.QMessageBox.Discard | QtWidgets.QMessageBox.Cancel,
-            QtWidgets.QMessageBox.Save)
-        if r == QtWidgets.QMessageBox.Cancel:
-            return False
-        if r == QtWidgets.QMessageBox.Save:
-            return self.save_project()
-        return True
-
-    def save_project(self, *_) -> bool:
-        if not self.project_path:
-            return self.save_project_as()
-        try:
-            save_project(self.project_path, self.cfg, self.project_name(), (self.project_meta or {}).get("notes", ""))
-        except Exception as e:
-            self.error(e, "saving the project")
-            return False
-        self._add_recent(self.project_path)
-        self._save_thumbnail(os.path.dirname(os.path.abspath(self.project_path)),
-                             os.path.basename(self.project_path) + ".png")      # picture for the start window
-        self.mark_dirty(False)
-        self.log(f"Project saved -> {self.project_path}")
-        self.statusBar().showMessage(f"Saved {self.project_path}", 4000)
-        return True
-
-    def save_project_as(self, *_) -> bool:
-        start = self.project_path or os.path.join(self._projects_dir(), "my_robot" + PROJECT_EXT)
-        p, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Save project as", start,
-                                                     f"BB-8 project (*{PROJECT_EXT})")
-        if not p:
-            return False
-        if not p.endswith(PROJECT_EXT):
-            p += PROJECT_EXT
-        self.project_path = p
-        self.project_meta = {**(self.project_meta or {}), "name": os.path.splitext(os.path.basename(p))[0]}
-        return self.save_project()
-
-    def new_config(self, *_):
-        if not self.maybe_save_changes("start a new project"):
-            return
-        self._replace_config(default_config(), "new project (factory defaults)")
-        self.project_path, self.project_meta = None, {}
-        self.resume_path = self.loaded_session_dir = None
-        self.mark_dirty(False)
-
-    def _replace_config(self, cfg: AppConfig, what: str):
-        theme, ws = self.cfg.viewer.theme, self.cfg.workspace_dir
-        self.cfg = cfg
-        self.cfg.viewer.theme, self.cfg.workspace_dir = theme, ws
-        self._rebuild_config_ui()
-        self._refresh_plugins(rebuild=False)
-        self.rebuild_sim()
-        self.log(f"Configuration loaded: {what}")
-
-    def save_preset(self, *_):          # old name, kept for plugins / scripts
-        return self.save_project_as()
-
-    def open_preset(self, path: Optional[str] = None):
-        """Open a project (.bb8proj) or an older configuration preset (.json)."""
-        if isinstance(path, bool):
-            path = None
-        if not self.maybe_save_changes("open another project"):
-            return
-        p = path or QtWidgets.QFileDialog.getOpenFileName(
-            self, "Open project", self._projects_dir(),
-            f"BB-8 project (*{PROJECT_EXT});;Configuration preset (*.json);;All files (*)")[0]
-        if not p:
-            return
-        try:
-            cfg, meta = load_project(p, base=self.cfg)
-        except Exception as e:
-            self.error(e, "opening the project")
-            return
-        self._loading_project = True
-        try:
-            self._replace_config(cfg, os.path.basename(p))
-        finally:
-            self._loading_project = False
-        # an old .json preset becomes a project when it is saved (Save asks for a .bb8proj name)
-        self.project_path = None if meta.get("legacy") else p
-        self.project_meta = meta
-        self.resume_path = self.loaded_session_dir = None
-        self._add_recent(p)
-        self.mark_dirty(False)
-
-    def _recent_projects(self) -> List[str]:
-        v = self.settings.value("recent_projects") or []
-        return [v] if isinstance(v, str) else [x for x in v if x]
-
-    def _add_recent(self, p: str):
-        rec = [x for x in self._recent_projects() if os.path.abspath(x) != os.path.abspath(p)]
-        self.settings.setValue("recent_projects", [p] + rec[:9])
-        self._update_recent_menu()
-
-    def _update_recent_menu(self):
-        self.recent_menu.clear()
-        rec = [x for x in self._recent_projects() if os.path.isfile(x)]
-        for p in rec:
-            self.recent_menu.addAction(self._action(os.path.basename(p), lambda p=p: self.open_preset(p)))
-        self.recent_menu.setEnabled(bool(rec))
-
-    def config_applied_externally(self, msg: str):
-        """Called by dialogs (verification 'apply') after changing self.cfg."""
-        self.mark_dirty()
-        self._rebuild_config_ui()
-        self.rebuild_sim()
-        self.log("Configuration updated: " + msg.replace("\n", "; "))
 
     # ------------------------------------------------------------ plugins
     def _refresh_plugins(self, rebuild: bool = True):
@@ -1470,144 +424,6 @@ class MainWindow(QtWidgets.QMainWindow):
     def open_verification(self):
         VerificationDialog(self).exec()
 
-    # ------------------------------------------------ screenshot / video
-    def screenshot(self):
-        if self.viewport.model is None:
-            return
-        out = os.path.join(os.path.abspath(self.cfg.workspace_dir), "exports", f"screenshot_{timestamp()}.png")
-        try:
-            img = render_offscreen(self.viewport.model, self.viewport.data, self.viewport.cam, 1920, 1080,
-                                   self.viewport.opt, self.viewport.overlay_fn)
-            save_png(img, out)
-            self.log(f"Screenshot -> {out}")
-            self.statusBar().showMessage(f"Screenshot saved: {out}", 6000)
-        except Exception as e:
-            self.error(e, "taking a screenshot")
-
-    def export_video(self):
-        if len(self.recorder) < 5 or self.viewport.model is None:
-            QtWidgets.QMessageBox.information(self, "Video", "Run the simulation first - the video is rendered from "
-                                                             "the recorded timeline (last "
-                                                             f"{self.cfg.viewer.record_seconds:.0f} s).")
-            return
-        p, _ = QtWidgets.QFileDialog.getSaveFileName(
-            self, "Export episode video", os.path.join(os.path.abspath(self.cfg.workspace_dir), "exports",
-                                                       f"bb8_episode_{timestamp()}.mp4"), "MP4 video (*.mp4);;GIF (*.gif)")
-        if not p:
-            return
-        was_running = self.sim_running
-        if was_running:
-            self.toggle_sim()
-        frames = list(self.recorder.frames)
-        dlg = QtWidgets.QProgressDialog("Rendering video…", "Cancel", 0, 100, self)
-        dlg.setWindowModality(Qt.WindowModal)
-        dlg.setMinimumDuration(0)
-
-        def progress(k, n):
-            dlg.setMaximum(n)
-            dlg.setValue(k)
-            QtWidgets.QApplication.processEvents()
-            return not dlg.wasCanceled()
-        try:
-            out = export_timeline_video(self.viewport.model, frames, self.viewport.cam, p, fps=30, size=(1280, 720),
-                                        opt=self.viewport.opt, follow_body=self.viewport.follow_body,
-                                        progress=progress, overlay_flags=self.overlays.flags)
-            self.log(f"Video -> {out}")
-            QtWidgets.QMessageBox.information(self, "Video exported", out)
-        except Exception as e:
-            self.error(e, "exporting the video")
-        finally:
-            dlg.close()
-            if was_running:
-                self.toggle_sim()
-
-    def export_bench_jetson_c(self):
-        """Trained bench network as plain C + the JETGPIO runner (deployment_jetson/bench_jetson)."""
-        import bench_c_export as BX
-        from rl_onnx_cpp_engine import build_cold_start_snapshot
-        bc = self.cfg.copy()
-        bc.model_type = "stepper_bench"
-        pol = os.path.join(task_workspace(bc), "best_policy.onnx")
-        try:
-            if os.path.isfile(pol):
-                snap = BX.load_policy(pol)
-                what = f"your trained network ({pol})"
-            else:
-                if QtWidgets.QMessageBox.question(
-                        self, "No trained bench network",
-                        "No trained bench network yet. Export with an untrained placeholder network? The runner then "
-                        "only makes sense with --controller ramp (the hand-written baseline).") \
-                        != QtWidgets.QMessageBox.Yes:
-                    return
-                snap = build_cold_start_snapshot(bc)
-                what = "an UNTRAINED placeholder network (use --controller ramp)"
-            ec = BX.cfg_for_snapshot(snap, bc)
-            out = QtWidgets.QFileDialog.getExistingDirectory(self, "Output folder",
-                                                             os.path.join(os.path.abspath(self.cfg.workspace_dir),
-                                                                          "exports"))
-            if not out:
-                return
-            d = BX.build_jetson_bench_c(snap, ec, out)
-        except Exception as e:
-            self.error(e, "exporting the bench policy as C")
-            return
-        self.log(f"Bench policy (C) -> {d}")
-        QtWidgets.QMessageBox.information(
-            self, "Exported for the Jetson",
-            f"{d}\n\nContains {what} as bench_policy.c/.h ({ec.bench_rl.task} task, trained for "
-            f"{ec.bench.microsteps} microsteps), bench_policy_runner.c, Makefile and README.md.\n\nOn the Jetson: "
-            f"make, then sudo ./bench_policy_runner --mode test-encoder, sudo ./bench_policy_runner --mode "
-            f"test-motor, and sudo ./bench_policy_runner (see README.md).")
-
-    def export_bench_kit(self):
-        """Everything to train your own PPO on the stepper bench outside the app (see diy_ppo/README.md)."""
-        import bench_rl_env
-        out = QtWidgets.QFileDialog.getExistingDirectory(self, "Kit output folder",
-                                                         os.path.join(os.path.abspath(self.cfg.workspace_dir), "exports"))
-        if not out:
-            return
-        try:
-            z = bench_rl_env.build_diy_kit(self.cfg, out)
-        except Exception as e:
-            self.error(e, "building the bench RL kit")
-            return
-        self.log(f"Bench RL kit -> {z}")
-        QtWidgets.QMessageBox.information(
-            self, "Bench RL kit exported",
-            f"{z}\n\nContains stepper_bench.xml (+ validation_rig.xml, bb8_robot.xml), the bench environment with "
-            f"the stepper step-loss physics, PPO from scratch (ppo_minimal.py), the Stable-Baselines3 version, an "
-            f"XML-only environment and a README. Your current bench settings are included (bench_config.json).")
-
-    def export_jetson_package(self):
-        ws = os.path.abspath(self.cfg.workspace_dir)
-        policy = None
-        for name in ("best_policy", "bc_policy"):
-            if os.path.isfile(os.path.join(ws, name + ".onnx")):
-                policy = os.path.join(ws, name + ".onnx")
-                break
-        out = QtWidgets.QFileDialog.getExistingDirectory(self, "Package output folder", os.path.join(ws, "exports"))
-        if not out:
-            return
-        token = str(self.settings.value("jetson/token", "") or "")
-        if not token:                    # one access key per installation, reused by every package
-            import secrets
-            token = secrets.token_urlsafe(9)
-            self.settings.setValue("jetson/token", token)
-            self.robot_panel.token.setText(token)
-        try:
-            z = build_jetson_package(self.cfg, out, policy, os.path.splitext(policy)[0] + ".json" if policy else None,
-                                     agent_token=token)
-        except Exception as e:
-            self.error(e, "building the Jetson package")
-            return
-        self.log(f"Jetson package -> {z}")
-        QtWidgets.QMessageBox.information(
-            self, "Jetson package exported",
-            f"{z}\n\nContains: generated robot_hw_config.json, "
-            f"{'RL policy ' + os.path.basename(policy) if policy else 'NO RL policy yet (train first)'}, classical "
-            f"controller, Arduino firmware, Python + C++ runners, the robot agent and DEPLOY.md.\n\n"
-            f"On the Jetson: unzip, cd bb8_jetson, python3 jetson_agent.py - then connect in the tab "
-            f"'Robot (Jetson)'. The access key is already filled in.")
 
     def _build_toolbar(self):
         tb = self.addToolBar("Main")
@@ -1689,176 +505,6 @@ class MainWindow(QtWidgets.QMainWindow):
         gl.addWidget(self.theme_btn)
         sb.addPermanentWidget(gov)
 
-    def _build_train_banner(self) -> QtWidgets.QWidget:
-        """Shown above the 3D view while a training run is active (and once when it ends): what it is doing,
-        how far it is, and the buttons to look at it or stop it."""
-        b = QtWidgets.QFrame()
-        b.setObjectName("trainBanner")
-        lay = QtWidgets.QGridLayout(b)
-        lay.setContentsMargins(12, 7, 10, 7)
-        lay.setHorizontalSpacing(12)
-        lay.setVerticalSpacing(4)
-        self.tb_state = QtWidgets.QLabel("Training")
-        self.tb_state.setObjectName("trainState")
-        self.tb_numbers = QtWidgets.QLabel("")
-        self.tb_numbers.setObjectName("trainNumbers")
-        self.tb_numbers.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        self.tb_detail = QtWidgets.QLabel("")
-        self.tb_detail.setObjectName("muted")
-        for lb in (self.tb_numbers, self.tb_detail):     # wrap instead of widening the window
-            lb.setWordWrap(True)
-            lb.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
-        self.tb_bar = QtWidgets.QProgressBar()
-        self.tb_bar.setRange(0, 1000)
-        self.tb_bar.setTextVisible(False)
-        self.tb_bar.setFixedHeight(8)
-        self.tb_show = QtWidgets.QPushButton("Training console")
-        self.tb_show.setToolTip("Live data of every training agent, their random draws and an event feed "
-                                "(no 3D rendering). Training curves: Telemetry & Training dock → Training Progress.")
-        self.tb_show.clicked.connect(self.toggle_console)
-        self.tb_pause = QtWidgets.QPushButton("Pause training")
-        self.tb_pause.clicked.connect(self._banner_pause_resume)
-        self.tb_stop = QtWidgets.QPushButton("Stop training")
-        self.tb_stop.setObjectName("important")
-        self.tb_stop.clicked.connect(self.stop_training)
-        self.tb_close = QtWidgets.QPushButton("Dismiss")
-        self.tb_close.clicked.connect(lambda: b.setVisible(False))
-        lay.addWidget(self.tb_state, 0, 0)
-        lay.addWidget(self.tb_numbers, 0, 1)
-        lay.setColumnStretch(1, 1)
-        for i, w_ in enumerate((self.tb_show, self.tb_pause, self.tb_stop, self.tb_close)):
-            lay.addWidget(w_, 0, 2 + i, 2, 1)
-        lay.addWidget(self.tb_bar, 1, 0, 1, 2)
-        lay.addWidget(self.tb_detail, 2, 0, 1, 6)
-        b.setVisible(False)
-        self.train_banner = b
-        self._tb = {"t0": None, "episodes": 0, "eval": "", "paused": False}
-        return b
-
-    def set_training_highlight(self, on: bool) -> None:
-        """While a model trains, everything that belongs to that run gets the banner's orange outline."""
-        self._training_highlight = on
-        for gb in self.findChildren(QtWidgets.QGroupBox):
-            if gb.property("trainingRole"):
-                gb.setProperty("training", "true" if on else "false")
-                gb.style().unpolish(gb)
-                gb.style().polish(gb)
-        col = QtGui.QColor(THEMES[self.cfg.viewer.theme]["accent"]) if on else QtGui.QColor()
-        for tabs, page in ((self.right_tabs, self.train_plots), (self.cfg_tabs, None)):
-            i = tabs.indexOf(page) if page is not None else next(
-                (k for k in range(tabs.count()) if tabs.tabText(k) == "Training"), -1)
-            if i >= 0:
-                tabs.tabBar().setTabTextColor(i, col)
-        self.grid.setProperty("training", "true" if on else "false")
-        self.grid.setStyleSheet(f"GridViewer {{ border: 2px solid {THEMES[self.cfg.viewer.theme]['accent']}; }}"
-                                if on else "")
-
-    def _banner_start(self, what: str):
-        self._tb = {"t0": time.time(), "episodes": 0, "eval": "", "paused": False, "what": what}
-        self.train_banner.setProperty("paused", "false")
-        self.tb_state.setText("Training")
-        self.tb_numbers.setText("starting the training worker…")
-        self.tb_detail.setText(what)
-        self.tb_bar.setValue(0)
-        self.tb_pause.setText("Pause training")
-        for w_ in (self.tb_pause, self.tb_stop):
-            w_.setVisible(True)
-        self.tb_close.setVisible(False)
-        self.train_banner.setVisible(True)
-        self._set_title_progress(0.0)
-        self.set_training_highlight(True)
-
-    def _banner_status(self, m: dict):
-        if not self._tb.get("t0"):
-            return
-        state = str(m.get("state", ""))
-        ts = int(m.get("timesteps", 0))
-        total = int(m.get("total") or getattr(self, "_train_total", 0) or 0)
-        paused = state == "paused"
-        if paused != self._tb["paused"]:
-            self._tb["paused"] = paused
-            self.train_banner.setProperty("paused", "true" if paused else "false")
-            self.train_banner.style().unpolish(self.train_banner)
-            self.train_banner.style().polish(self.train_banner)
-            self.tb_pause.setText("Resume training" if paused else "Pause training")
-        if state.startswith("warm-start"):
-            self.tb_state.setText("Warm start")
-            self.tb_numbers.setText(state.split(":", 1)[-1].strip().capitalize() + "  (copies the classical "
-                                    "controller before reinforcement learning starts)")
-            self.tb_bar.setRange(0, 0)                       # busy indicator: no step count yet
-            return
-        self.tb_bar.setRange(0, 1000)
-        frac = ts / total if total else 0.0
-        self.tb_bar.setValue(int(1000 * min(1.0, frac)))
-        self.tb_state.setText("Paused" if paused else ("Stopping" if state == "stopped" else "Training"))
-        parts = [f"{ts:,} / {total:,} steps ({100 * frac:.0f} %)" if total else f"{ts:,} steps"]
-        hist = self._tb.setdefault("rate_hist", collections.deque())   # (time, steps) over the last minute
-        now = time.time()
-        if not paused and ts > 0:
-            hist.append((now, ts))
-        while hist and now - hist[0][0] > 60.0:
-            hist.popleft()
-        rate = (hist[-1][1] - hist[0][1]) / (hist[-1][0] - hist[0][0]) if len(hist) > 1 and \
-            hist[-1][0] - hist[0][0] > 3.0 else 0.0
-        if rate > 1:
-            parts.append(f"{rate:,.0f} steps/s")
-            if total:
-                rem = max(0.0, (total - ts) / rate)
-                if rem >= 3600:
-                    parts.append(f"about {int(rem // 3600)} h {int(round(rem % 3600 / 300.0) * 5):02d} min left")
-                elif rem >= 120:
-                    parts.append(f"about {int(round(rem / 60.0))} min left")
-                else:
-                    parts.append("less than 2 min left")
-        elif not paused:
-            parts.append("measuring speed…")
-        el = time.time() - self._tb["t0"]
-        parts.append(f"running {int(el // 3600)}:{int(el % 3600 // 60):02d}:{int(el % 60):02d}")
-        self.tb_numbers.setText("    ".join(parts))
-        self._set_title_progress(frac)
-
-    def _banner_detail(self):
-        bits = [self._tb.get("what", "")]
-        if self._tb["episodes"]:
-            bits.append(f"{self._tb['episodes']:,} episodes")
-        if getattr(self, "_difficulty", None) is not None:
-            bits.append(f"difficulty {self._difficulty:.2f}")
-        if self._tb.get("eval"):
-            bits.append(self._tb["eval"])
-        self.tb_detail.setText("    ".join(b for b in bits if b))
-
-    def _banner_finished(self, title: str = "Training finished", note: Optional[str] = None):
-        if not self._tb.get("t0"):
-            return
-        self.set_training_highlight(False)
-        el = time.time() - self._tb["t0"]
-        self._tb["t0"] = None
-        self.tb_bar.setRange(0, 1000)
-        self.tb_state.setText(title)
-        self.tb_numbers.setText(note or (f"after {int(el // 60)} min {int(el % 60):02d} s. The best policy is in the "
-                                         "workspace (Interactive policy → Best policy shows it in the 3D view)."))
-        for w_ in (self.tb_pause, self.tb_stop):
-            w_.setVisible(False)
-        self.tb_close.setVisible(True)
-        self._set_title_progress(None)
-
-    def toggle_console(self, *_):
-        """Banner button: switch to the training console and back to the previous view."""
-        if self.cfg.viewer.mode != "console":
-            self._mode_before_console = self.cfg.viewer.mode
-            self.set_mode("console")
-        else:
-            self.set_mode(getattr(self, "_mode_before_console", None) or "single")
-
-    def _banner_pause_resume(self):
-        if self._tb.get("paused"):
-            self.resume_training()
-        else:
-            self.pause_training()
-
-    def _set_title_progress(self, frac: Optional[float]):
-        self._title_frac = frac
-        self._update_title()
 
     def _build_viewport_bar(self) -> QtWidgets.QWidget:
         """Compact quick-access bar above the 3D viewport: camera presets, overlay pills, status badges."""
@@ -1978,6 +624,10 @@ class MainWindow(QtWidgets.QMainWindow):
 
     # ---------------------------------------------------- configuration tabs
     def _build_config_tabs(self):
+        self._bound = []                    # (obj, attr, widget) of every bound field, for the changed markers
+        self._undo_buttons, self._changed_lbls = [], []
+        self._obj_paths = _config_paths(self.cfg)
+        self._defaults = default_config()
         container = QtWidgets.QWidget()
         clay = QtWidgets.QVBoxLayout(container)
         clay.setContentsMargins(4, 4, 4, 4)
@@ -2023,6 +673,7 @@ class MainWindow(QtWidgets.QMainWindow):
             QtWidgets.QApplication.instance().installEventFilter(self)
             self._help_filter = True
         self.left_dock.setWidget(container)
+        self._refresh_changed_markers()
 
     def _filter_config_params(self, text: str) -> None:
         q = text.strip().lower()
@@ -2061,6 +712,19 @@ class MainWindow(QtWidgets.QMainWindow):
         lay.setSpacing(2)
         bar = QtWidgets.QHBoxLayout()
         bar.setContentsMargins(6, 4, 6, 0)
+        for txt, tip, fn, key in (("↶ Undo", "Undo the last setting change (Ctrl+Z)", self.undo_config, "undo"),
+                                  ("↷ Redo", "Redo (Ctrl+Y)", self.redo_config, "redo")):
+            ub = QtWidgets.QPushButton(txt)
+            ub.setToolTip(tip)
+            ub.clicked.connect(fn)
+            ub.setEnabled(bool(self._undo_stack if key == "undo" else self._redo_stack))
+            self._undo_buttons.append((key, ub))
+            bar.addWidget(ub)
+        self._changed_lbls.append(QtWidgets.QLabel(""))
+        self._changed_lbls[-1].setObjectName("muted")
+        self._changed_lbls[-1].setToolTip("Settings that differ from the factory default are marked like this "
+                                          "label. Edit → Show only changed settings lists them all.")
+        bar.addWidget(self._changed_lbls[-1])
         bar.addStretch(1)
         b = QtWidgets.QPushButton("Reset this tab")
         b.setToolTip("Restore factory defaults for: " + ", ".join(sections))
@@ -2122,6 +786,8 @@ class MainWindow(QtWidgets.QMainWindow):
         def setter(v):
             setattr(obj, attr, v * scale if scale else v)
             self.config_changed(kind)
+            self._update_changed_marker(obj, attr, widget)
+        self._bound.append((obj, attr, widget))
         tip = tooltip_for(obj, attr)
         if tip:
             widget.setToolTip(tip)
@@ -2140,6 +806,8 @@ class MainWindow(QtWidgets.QMainWindow):
         lbl = QtWidgets.QLabel(label)
         lbl.setToolTip(help_text)
         form.addRow(lbl, w)
+        self._bound.append((dp, None, w))
+        w.changed.connect(lambda: self._update_changed_marker(dp, None, w))
         return w
 
     def _robustness_schedule_group(self) -> QtWidgets.QGroupBox:
@@ -2631,20 +1299,26 @@ class MainWindow(QtWidgets.QMainWindow):
         self.btn_stop.setObjectName("important")
         self.btn_save = QtWidgets.QPushButton("Save session…")
         self.btn_load = QtWidgets.QPushButton("Open session…")
+        self.btn_enqueue = QtWidgets.QPushButton("+ Add to queue")
+        self.btn_enqueue.setToolTip("Queue a training run with the settings as they are now; queued runs train one "
+                                    "after another (e.g. overnight)")
+        self.btn_queue = QtWidgets.QPushButton("Queue…")
         for i, (b, fn) in enumerate(((self.btn_start, self.start_training), (self.btn_stop, self.stop_training),
-                                     (self.btn_save, self.save_session_dialog), (self.btn_load, self.load_session_dialog))):
+                                     (self.btn_save, self.save_session_dialog), (self.btn_load, self.load_session_dialog),
+                                     (self.btn_enqueue, self.add_to_queue), (self.btn_queue, self.open_queue))):
             b.clicked.connect(fn)
             gl.addWidget(b, i // 2, i % 2)
+        self._update_queue_button()
         self.progress = QtWidgets.QProgressBar()
         self.progress.setFormat("%v / %m steps")
         tot = getattr(self, "_train_total", 0)             # survives rebuilding this tab during a run
         if tot:
             self.progress.setRange(0, tot)
             self.progress.setValue(min(getattr(self, "_train_ts", 0), tot))
-        gl.addWidget(self.progress, 2, 0, 1, 2)
+        gl.addWidget(self.progress, 3, 0, 1, 2)
         self.train_lbl = QtWidgets.QLabel(getattr(self, "_train_lbl_text", "Idle"))
         self.train_lbl.setObjectName("muted")
-        gl.addWidget(self.train_lbl, 3, 0, 1, 2)
+        gl.addWidget(self.train_lbl, 4, 0, 1, 2)
         v.addWidget(g)
         g = QtWidgets.QGroupBox("Interactive policy")
         f = QtWidgets.QFormLayout(g)
@@ -2798,6 +1472,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def config_changed(self, kind: str):
         self.mark_dirty()
+        self._schedule_undo()
         if kind == "rebuild":
             self._rebuild_timer.start()
         elif isinstance(self.sim, BB8BalanceEnv):
@@ -3461,450 +2136,6 @@ class MainWindow(QtWidgets.QMainWindow):
         except Exception as e:
             self.error(e, "loading the policy")
 
-    # ------------------------------------------------------------- training
-    def start_training(self):
-        if self.trainer.running:
-            return
-        bench = is_bench_task(self.cfg)
-        if self.cfg.model_type not in ("bb8", "stepper_bench"):
-            QtWidgets.QMessageBox.information(
-                self, "Training", "Training works with the 'Parametric BB-8 Ballbot' (balancing) and the "
-                                  "'Stepper Bench' (motor control) models. Switch the model selector to one of them.")
-            return
-        snap_path = os.path.join(task_workspace(self.cfg), "initial_policy.json")
-        need_new = True
-        if os.path.isfile(snap_path):
-            s = PolicySnapshot.load_json(snap_path)
-            from rl_onnx_cpp_engine import _io_spec
-            names, _sc, acts = _io_spec(self.cfg)
-            need_new = (s.layer_sizes()[1:-1] != list(self.cfg.network.hidden_layers) or
-                        s.obs_names != names or s.n_act != len(acts))
-        if need_new:
-            ensure_initial_policy(self.cfg, force=True)
-            self.log("Generated new initial_policy.onnx for the current architecture")
-        self.train_plots.clear()
-        self.train_plots.set_task(self.cfg.bench_rl.task if bench else "")
-        if bench:
-            self.log(f"Training the STEPPER BENCH ({self.cfg.bench_rl.task} task) - results in "
-                     f"{task_workspace(self.cfg)}")
-        self.console.reset(fall_deg=self.cfg.episode.fall_tilt_deg)
-        self.trainer.start(self.cfg, resume_path=self.resume_path, session_dir=self.loaded_session_dir)
-        self.trainer.send(cmd="set_console", on=self.cfg.viewer.mode == "console")
-        self._save_thumbnail(self.trainer.session_dir)
-        self._write_session_meta(self.trainer.session_dir)
-        self.trainer.send(cmd="set_visual", on=self.cfg.viewer.mode == "grid", count=self.grid_count.value())
-        if self.cfg.viewer.mode == "grid":
-            self._release_local_grid()
-            self.stack.setCurrentWidget(self.grid)
-            self.grid.set_count(self.grid_count.value())
-        self.progress.setRange(0, self.cfg.training.total_timesteps)
-        self._train_total, self._train_ts = int(self.cfg.training.total_timesteps), 0
-        self.log(f"Training started ({self.cfg.training.algorithm}, {self.cfg.training.n_envs} envs, "
-                 f"{len(allowed_cores(self.cfg.resources.cpu_percent))} cores)"
-                 + (f", resuming {self.resume_path}" if self.resume_path else ""))
-        self.resume_path = None
-        self._update_train_buttons()
-        self._banner_start(f"{self.cfg.training.algorithm}, {self.cfg.training.n_envs} parallel environments"
-                           + (", stepper bench" if bench else "")
-                           + (f", parameter uncertainty ±{self.cfg.uncertainty.percent:g} %"
-                              if self.cfg.uncertainty.percent > 0 else ""))
-        self.right_tabs.setCurrentWidget(self.train_plots)
-
-    def pause_training(self):
-        self.trainer.pause()
-        self.train_lbl.setText("Pausing (checkpoint)…")
-
-    def resume_training(self):
-        self.trainer.resume()
-
-    def stop_training(self):
-        self.trainer.stop()
-        self.train_lbl.setText("Stopping (saving final checkpoint)…")
-
-    def _update_train_buttons(self):
-        run = self.trainer.running
-        self.btn_start.setEnabled(not run)
-        self.btn_stop.setEnabled(run)
-
-    def _request_worker(self, cmd: str, ack_types, callback: Callable[[bool], None], timeout_s: float = 20.0):
-        """Send a command to the training worker and call ``callback(acked)`` once it confirms
-        (non-blocking replacement for sleep-and-hope)."""
-        self._req_id = getattr(self, "_req_id", 0) + 1
-        rid = self._req_id
-        if not hasattr(self, "_pending"):
-            self._pending = {}
-        self._pending[rid] = (tuple(ack_types), callback)
-        self.trainer.send(cmd=cmd, req=rid)
-        self.statusBar().showMessage(f"Waiting for the training worker ({cmd})…")
-
-        def timeout():
-            item = self._pending.pop(rid, None)
-            if item:
-                item[1](False)
-        QTimer.singleShot(int(timeout_s * 1000), timeout)
-
-    def _poll_trainer(self):
-        if self.trainer.msg_q is None:
-            return
-        latest_frames = None
-        for m in self.trainer.poll():
-            t = m.get("type")
-            if t != "frames":
-                self.console.on_message(m)
-            rid = m.get("req")
-            if rid is not None and rid in getattr(self, "_pending", {}) and t in self._pending[rid][0]:
-                _, cb = self._pending.pop(rid)
-                QTimer.singleShot(0, lambda cb=cb: cb(True))
-                self.statusBar().clearMessage()
-            if t == "frames":
-                latest_frames = m if latest_frames is None else {**m, "xml": {**latest_frames["xml"], **m["xml"]}}
-            elif t == "episode":
-                self.train_plots.add(m)
-                self._tb["episodes"] = self._tb.get("episodes", 0) + 1
-                if self._tb["episodes"] % 10 == 1:
-                    self._banner_detail()
-            elif t == "status":
-                if "timesteps" in m:
-                    self._train_ts = int(m["timesteps"])
-                    self.progress.setValue(min(m["timesteps"], self.progress.maximum()))
-                fps = f"  {m['fps']:.0f} steps/s" if "fps" in m else ""
-                diff = f"  difficulty {self._difficulty:.2f}" if getattr(self, "_difficulty", None) is not None else ""
-                self._train_lbl_text = f"{m.get('state', '')}  {m.get('timesteps', 0):,} steps{fps}{diff}"
-                self.train_lbl.setText(self._train_lbl_text)
-                self._banner_status(m)
-            elif t == "curriculum":
-                self._difficulty = m["difficulty"]
-                self.train_plots.add_marker(m.get("timesteps", 0), m["difficulty"])
-                if m.get("levels"):
-                    self.train_plots.add_levels(m.get("timesteps", 0), m["levels"])
-            elif t == "uncertainty":
-                self.train_plots.add_marker(m.get("timesteps", 0), None, f"±{m['percent']:g}%")
-                self.train_plots.add_uncertainty(m.get("timesteps", 0), m["percent"] if m.get("active", True) else 0.0)
-            elif t == "warm_start":
-                self.log(f"Warm start done in {m['seconds']:.0f}s: cloned policy survives "
-                         f"{m['mean_survival_s']:.1f}/{m['max_episode_s']:.0f}s "
-                         f"(falls {m['falls']}/{m['episodes']}) - RL fine-tuning starts now")
-            elif t == "eval" and "error_unit" in m:
-                self.log(f"Evaluation @ {m['timesteps']:,} (difficulty {m['difficulty']:.2f}): stalls "
-                         f"{m['falls']}/{m['episodes']}, tracking error {m['rms_error']:.1f} {m['error_unit']} rms, "
-                         f"score {m['score']:.1f}{'  ★ new best' if m['improved'] else ''}")
-            elif t == "eval":
-                self._tb["eval"] = (f"last evaluation: survives {m['mean_survival_s']:.1f} of "
-                                    f"{m['max_episode_s']:.0f} s, falls {m['falls']}/{m['episodes']}"
-                                    + ("  (new best)" if m['improved'] else ""))
-                self._banner_detail()
-                worst = (f" (exact robot {m['score_nominal']:.1f}, shifted robots {m['score_perturbed']:.1f}: "
-                         f"the worse one counts)" if "score_perturbed" in m else "")
-                self.log(f"Evaluation @ {m['timesteps']:,} (difficulty {m['difficulty']:.2f}): survival "
-                         f"{m['mean_survival_s']:.1f}/{m['max_episode_s']:.0f}s, falls {m['falls']}/{m['episodes']}, "
-                         f"drift {m['mean_drift_m']:.2f} m, score {m['score']:.1f}{worst}"
-                         f"{'  ★ new best' if m['improved'] else ''}")
-            elif t == "best":
-                self.refresh_model_state()
-                self.log(f"★ New best policy (eval score {m['mean_return']:.1f} @ {m['timesteps']:,}) -> {m['path']}")
-                if self.policy_source == "best":
-                    self.set_policy("best")
-            elif t == "checkpoint":
-                self.log(f"Checkpoint [{m['tag']}] {m['path']}")
-            elif t == "log":
-                self.log(m["text"])
-            elif t == "resources":
-                self._worker_res = m
-            elif t == "error":
-                self._banner_finished("Training stopped with an error", "See the Log tab; the last checkpoint is "
-                                                                        "kept in the session folder.")
-                self.error(m["trace"], "training")
-            elif t == "finished":
-                self.log("Training worker finished")
-                self._banner_finished()
-                QTimer.singleShot(500, self._trainer_finished)
-        if latest_frames and self.cfg.viewer.mode == "grid":
-            for i, st in enumerate(latest_frames["states"]):
-                self.grid.update_slot(i, st, xml=latest_frames["xml"].get(i))
-        self._update_train_buttons()
-
-    def _trainer_finished(self):
-        if self.trainer.proc is not None and not self.trainer.proc.is_alive():
-            self.trainer.proc.join(timeout=1)
-        if not self.trainer.running:
-            self._banner_finished()
-        self.refresh_model_state()
-        self._update_train_buttons()
-        if self.cfg.viewer.mode == "grid":
-            self.set_mode("grid")             # back to the "nothing is training" page
-
-    def save_session_dialog(self):
-        ws = os.path.abspath(self.cfg.workspace_dir)
-        d = QtWidgets.QFileDialog.getExistingDirectory(self, "Save session into folder",
-                                                       os.path.join(ws, "sessions"))
-        if not d:
-            return
-        target = os.path.join(d, f"session_{timestamp()}") if os.path.basename(d) == "sessions" else d
-        if self.trainer.running:
-            # wait (without freezing the UI) until the worker confirms the checkpoint was written
-            self._request_worker("save", ("checkpoint",), lambda ok: self._finish_save_session(target, ok))
-            return
-        self._finish_save_session(target, True)
-
-    def _finish_save_session(self, target: str, acked: bool):
-        if not acked:
-            self.log("Worker did not confirm the checkpoint in time (warm start running?) - saving the last one")
-        extra = {}
-        src = self.trainer.session_dir
-        if src and os.path.isdir(src) and os.path.abspath(src) != os.path.abspath(target):
-            os.makedirs(target, exist_ok=True)
-            for f in ("latest_model.zip", "best_model.zip", "training_progress.csv"):
-                if os.path.isfile(os.path.join(src, f)):
-                    shutil.copy2(os.path.join(src, f), os.path.join(target, f))
-            extra["source_session"] = src
-        save_session(self.cfg, target, extra)
-        os.makedirs(target, exist_ok=True)
-        self._write_session_meta(target)
-        self._save_thumbnail(target)
-        self.recorder.to_csv(os.path.join(target, "interactive_telemetry.csv"))
-        self.log(f"Session saved -> {target}")
-
-    def load_session_dialog(self):
-        d = QtWidgets.QFileDialog.getExistingDirectory(self, "Load session folder",
-                                                       os.path.join(os.path.abspath(self.cfg.workspace_dir), "sessions"))
-        if d:
-            self.load_session_dir(d)
-
-    def load_session_dir(self, d: str) -> bool:
-        """Load a saved training session: its configuration, and 'Start' continues from its last model."""
-        if self.trainer.running:
-            QtWidgets.QMessageBox.information(self, "Training is running",
-                                              "Stop the running training before opening another session.")
-            return False
-        try:
-            cfg, model = load_session(d)
-        except Exception as e:
-            self.error(e, "loading the session")
-            return False
-        theme, ws = self.cfg.viewer.theme, self.cfg.workspace_dir
-        self.cfg = cfg
-        self.cfg.viewer.theme, self.cfg.workspace_dir = theme, ws
-        self.resume_path = model
-        self.loaded_session_dir = d
-        self._loading_project = True
-        self._rebuild_config_ui()
-        self.model_combo.setCurrentIndex(MODEL_INDEX.get(self.cfg.model_type, 1))
-        self.rebuild_sim()
-        self._loading_project = False
-        self.log(f"Session loaded from {d}" + (f"; 'Start' resumes from {model}" if model else ""))
-        self.project_path = None              # a session is opened like an unsaved project; Save makes it one
-        self.project_meta = {"name": os.path.basename(d.rstrip('/\\'))}
-        self.mark_dirty(False)
-        return True
-
-    # --------------------------------------------------------------- start window
-    def show_start_window(self, *_):
-        """The start window (also File -> Start window): new model, or a saved session from the browser."""
-        dlg = StartWindow(self, self.cfg.workspace_dir, self.settings, APP_NAME, APP_VERSION,
-                          dark=self.cfg.viewer.theme == "dark")
-        self._start_dlg = dlg
-        if dlg.exec() == QtWidgets.QDialog.Accepted:
-            self.apply_start_choice(*dlg.choice)
-        return dlg.choice
-
-    def apply_start_choice(self, action: Optional[str], path: Optional[str] = None):
-        if action == "new":
-            self._loading_project = True
-            try:
-                self._replace_config(default_config(), "new BB-8 model")
-            finally:
-                self._loading_project = False
-            self.model_combo.setCurrentIndex(MODEL_INDEX["bb8"])
-            self.resume_path = self.loaded_session_dir = None
-            self.project_path, self.project_meta = None, {}
-            self.mark_dirty(False)
-        elif action == "project" and path:
-            self.open_preset(path)
-        elif action == "bench":
-            self.model_combo.setCurrentIndex(MODEL_INDEX["stepper_bench"])
-            self._model_changed(MODEL_INDEX["stepper_bench"])
-        elif action == "wizard":
-            self.open_setup_wizard()
-        elif action == "wizard_session" and path:
-            self.open_setup_wizard(session_path=path)
-        elif action == "preset" and path:
-            self.open_preset(path)
-        elif action == "open_preset_dialog":
-            self.open_preset()
-        elif action == "open_folder_dialog":
-            self.load_session_dialog()
-        elif action in ("session", "resume") and path:
-            if self.load_session_dir(path) and action == "resume":
-                self.start_training()
-
-    def _write_session_meta(self, folder: Optional[str], extra: Optional[dict] = None) -> None:
-        """session.json: which project a training run belongs to (shown in the start window)."""
-        if not folder:
-            return
-        try:
-            os.makedirs(folder, exist_ok=True)
-            p = os.path.join(folder, "session.json")
-            meta = json.load(open(p)) if os.path.isfile(p) else {}
-            meta.update({"schema_version": 1, "project": self.project_path, "project_name": self.project_name(),
-                         **(extra or {})})
-            meta.setdefault("started", timestamp())
-            with open(p, "w") as f:
-                json.dump(meta, f, indent=2)
-        except (OSError, ValueError):
-            pass
-
-    def _save_thumbnail(self, folder: Optional[str], filename: str = THUMB_FILE) -> None:
-        """Picture of the current model for the start window's session browser."""
-        if not folder or self.viewport.model is None:
-            return
-        try:
-            os.makedirs(folder, exist_ok=True)
-            img = render_offscreen(self.viewport.model, self.viewport.data, self.viewport.cam, 352, 220,
-                                   self.viewport.opt)
-            save_png(img, os.path.join(folder, filename))
-        except Exception:          # a missing picture must never break training or saving
-            pass
-
-    # --------------------------------------------------------------- export
-    def _best_or_initial(self) -> Optional[str]:
-        ws = os.path.abspath(self.cfg.workspace_dir)
-        p = os.path.join(ws, "best_policy.onnx")
-        if os.path.isfile(p):
-            return p
-        QtWidgets.QMessageBox.information(
-            self, "No trained model yet",
-            "There is nothing to export yet: no model has been trained in this workspace.\n\n"
-            "Train one first: Training tab → Start training (or the training setup wizard). The best model is "
-            "saved automatically while training runs.")
-        return None
-
-    def export_best_onnx(self):
-        if self.trainer.running:
-            self._request_worker("export_best", ("best",), lambda ok: self._finish_export_best(ok))
-            return
-        self._finish_export_best(True)
-
-    def _finish_export_best(self, acked: bool):
-        if not acked:
-            self.log("Worker did not confirm a fresh export in time - exporting the last best_policy.onnx")
-        src = self._best_or_initial()
-        if not src:
-            return
-        dst, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Export best policy", f"bb8_policy_{timestamp()}.onnx",
-                                                       "ONNX (*.onnx)")
-        if dst:
-            shutil.copy2(src, dst)
-            js = os.path.splitext(src)[0] + ".json"
-            if os.path.isfile(js):
-                shutil.copy2(js, os.path.splitext(dst)[0] + ".json")
-            self.log(f"Exported {src} -> {dst}")
-
-    def _current_snapshot(self) -> Optional[PolicySnapshot]:
-        src = self._best_or_initial()
-        if not src:
-            return None
-        js = os.path.splitext(src)[0] + ".json"
-        return PolicySnapshot.load_json(js) if os.path.isfile(js) else load_onnx_snapshot(src)
-
-    def export_cpp(self, folder: Optional[str] = None, guide: Optional[bool] = None, show: Optional[bool] = None):
-        """C++ export. Without arguments a small dialog asks for the folder and whether to add the guide."""
-        if isinstance(folder, bool):        # called from a button / menu: Qt passes `checked` as first argument
-            folder = None
-        snap = self._current_snapshot()
-        if snap is None:
-            return None
-        if folder is None:
-            dlg = ExportCppDialog(self, os.path.join(os.path.abspath(self.cfg.workspace_dir), "exports"), self.settings)
-            if dlg.exec() != QtWidgets.QDialog.Accepted:
-                return None
-            folder, g, sh = dlg.result_values()
-            guide = g if guide is None else guide
-            show = sh if show is None else show
-        if not folder:
-            return None
-        files = generate_cpp(snap, folder)
-        self.log(f"C++ policy written: {files['cpp']} , {files['h']}")
-        if guide:
-            files.update(write_cpp_guide(snap, folder, self.cfg))
-            self.log(f"Implementation guide written: {files['guide']} (+ example_main.cpp, io_diagram.svg)")
-            if show:
-                self.show_cpp_guide(snap, folder)
-        return files
-
-    def open_sensitivity(self, *_):
-        dlg = SensitivityDialog(self)
-        dlg.show()
-        self._sens_dlg = dlg
-        return dlg
-
-    def show_cpp_guide(self, snap=None, folder: Optional[str] = None):
-        """Help -> Using the C++ policy: the guide for the current best policy (nothing is written)."""
-        if isinstance(snap, bool):          # menu action passes `checked`
-            snap = None
-        note = None
-        if snap is None:                    # preview: best policy if there is one, else the interface only
-            ws = os.path.abspath(self.cfg.workspace_dir)
-            src = os.path.join(ws, "best_policy.onnx")
-            if not os.path.isfile(src):
-                src = ensure_initial_policy(self.cfg)
-                note = ("No model has been trained yet. This shows the interface (inputs, outputs, timing) that "
-                        "every exported policy of this configuration has; train a model to export one.")
-            js = os.path.splitext(src)[0] + ".json"
-            snap = PolicySnapshot.load_json(js) if os.path.isfile(js) else load_onnx_snapshot(src)
-        if snap is None:
-            return None
-        dlg = CppGuideDialog(self, snap, self.cfg, folder, note=note)
-        dlg.show()
-        self._cpp_guide_dlg = dlg          # keep a reference (non-modal)
-        return dlg
-
-    def export_csv(self):
-        dst, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Export telemetry", f"bb8_telemetry_{timestamp()}.csv",
-                                                       "CSV (*.csv)")
-        if not dst:
-            return
-        self.recorder.to_csv(dst)
-        tp = os.path.splitext(dst)[0] + "_training_curves.csv"
-        self.train_plots.to_csv(tp)
-        src = os.path.join(self.trainer.session_dir or "", "training_progress.csv")
-        if self.trainer.session_dir and os.path.isfile(src):
-            shutil.copy2(src, os.path.splitext(dst)[0] + "_training_progress.csv")
-        self.log(f"Telemetry exported -> {dst} (+ training curves)")
-
-    def export_bundle(self):
-        snap = self._current_snapshot()
-        if snap is None:
-            return
-        out = QtWidgets.QFileDialog.getExistingDirectory(self, "Bundle output folder",
-                                                         os.path.join(os.path.abspath(self.cfg.workspace_dir), "exports"))
-        if not out:
-            return
-        tmp = tempfile.mkdtemp(prefix="bb8_bundle_")
-        onnx_p = export_onnx(snap, os.path.join(tmp, "bb8_policy.onnx"))
-        cpp = generate_cpp(snap, tmp)
-        cpp.update(write_cpp_guide(snap, tmp, self.cfg))
-        tel = self.recorder.to_csv(os.path.join(tmp, "telemetry.csv"))
-        curves = os.path.join(tmp, "training_curves.csv")
-        self.train_plots.to_csv(curves)
-        xml_p = os.path.join(tmp, "bb8_model.xml")
-        with open(xml_p, "w") as f:
-            f.write(getattr(self.sim, "xml", ""))
-        prog = os.path.join(self.trainer.session_dir or "", "training_progress.csv")
-        files = {"policy/bb8_policy.onnx": onnx_p, "policy/bb8_policy.json": snap.save_json(os.path.join(tmp, "p.json")),
-                 "cpp/bb8_policy_inference.cpp": cpp["cpp"], "cpp/bb8_policy_inference.h": cpp["h"],
-                 "cpp/IMPLEMENTATION_GUIDE.md": cpp.get("guide"), "cpp/example_main.cpp": cpp.get("example"),
-                 "cpp/io_diagram.svg": cpp.get("diagram"),
-                 "telemetry/telemetry.csv": tel, "telemetry/training_curves.csv": curves,
-                 "telemetry/training_progress.csv": prog if os.path.isfile(prog) else None,
-                 "model/bb8_model.xml": xml_p}
-        z = create_experiment_bundle(out, self.cfg, files, {"README.txt": (
-            "BB-8 experiment bundle.\npolicy/: ONNX + JSON snapshot (load with onnxruntime on Jetson)\n"
-            "cpp/: zero-dependency inference (compile with deployment_jetson/CMakeLists.txt)\n"
-            "model/: exact MuJoCo MJCF used\ntelemetry/: time series + training curves\n"
-            "config_snapshot.json: every randomisation & hyper-parameter\n")})
-        shutil.rmtree(tmp, ignore_errors=True)
-        self.log(f"Experiment bundle -> {z}")
-        QtWidgets.QMessageBox.information(self, "Bundle exported", z)
 
     # ---------------------------------------------------- resources / ESC
     def _cpu_changed(self, txt):
@@ -3946,6 +2177,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.timer.stop()
         self.sim_running = False
         self._close_bench_link()
+        self.pause_queue("emergency stop")
+        cur = self.train_queue.current()
+        if cur is not None:
+            self.train_queue.mark(cur, "stopped")
         self.trainer.kill()
         self._banner_finished("Training killed", "Reset & Kill Workers stopped it. The last saved checkpoint is kept.")
         self._release_local_grid()
@@ -3975,19 +2210,6 @@ class MainWindow(QtWidgets.QMainWindow):
         self._last_tick = time.perf_counter()
         self.timer.start()
 
-    def _rebuild_config_ui(self):
-        idx = self.cfg_tabs.currentIndex()
-        old = self.left_dock.widget()
-        self._build_config_tabs()
-        if old is not None:
-            old.deleteLater()
-        self.cfg_tabs.setCurrentIndex(idx)
-        if getattr(self, "_training_highlight", False):
-            self.set_training_highlight(True)
-        self.model_combo.setCurrentIndex(MODEL_INDEX.get(self.cfg.model_type, 1))
-        self.cpu_combo.setCurrentText(f"{self.cfg.resources.cpu_percent}%")
-        self.ram_spin.setValue(self.cfg.resources.ram_ceiling_percent)
-        self.grid_count.setValue(self.cfg.viewer.grid_count)
 
     # ---------------------------------------------------------------- misc
     def apply_theme(self, theme: str):

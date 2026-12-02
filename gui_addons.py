@@ -886,6 +886,198 @@ class _SensitivityWorker(QtCore.QThread):
             self.failed.emit(f"{type(e).__name__}: {e}")
 
 
+class _FnWorker(QtCore.QThread):
+    """Runs fn(progress) in the background; progress(done, total, label) returns False to cancel."""
+    progressed = QtCore.Signal(int, int, str)
+    finished_ok = QtCore.Signal(object)
+    failed = QtCore.Signal(str)
+
+    def __init__(self, fn):
+        super().__init__()
+        self.fn = fn
+        self.cancel = False
+
+    def run(self):
+        try:
+            self.finished_ok.emit(self.fn(lambda d, t, l: (self.progressed.emit(d, t, l), not self.cancel)[1]))
+        except Exception as e:                       # noqa: BLE001 - shown in the dialog
+            self.failed.emit(f"{type(e).__name__}: {e}")
+
+
+class ReplayDialog(QtWidgets.QDialog):
+    """Tools -> Compare robot log with simulator: replay the real wheel commands in the simulator."""
+
+    def __init__(self, mw, path: Optional[str] = None):
+        super().__init__(mw)
+        import pyqtgraph as pg
+        self.mw, self.pg = mw, pg
+        self.setWindowTitle("Compare a robot run with the simulator")
+        self.resize(1020, 760)
+        v = QtWidgets.QVBoxLayout(self)
+        info = QtWidgets.QLabel(
+            "Load a run log from the robot (Robot tab → <i>Get last run log</i>). Every window along the run the "
+            "simulator starts in the logged state (tilt, rotation rates, ball speed) and gets exactly the wheel "
+            "commands the robot got. The grey lines are the real tilt, the coloured pieces what the simulator "
+            "predicts. Small gaps = the model matches your robot; the controller plays no part in this. Moments "
+            "where the robot was close to falling are naturally hard to predict - judge the calm parts.")
+        info.setWordWrap(True)
+        v.addWidget(info)
+        row = QtWidgets.QHBoxLayout()
+        self.path = QtWidgets.QLineEdit(path or self._latest_log())
+        self.path.setPlaceholderText("jetson_run_log….csv")
+        browse = QtWidgets.QPushButton("Browse…")
+        browse.clicked.connect(self._browse)
+        self.window = QtWidgets.QDoubleSpinBox(minimum=0.1, maximum=3.0, value=0.5, singleStep=0.1, suffix=" s",
+                                               decimals=1)
+        self.window.setToolTip("How long each prediction runs before it is restarted from the log")
+        self.btn_run = QtWidgets.QPushButton("Compare")
+        self.btn_run.setObjectName("accent")
+        self.btn_run.clicked.connect(self.run)
+        row.addWidget(QtWidgets.QLabel("Log"))
+        row.addWidget(self.path, 1)
+        row.addWidget(browse)
+        row.addWidget(QtWidgets.QLabel("Window"))
+        row.addWidget(self.window)
+        row.addWidget(self.btn_run)
+        v.addLayout(row)
+        self.status = QtWidgets.QLabel("")
+        self.status.setObjectName("h2")
+        self.status.setWordWrap(True)
+        v.addWidget(self.status)
+        self.plot_r = pg.PlotWidget()
+        self.plot_p = pg.PlotWidget()
+        for pw, name in ((self.plot_r, "roll [deg]"), (self.plot_p, "pitch [deg]")):
+            pw.setLabel("left", name)
+            pw.getAxis("left").enableAutoSIPrefix(False)
+            pw.showGrid(x=True, y=True, alpha=0.25)
+            pw.setMinimumHeight(150)
+            v.addWidget(pw, 2)
+        self.plot_p.setLabel("bottom", "time [s]")
+        self.plot_p.setXLink(self.plot_r)
+        gap = QtWidgets.QHBoxLayout()
+        self.btn_gap = QtWidgets.QPushButton("What explains the gap?")
+        self.btn_gap.setToolTip("Change each entered value by ±x % and see which change makes the simulator "
+                                "match the log better")
+        self.btn_gap.setEnabled(False)
+        self.btn_gap.clicked.connect(self.explain)
+        self.pct = QtWidgets.QSpinBox(minimum=2, maximum=40, value=10, suffix=" %", singleStep=2)
+        self.bar = QtWidgets.QProgressBar()
+        self.bar.setFormat("%v / %m")
+        self.bar.setVisible(False)
+        gap.addWidget(self.btn_gap)
+        gap.addWidget(QtWidgets.QLabel("Change each value by"))
+        gap.addWidget(self.pct)
+        gap.addWidget(self.bar, 1)
+        gap.addStretch(1)
+        v.addLayout(gap)
+        self.table = QtWidgets.QTableWidget(0, 4)
+        self.table.setHorizontalHeaderLabels(["Value", "error with −x %", "error with +x %", "suggestion"])
+        self.table.verticalHeader().setVisible(False)
+        self.table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        self.table.horizontalHeader().setStretchLastSection(True)
+        self.table.setVisible(False)
+        v.addWidget(self.table, 1)
+        bb = QtWidgets.QHBoxLayout()
+        demo = QtWidgets.QPushButton("Make a test log from the simulator…")
+        demo.setToolTip("No robot log yet? Writes a run of the classical controller in the simulator in the same "
+                        "format, to try this window out")
+        demo.clicked.connect(self._demo_log)
+        close = QtWidgets.QPushButton("Close")
+        close.clicked.connect(self.close)
+        bb.addWidget(demo)
+        bb.addStretch(1)
+        bb.addWidget(close)
+        v.addLayout(bb)
+        self.worker = None
+        self.result = None
+
+    def _log_dir(self) -> str:
+        return os.path.join(os.path.abspath(self.mw.cfg.workspace_dir), "robot_logs")
+
+    def _latest_log(self) -> str:
+        d = self._log_dir()
+        try:
+            files = [os.path.join(d, f) for f in os.listdir(d) if f.endswith(".csv")]
+        except OSError:
+            return ""
+        return max(files, key=os.path.getmtime) if files else ""
+
+    def _browse(self):
+        p, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Robot run log", self.path.text() or self._log_dir(),
+                                                     "Run logs (*.csv)")
+        if p:
+            self.path.setText(p)
+
+    def _demo_log(self):
+        from classical_controller import controller_from_config
+        from replay import simulated_run_log, write_run_log
+        os.makedirs(self._log_dir(), exist_ok=True)
+        p = os.path.join(self._log_dir(), "simulated_test_run.csv")
+        write_run_log(p, simulated_run_log(self.mw.cfg, controller_from_config(self.mw.cfg), seconds=8.0))
+        self.path.setText(p)
+        self.status.setText(f"Test log written: {p}. Compare should show (almost) no gap - it IS the simulator.")
+
+    def run(self):
+        from replay import load_run_log, replay_log
+        try:
+            self.log = load_run_log(self.path.text().strip())
+            self.result = replay_log(self.mw.cfg, self.log, float(self.window.value()))
+        except Exception as e:                       # noqa: BLE001 - shown in the dialog
+            self.status.setText(f"Could not compare: {e}")
+            return
+        r = self.result
+        verdict = ("the model matches well" if r.end_error_deg < 1.0 else
+                   "a noticeable gap - check the suggestions below" if r.end_error_deg < 3.0 else
+                   "a big gap - the entered values differ from the real robot")
+        self.status.setText(r.summary() + f": {verdict}.")
+        pg = self.pg
+        for pw, key, real in ((self.plot_r, "roll", r.real_roll), (self.plot_p, "pitch", r.real_pitch)):
+            pw.clear()
+            pw.plot(r.t, np.degrees(real), pen=pg.mkPen("#8b97ab", width=1.6))
+            for seg in r.segments:
+                pw.plot(seg["t"], np.degrees(seg[key]), pen=pg.mkPen("#ff8a1f", width=1.6))
+        self.btn_gap.setEnabled(True)
+
+    def explain(self):
+        from replay import explain_gap
+        cfg, log, pct, win = self.mw.cfg.copy(), self.log, float(self.pct.value()), float(self.window.value())
+        self.btn_gap.setEnabled(False)
+        self.btn_run.setEnabled(False)
+        self.bar.setVisible(True)
+        self.worker = _FnWorker(lambda prog: explain_gap(cfg, log, pct, win, progress=prog))
+        self.worker.progressed.connect(lambda d, t, _l: (self.bar.setRange(0, t), self.bar.setValue(d)))
+        self.worker.finished_ok.connect(self._explained)
+        self.worker.failed.connect(lambda m: (self.status.setText("Failed: " + m), self._explained([])))
+        self.worker.start()
+
+    def _explained(self, rows):
+        self.btn_gap.setEnabled(True)
+        self.btn_run.setEnabled(True)
+        self.bar.setVisible(False)
+        self.table.setVisible(True)
+        self.table.setRowCount(len(rows))
+        pct = self.pct.value()
+        for i, r in enumerate(rows):
+            sug = (f"real value probably {'lower' if r['best_sign'] < 0 else 'higher'} - error "
+                   f"{r['base']:.2f}° → {min(r['minus'], r['plus']):.2f}°" if r["gain"] > 0.05 * max(r["base"], 0.1)
+                   else "no clear effect")
+            for c, val in enumerate([r["label"], f"{r['minus']:.2f}°", f"{r['plus']:.2f}°", sug]):
+                it = QtWidgets.QTableWidgetItem(val)
+                if i == 0 and r["gain"] > 0.05 * max(r["base"], 0.1):
+                    it.setForeground(QtGui.QColor("#ff8a1f"))
+                self.table.setItem(i, c, it)
+        self.table.resizeColumnsToContents()
+        if rows:
+            self.table.setToolTip(f"Each value changed by ±{pct} % on its own. A clear winner is a hint to "
+                                  "re-measure that value; it is not a full identification.")
+
+    def closeEvent(self, ev):
+        if self.worker is not None and self.worker.isRunning():
+            self.worker.cancel = True
+            self.worker.wait(30000)
+        super().closeEvent(ev)
+
+
 class SensitivityDialog(QtWidgets.QDialog):
     """Tools -> Sensitivity report: one value at a time -x % / +x %, everything else exact."""
 

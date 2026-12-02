@@ -1137,6 +1137,7 @@ def make_stylesheet(theme: str = "dark") -> str:
     QPushButton#estop {{ background: {t['danger']}; color: white; font-weight: 700; font-size: 15px; border: none; }}
     QPushButton#estop:disabled {{ background: {t['panel2']}; color: {t['muted']}; border: 1px solid {t['border']}; }}
     QFrame#promptBox {{ background: {t['warn_bg']}; border: 1px solid {t['warn']}; border-radius: 6px; }}
+    QLabel[changed="true"], QCheckBox[changed="true"] {{ color: {t['accent2']}; font-weight: 600; }}
     QGroupBox[training="true"] {{ border: 1px solid {t['accent']}; }}
     QGroupBox[training="true"]::title {{ color: {t['accent']}; }}
     QFrame#trainBanner {{ background: {t['panel']}; border: 1px solid {t['accent']}; border-left: 4px solid {t['accent']};

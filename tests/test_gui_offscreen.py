@@ -177,6 +177,7 @@ def main():
     assert win.train_banner.isVisibleTo(win) and win.tb_stop.isVisibleTo(win), "no training banner"
     assert "Training" in win.windowTitle()
     seen_states = set()
+    streamed = []
     acks = []
     assert wait_until(app, lambda: any("Warm start done" in b.text() for b in [win.log_box.document().lastBlock()])
                       or "warm-start" not in win.train_lbl.text() and win.train_plots.steps, 240)
@@ -188,6 +189,7 @@ def main():
     while (win.trainer.running or win.trainer.msg_q is not None and not win.train_plots.steps) and time.time() - t0 < 180:
         pump(app, 0.2)
         seen_states.add(win.tb_state.text())
+        streamed.append(any(sl["model"] is not None for sl in win.grid.slots))
         if not win.trainer.running:
             break
     pump(app, 1.0)
@@ -228,7 +230,7 @@ def main():
         "no uncertainty marker on the plots"
     win.set_uncertainty(0.0, 0.3, True, 0)
     assert win.unc_pct.value() == 0.0 and win.cfg.uncertainty.percent == 0.0
-    assert any(s["model"] is not None for s in win.grid.slots), "no streamed frames"
+    assert any(streamed), "no streamed frames"
 
     # exports
     patch_dialogs([os.path.join(TMP, "best.onnx"), os.path.join(TMP, "tel.csv")])
@@ -242,7 +244,8 @@ def main():
         dlg.guide.setChecked(True)
         dlg.show_guide.setChecked(True)
         return QtWidgets.QDialog.Accepted
-    G.ExportCppDialog.exec = _accept
+    from gui_addons import ExportCppDialog
+    ExportCppDialog.exec = _accept
     files = win.export_cpp(False)
     for f in ("bb8_policy_inference.cpp", "bb8_policy_inference.h", "IMPLEMENTATION_GUIDE.md", "example_main.cpp",
               "io_diagram.svg"):
@@ -330,7 +333,7 @@ def main():
     QtWidgets.QFileDialog.getSaveFileName = staticmethod(lambda *a, **k: (proj, ""))
     win.cfg.robot.ball_radius_m = 0.26
     win.config_changed("live")
-    assert win.project_dirty and win.windowTitle().startswith("Untitled project *")
+    assert win.project_dirty and win.windowTitle().startswith("preset *"), win.windowTitle()   # named after the opened preset
     assert win.save_project_as() and os.path.isfile(proj) and not win.project_dirty
     assert win.windowTitle().startswith("slope_test  -")
     win.reset_sections(["robot"])
@@ -499,6 +502,39 @@ def main():
     rp.run_args = orig_args
     wz.close()
     rp.disconnect()
+
+    # undo / redo of settings + changed-from-default markers
+    spin = next(w for o, at, w in win._bound if at == "ball_inertia_factor")
+    v0 = win.cfg.robot.ball_inertia_factor
+    spin.setValue(v0 - 0.05)
+    spin.setValue(v0 - 0.1)
+    v1 = win.cfg.robot.ball_inertia_factor
+    pump(app, 1.0)                                       # one burst = one undo step
+    assert win.act_undo.isEnabled() and win._marker_target(spin).property("changed")
+    assert any(p_ == "robot.ball_inertia_factor" for p_, _n, _d in win.changed_settings())
+    win.undo_config()
+    assert abs(win.cfg.robot.ball_inertia_factor - v0) < 1e-9 and win.act_redo.isEnabled()
+    win.redo_config()
+    assert abs(win.cfg.robot.ball_inertia_factor - v1) < 1e-9 and abs(v1 - (v0 - 0.1)) < 1e-6
+    win.show_changed_settings().close()
+    win.undo_config()
+
+    # training queue: queue the current settings, the dialog lists it
+    from training_queue import TrainingQueue
+    win.train_queue = TrainingQueue(os.path.join(TMP, "queue_ws"))
+    win.add_to_queue()
+    assert len(win.train_queue.waiting()) == 1 and win.btn_queue.text() == "Queue (1)…"
+    qd = win.open_queue()
+    assert qd.table.rowCount() == 1 and qd.btn_run.isEnabled()
+    qd.close()
+
+    # robot log vs simulator (with a log made by the simulator)
+    rd = win.open_replay()
+    rd._demo_log()
+    rd.run()
+    # (accuracy is checked in test_smoke; this config has 3-4 steps of latency and the robot falls late in the log)
+    assert rd.result is not None and rd.result.segments and rd.btn_gap.isEnabled(), rd.status.text()
+    rd.close()
 
     # headless + ESC factory reset
     win.set_mode("headless")

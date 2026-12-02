@@ -35,13 +35,21 @@ native Qt widget.
 Review of the Gemini branch and the improvement plan: [`docs/gemini_review.md`](docs/gemini_review.md).
 Visual review of the app (fixes, improvements, start window, training banner): [`docs/ui_visual_overview.md`](docs/ui_visual_overview.md).
 
+What is new in this version (details in the sections linked): **project files** (`.bb8proj`, the setup is saved
+per file, not per PC) · **undo / redo** of settings and **changed-from-default markers** · a **training queue** ·
+a **training console** view (live data of every training agent without 3D rendering) · **robustness schedule**
+(each randomisation switches on at its own time) with a timeline of when it happened · **progress reward** and a
+**stagnation penalty** · **observation memory** (the policy sees the last k readings) · best model chosen on the
+exact **and** the shifted robots · **automatic parameter uncertainty** · classical controller with an **integral
+term** · **sensitivity report** · **robot log vs. simulator** comparison · CI and a pinned dependency file.
+
 ---
 
 ## 1. System architecture
 
 ```
                          ┌───────────────────────────── main_gui.py (PySide6 / Qt6) ─────────────────────────────┐
-                         │ Toolbar: Mode [Single | Grid(8) | Headless] · Model [Rig | BB-8 | Import] · Theme ·    │
+                         │ Toolbar: View [3D | Grid | Headless | Console] · Model [Rig | BB-8 | Import] · Theme · │
                          │          CPU-% governor · RAM ceiling · ⛔ Reset & Kill Workers (ESC)                  │
                          │ ┌ Config dock ─────────┐ ┌ Central ──────────────────────┐ ┌ Telemetry dock ────────┐ │
                          │ │ Robot geometry       │ │ MjViewport (MuJoCo GL → QImage)│ │ PyQtGraph live plots   │ │
@@ -95,7 +103,13 @@ Visual review of the app (fixes, improvements, start window, training banner): [
 | `bench_c_export.py`, `deployment_jetson/bench_jetson/` | Trained bench network as plain C + a JETGPIO program that runs it closed loop on the Jetson Nano (TMC2208 STEP/DIR/EN/MS, AS5600 over I²C); `your_driver_fixed/` = the corrected TMC2208_Driver.c/.h |
 | `diy_ppo/` | Kit to train your own PPO on the bench: `stepper_bench.xml` (+ rig and robot XML), PPO from scratch, Stable-Baselines3 version, XML-only env |
 | `friendly_errors.py`, `render_setup.py` | Plain-language error messages; software OpenGL fallback for the 3D view |
-| `main_gui.py` | The desktop application (`--self-test` for headless verification, `--fresh` for factory defaults) |
+| `main_gui.py` | The desktop application (`--self-test` for headless verification, `--fresh` for factory defaults); the main window is split over `gui_widgets.py` (viewport, grid, plots, spin boxes), `gui_project.py` (project files, start window), `gui_training.py` (training, banner, queue), `gui_export.py` (exports) and `gui_settings_history.py` (undo / redo, changed markers) |
+| `project.py` | Project files (`.bb8proj`): the whole robot + training setup in one file, with format and schema version |
+| `training_queue.py` | Training queue (stored in `workspace/training_queue.json`) and its dialog |
+| `training_console.py` | *Training console* view: one card per training agent, live tilt chart, event feed |
+| `sensitivity.py` | Sensitivity report: one value at a time ±x %, which measurements matter |
+| `replay.py` | Robot run log vs. simulator: replay the logged wheel commands, measure the prediction error, find the value that explains the gap |
+| `wizard_logic.py`, `wizard_widgets.py` | The pure-Python part of the setup wizard (criteria, sessions) and its small widgets, split out of `setup_wizard.py` |
 | `deployment_jetson/` | Arduino firmware, Jetson Python & C++ runners, CMake, hardware config |
 | `tests/` | Headless smoke tests + scripted end-to-end GUI exercise |
 
@@ -115,11 +129,16 @@ source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
+`requirements.txt` holds minimum versions. To get exactly the versions the suite was last tested with, use
+`requirements-lock.txt` instead (on Linux install the CPU build of PyTorch first to skip the CUDA download:
+`pip install torch==2.15.0 --index-url https://download.pytorch.org/whl/cpu`).
+
 ```bash
 python main_gui.py
 ```
 
-Useful flags: `--mode grid|single|headless`, `--workspace PATH`, `--config my_config.json`.
+Useful flags: `--mode single|grid|headless|console`, `--workspace PATH`, `--config my_robot.bb8proj` (older
+`.json` presets open too).
 
 On first start the app creates `./workspace/` and — because no `.onnx` exists yet — writes
 `workspace/initial_policy.onnx` (+ `.json`), a tanh network with orthogonal (or Xavier) weights.
@@ -146,7 +165,8 @@ Shown when the app opens (checkbox *Show this window when the app starts*; *File
 brings it back; `--no-start-window` skips it once).
 
 * **New** – *New BB-8 model* (factory defaults), *Training setup wizard*, *Stepper bench*. **Open** – a
-  configuration file or a session folder from anywhere.
+  project file, a configuration file or a session folder from anywhere.
+* **Projects** – every `.bb8proj` in `workspace/projects/` and the recently used ones.
 * **Saved sessions** – a file-manager view of every training run. Places: *Recent*, *Training sessions*
   (`workspace/sessions/`), *Stepper bench sessions*, *Wizard sessions*, *Configuration presets*, plus folders
   you add. *Icons* (a picture of the model, saved when a run starts or a session is saved) or *Details* (sortable:
@@ -156,17 +176,43 @@ brings it back; `--no-start-window` skips it once).
 * *Open* loads the session (▶ Start then continues from its last model); *Open and continue training* starts
   immediately. Double-click opens, F2 / right-click renames (stored in `session.json`), Del deletes (asks first).
 
+### Projects (the setup belongs to a file, not to the PC)
+*File → New / Open / Save project* (Ctrl+N / Ctrl+O / Ctrl+S, *Save as* Ctrl+Shift+S, *Recent projects*). A
+`.bb8proj` file holds everything about the robot and its training (geometry, randomisation, robustness schedule,
+rewards, network, training, uncertainty...) with a format and schema version; older files are migrated when they
+are opened. What belongs to this PC (workspace folder, theme, view, CPU share) is not in the file. The title bar
+shows the project name and `*` for unsaved changes; closing or opening another project asks first. Training runs
+remember which project they belong to (shown in the start window). The app no longer restores "the last
+configuration" by itself: it opens the start window.
+
+### Settings: undo / redo and changed markers
+Every change in the settings panel can be undone (*Edit → Undo*, Ctrl+Z, or *↶ Undo* in each tab's bar; *Redo*
+Ctrl+Y). A burst of changes (scrolling a spin box) is one step; *Reset this tab*, presets and dialog "apply"
+actions are one step each. Settings that differ from the factory default have their label in **blue**; the
+tooltip shows the default and the tab bar counts them. *Edit → Show only changed settings* lists them all.
+
 ### While training runs
-A banner above the 3D view shows the phase (*Warm start*, *Training*, *Paused*), a progress bar, steps / total,
-steps per second, time left and time running, the number of episodes, the curriculum difficulty and the last
-evaluation, with *Show progress*, *Pause / Resume* and *Stop*. The window title shows `Training 42 %`. When the
-run ends the banner says how (*finished*, *stopped with an error*, *killed*) until dismissed.
+A banner above the 3D view shows the phase (*Warm start*, *Training*), a progress bar, steps / total, steps per
+second, the time left (smoothed over the last minute), time running, episodes, curriculum difficulty and the
+last evaluation, with *Training console*, *Pause training* (frees the CPU; not the same as pausing the 3D
+simulation) and *Stop training*. The window title shows `Training 42 %`. Everything
+that belongs to the run being trained (the training groups in the settings, the plots tab) is outlined in the
+banner colour. When the run ends the banner says how (*finished*, *stopped with an error*, *killed*) until
+dismissed. Exports of a trained model are only enabled once a training run has produced one (*No trained model
+yet* otherwise); the viewport badge says what drives the robot (*Classical controller (built in, not trained)*
+by default).
+
+**Training queue** (*Training tab → + Add to queue* / *Queue…*, *Tools → Training queue*): line up runs with
+different settings or project files; they train one after another (e.g. overnight), each with the settings it
+was queued with and its own session folder (incl. its own `best_policy.onnx`). *Stop training* pauses the queue;
+the queue survives a restart of the app.
 
 ### Execution modes (toolbar)
 | Mode | What happens |
 |---|---|
-| **Single Interactive** | One environment rendered at up to 60 FPS. Left-drag rotate, right-drag pan, wheel/middle zoom, **double-click** selects a part (emissive magenta highlight + inspector), **Ctrl+click / Ctrl+drag** moves the live waypoint target. Space = pause/run. |
-| **Parallel Grid (1–8)** | Up to 8 viewports. While training they show the *actual training environments* streamed from the worker (~25 Hz, including each env's randomised geometry); otherwise 8 local evaluation envs driven by the selected policy. |
+| **3D view** | One environment rendered at up to 60 FPS. Left-drag rotate, right-drag pan, wheel/middle zoom, **double-click** selects a part (emissive magenta highlight + inspector), **Ctrl+click / Ctrl+drag** moves the live waypoint target. Space = pause/run. |
+| **Agent grid (1–8)** | Up to 8 viewports showing the *actual training environments* streamed from the worker (~25 Hz, including each env's randomised geometry). Without a training run it says so (no demo robots that look like training). |
+| **Console** | No 3D at all: one card per training agent (episode, time, live tilt bar, return, the random values drawn for this episode, *shifted robot* tag, how the previous episode ended), a live tilt chart of all agents and an event feed (falls grouped, evaluations, new best models, randomisation groups switching on, uncertainty changes). Light on the PC; the worker only sends this data while the console is open. |
 | **Headless Turbo** | OpenGL rendering fully off in the GUI *and* the worker stops streaming frames — physics/training run as fast as the CPU allows. Plots/logs keep updating. |
 
 ### Hardware resource governor (status bar)
@@ -198,15 +244,17 @@ properties (body: mass / pos / ipos / inertia; geom: friction / size / pos / rgb
 arbitrary edits, *Revert to procedural* to go back).
 
 ### Menus, presets & remembered settings
-* **File** – *New* (factory defaults), *Open / Save configuration preset* (`workspace/presets/*.json`, recent list),
-  load/save training sessions, **Export** submenu (ONNX, C++, CSV, bundle, **Jetson package**, **video**, screenshot).
+* **File** – *New / Open / Save / Save as project*, *Recent projects*, start window, load/save training sessions,
+  **Export** submenu (ONNX, C++, CSV, bundle, **Jetson package**, **video**, screenshot).
+* **Edit** – *Undo / Redo setting change*, *Show only changed settings*.
 * **View** – modes, theme, **camera presets** (Follow, Front/eye view, Side, Top-down, Wheel close-up, Arena;
   Alt+1…6), **overlays** (push/wind force arrows, ball trail, CoG markers, velocity arrow, line to waypoint,
   contact points & forces), reset window layout.
-* **Tools** – *Real-world verification examples*, *Plugin Manager*, plugin actions, open workspace.
+* **Tools** – wizards, *Training queue*, *Sensitivity report*, *Compare robot log with simulator*, *Real-world
+  verification examples*, *Plugin Manager*, plugin actions, open workspace.
 * **Help** – Quick start (F1), keyboard & mouse shortcuts, about.
-* The last configuration, window layout, theme and recent presets are **remembered** between launches
-  (`--fresh` or *File → New* to start clean). Every config tab has **Reset this tab**.
+* Window layout, theme and recent projects are remembered on the PC; the robot and training setup lives in the
+  project file. Every config tab has **Reset this tab**.
 * Every field has a description (meaning, units, effect), shown as tooltip and in the **help area** at the bottom
   of the configuration dock for the field under the mouse or with focus. Lengths are entered in **mm** (stored in
   metres). Invalid input (e.g. hidden layers `64, abc`) is outlined in red and rejected instead of silently ignored.
@@ -311,6 +359,17 @@ MJCF regeneration + recompile at reset (~0.1–0.2 s); everything else is patche
 Ground friction is implemented with geom **priority** so that *ball surface × local ground grip* is what the
 contact actually uses.
 
+### Robustness schedule (when each randomisation switches on)
+
+*Randomization tab → Robustness schedule.* Instead of every randomisation following the curriculum difficulty
+together, each group (IMU / encoders, actuators, ball, omniwheels, head, terrain, pushes) has a **Start** (the
+difficulty where it begins), a **Full** (where it reaches its strength) and a **Strength** (the share of its
+configured range used at full: a "% robustness" per group). Default: sensors first, then actuators, ball, wheels,
+head, terrain and pushes last. *Ramp* follows the curriculum (the robot must succeed first) or the training steps
+(5 % increments). A group at level 0 uses exactly its nominal values. The preview plot shows the ramps; during
+training the *Training Progress* tab draws **Randomisation active [%]** per group over the steps (plus the
+uncertainty), and the log / console report each group switching on and reaching full strength.
+
 ### Parameter uncertainty (±% on everything you set)
 
 *Training tab → Parameter uncertainty* (also wizard step 5). On a chosen share of training episodes
@@ -324,6 +383,8 @@ Timing, rewards and observations are not changed. It covers the fact that your m
 * It makes the task harder, so training takes considerably longer: raise *total timesteps*. Typical use:
   ±3–5 % on 30–50 % of the episodes, switched on after the policy balances reliably.
 * The viewport always shows your exact numbers; evaluation during training uses the uncertainty when it is on.
+* **Automatic** (*Adjust automatically*, up to a maximum): after every evaluation the percentage goes up by 1 when
+  the policy survives ≥ 90 % of the episode on the shifted robots, and down when it drops below 50 %.
 
 **Map selector**: *Standard Flat Ground* or *Obstacle Arena* (walls + seeded boxes/cylinders).
 **Layer checkboxes**: `Off (Ideal Nominal Physics)` collapses every distribution to its nominal value,
@@ -389,13 +450,27 @@ fewest falls first, then survival, drift and tilt. The warm-started policy is th
 curriculum raises the difficulty the previous best is re-scored at the new difficulty, so an RL checkpoint
 replaces it only if it is genuinely better. Noisy training returns are only used for the plots.
 
+**Best on the exact and the shifted robots** (*Best model must also work on shifted robots*, on by default):
+while parameter uncertainty is active, each evaluation also runs on robots shifted by it, and the **worse** of
+the two scores decides; the log shows both.
+
+**Observation memory** (*Network → Memory (readings)*, default 1 = off): the network gets the last k readings,
+newest first (`imu_roll_rad`, …, `imu_roll_rad@t-1`, …). That lets it estimate things it cannot see in one
+reading (e.g. which shifted robot it is on, latency). ONNX, C++ export (`kObsHistory`, a ring buffer inside;
+call `bb8::reset_history()` when the controller restarts), the Jetson Python and C++ runners and the
+implementation guide handle it. The warm-start teacher stays memoryless.
+
+**Classical controller integral** (*Classical integral*, default 4): an integral term on the position error that
+removes the steady drift on slopes and with a CoM offset (5° slope, 20 s: 3.4 m drift without, 0.2 m with). The
+behaviour-cloning teacher keeps it off (a network without memory cannot copy an integrator).
+
 Without a waypoint the target observation points back to the **spawn point** (on the robot: the odometry
 origin), so holding position is observable for the network — without it the policies drifted metres away.
 
 Controls: hidden layers (e.g. `64, 64`), init, observation/action masks, algorithm (PPO default, SAC),
 parallel envs, timesteps, LR, rollout, batch, γ, auto-save every N steps / M minutes, warm start on/off,
-teacher samples, curriculum on/off + threshold + step. **Start, Pause** (checkpoint), **Resume, Stop**
-(final checkpoint), **Save / Load Session**. The status line shows steps/s, **ETA** and the curriculum
+teacher samples, curriculum on/off + threshold + step. **Start training, Stop training** (final checkpoint),
+**Save / Open session**, **+ Add to queue / Queue…**. The status line shows steps/s, **ETA** and the curriculum
 difficulty; curriculum steps are drawn as dashed lines in *Training Progress*.
 
 ```
@@ -404,8 +479,11 @@ workspace/
 ├ bc_policy.onnx/.json             warm-start student (behaviour cloning)
 ├ best_policy.onnx/.json           best by deterministic evaluation (auto-exported)
 ├ checkpoints/ckpt_<tag>_<steps>.zip   auto / pause / manual / ram_ceiling / final
-├ presets/                         saved configurations
-└ sessions/session_<stamp>/        config.json, latest_model.zip, best_model.zip, training_progress.csv
+├ projects/                        project files (.bb8proj + a picture)
+├ training_queue.json              the training queue
+├ robot_logs/                      run logs fetched from the robot
+└ sessions/session_<stamp>/        config.json, session.json, latest_model.zip, best_model.zip,
+                                   best_policy.onnx/.json (this run's best), training_progress.csv, thumbnail.png
 ```
 
 `training_progress.csv` logs per episode: timesteps, wall time, return, survival time, mean/max tilt, final
@@ -413,7 +491,10 @@ waypoint distance, fall flag, missed steps and curriculum difficulty.
 
 Reward (weights editable live, plus plugin reward terms): alive + upright (1 − (tilt/limit)²) − angular
 velocity − action − action rate − |ball velocity| − drift from spawn; with a target: − distance + progress +
-reach bonus; − fall penalty.
+reach bonus; − fall penalty. **Progressive shaping**: *Tilt progress* pays per degree the tilt gets smaller
+(and charges per degree it grows; a potential difference, so wobbling earns nothing), *Stagnation* is a small
+penalty for every step the tilt stays (|Δ| < 0.02°) at the same value outside a dead zone (default 2°: a robot
+balancing under randomisation holds ~1–1.5° of lean, which must not be punished).
 
 **Measured results** (simulator, 4-core CPU at ~1.4 k steps/s, full randomisation + random pushes,
 evaluated on fresh seeds; default settings):
@@ -812,6 +893,23 @@ error), and where meaningful **Apply** (writes the measurement or the identified
 
 ---
 
+### Sensitivity report (*Tools → Sensitivity report*)
+Changes one value at a time by −x % and +x % (ball radius / mass / inertia, head mass, CoG height, CoM offset,
+zenith angle, wheel diameter, motor torque, IMU height) while the controller (classical or the trained model)
+still believes your numbers — exactly the situation of a measurement error. Everything else is exact, no pushes.
+A bar chart sorts the values by how much the worse side hurts (survival lost, falls, extra drift and tilt) and
+the table can be saved as CSV. With the defaults the head CoM offset dominates by far: measure it carefully.
+
+### Robot log vs. simulator (*Tools → Compare robot log with simulator*, or the Robot tab)
+Load a run log fetched from the robot (*Get last run log*). Every 0.5 s along the run the simulator is put into
+the logged state (tilt, rotation rates, ball speed; the commands already in flight for the actuator latency) and
+driven with exactly the wheel commands the robot got; the plots overlay the real tilt (grey) and the predictions
+(orange) and the summary gives the error after 0.5 s. This measures the model, independent of the controller.
+**What explains the gap?** changes each value by ±x % and lists which change makes the simulator match the log
+better (a hint which value to re-measure, not a full identification). *Make a test log from the simulator*
+writes a log in the same format to try it without a robot. Moments where the robot was about to fall are
+naturally hard to predict.
+
 ## 11. Plugins (add-ons)
 
 Drop a `.py` file into `plugins/` and enable it in
@@ -860,7 +958,11 @@ simulates the TMC2208 + stepper on the bench pins (microsteps from MS1/MS2; enco
 parameter uncertainty (perturbed copies, per-episode use, live change), the ground slope with rough ground (no
 penetration, rolls downhill), IMU mounting tilt / stale samples / loop jitter, the head-shape options, and the
 robot C++ runner compiled with `-Werror` stopping on NaN sensor values; the C++ implementation guide for three
-policy shapes (default, masked inputs/outputs, torque mode) with its example program compiled and run.
+policy shapes (default, masked inputs/outputs, torque mode) with its example program compiled and run;
+observation memory (stacked frames, names, runner reset, C++ ring buffer); the robustness schedule (group
+levels, nominal values while a group is off) and the reward shaping terms; project files and the schema
+migration of old files; the sensitivity parameters and the log replay (a simulated run matches, a wrong CoM
+offset shows a gap and is named as the cause); the training queue store.
 
 ```bash
 QT_QPA_PLATFORM=offscreen python -m pytest -q tests/test_wizard_and_com.py
@@ -894,7 +996,11 @@ running a test step on it; the sim not starting by itself; parameter uncertainty
 training run; the C++ export dialog with the implementation guide and the guide viewer; no group box, button or dock
 title losing its "&"; the training banner (visible while training, progress in the window title, *finished* at the end);
 the start window listing the run just made with its picture and opening it; mm fields storing metres; the help area;
-fixed plot scales.
+fixed plot scales; project files (title, unsaved marker, save / open); undo / redo with the changed markers; the
+training queue; the log-vs-simulator dialog.
+
+**CI**: `.github/workflows/tests.yml` runs all four suites on every push (Ubuntu, Python 3.13, CPU PyTorch,
+software OpenGL via OSMesa, Qt offscreen) with the pinned versions from `requirements-lock.txt`.
 
 ---
 

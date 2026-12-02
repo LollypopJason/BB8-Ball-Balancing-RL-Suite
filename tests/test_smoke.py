@@ -1,5 +1,6 @@
 """Headless smoke tests: python -m pytest tests -q   (or python tests/test_smoke.py)"""
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -865,6 +866,129 @@ def test_start_window_session_scan():
     assert [i.status for i in items if i.kind == "bench_session"] == ["finished"]
     rename_session(s, "Slope test")
     assert read_training_session(a).name == "Slope test"
+
+
+def test_observation_memory():
+    """obs_history k: the env stacks k frames (newest first), snapshots / runners / C++ know about it."""
+    from rl_onnx_cpp_engine import _io_spec, obs_history
+    tmp = tempfile.mkdtemp()
+    c = _cfg(tmp)
+    c.network.obs_history = 3
+    env = BB8BalanceEnv(c, seed=0)
+    o, _ = env.reset(seed=0)
+    n = env.observation_space.shape[0] // 3
+    assert env.observation_space.shape[0] == 3 * n and o.shape == env.observation_space.shape
+    assert np.allclose(o[:n], o[n:2 * n]) and np.allclose(o[:n], o[2 * n:])      # first frame repeated
+    o2, *_ = env.step(np.zeros(env.action_space.shape))
+    assert np.allclose(o2[n:2 * n], o[:n])                                           # shifted by one frame
+    names, _sc, _acts = _io_spec(c)
+    assert len(names) == 3 * n and names[n].endswith("@t-1") and names[2 * n].endswith("@t-2")
+    snap = build_cold_start_snapshot(c)
+    assert obs_history(snap) == 3
+    r = PolicyRunner(snap)
+    a1 = r(o2)
+    r.reset()
+    assert np.allclose(a1, r(o2))
+    files = generate_cpp(snap, os.path.join(tmp, "cpp"))
+    src = open(files["h"]).read() + open(files["cpp"]).read()
+    assert re.search(r"kObsHistory\s*=\s*3;", src) and "g_hist_full" in src
+
+
+def test_robustness_schedule_and_reward_shaping():
+    from config_and_distributions import RobustnessSchedule, group_level, all_group_levels
+    rs = RobustnessSchedule()
+    assert group_level(rs, "imu", 0.0) == 0.0 and abs(group_level(rs, "imu", 0.2) - 0.5) < 1e-9
+    assert group_level(rs, "pushes", 0.5) == 0.0 and group_level(rs, "pushes", 1.0) == 1.0
+    lv = all_group_levels(rs, 0.45)
+    assert lv["imu"] == 1.0 and 0 < lv["head"] < 1 and lv["terrain"] == 0.0
+    rs.staggered = False
+    assert all(abs(v - 0.3) < 1e-9 for v in all_group_levels(rs, 0.3).values())
+    # a group at level 0 draws exactly its nominal value
+    c = default_config()
+    env = BB8BalanceEnv(c, seed=3)
+    env.set_difficulty(0.25)                     # head group (0.3..0.7) still off
+    env.reset(seed=3)
+    assert abs(env.p["head_mass"] - c.randomization.head.mass_kg.nominal()) < 1e-9
+    # reward shaping: getting closer to upright pays, hanging at the same tilt costs
+    w = c.episode.reward
+    env.prev_tilt_deg = 6.0
+    _r, terms = env._reward(np.zeros(39), np.zeros(3), np.radians(5.0))
+    assert abs(terms["tilt_progress"] - w.tilt_progress * 1.0) < 1e-6 and "stagnation" not in terms
+    env.prev_tilt_deg = 5.0
+    _r, terms = env._reward(np.zeros(39), np.zeros(3), np.radians(5.005))
+    assert terms["stagnation"] == -w.stagnation
+    env.prev_tilt_deg = 1.0
+    _r, terms = env._reward(np.zeros(39), np.zeros(3), np.radians(1.0))
+    assert "stagnation" not in terms                                              # inside the dead zone
+    snap = env.console_snapshot()
+    assert {"ep", "t", "tilt", "ret", "draw", "shifted"} <= set(snap)
+
+
+def test_project_files_and_schema_migration():
+    from config_and_distributions import CONFIG_SCHEMA_VERSION
+    from project import load_project, save_project
+    tmp = tempfile.mkdtemp()
+    old = default_config().to_dict()
+    old.pop("schema_version", None)
+    old.pop("robustness", None)
+    old["episode"]["reward"].pop("tilt_progress", None)
+    c = AppConfig.from_dict(old)                                   # an old (v1) file
+    assert c.schema_version == CONFIG_SCHEMA_VERSION and c.episode.reward.tilt_progress == 0.5
+    c.robot.head_cog_offset_x_m = 0.012
+    c.workspace_dir = "/somewhere/else"
+    p = save_project(os.path.join(tmp, "my_robot"), c, name="My robot", notes="slope tests")
+    assert p.endswith(".bb8proj")
+    base = _cfg(tmp)
+    c2, meta = load_project(p, base=base)
+    assert meta["name"] == "My robot" and c2.robot.head_cog_offset_x_m == 0.012
+    assert c2.workspace_dir == tmp                                 # PC-specific parts come from this PC
+
+
+def test_sensitivity_and_log_replay():
+    from classical_controller import controller_from_config
+    from replay import explain_gap, load_run_log, replay_log, simulated_run_log, write_run_log
+    from sensitivity import PARAMS, changed_config
+    c = default_config()
+    # every value in the sensitivity list really changes the simulated robot
+    hm = [x for x in PARAMS if x[0] == "Head mass"][0]
+    c2 = changed_config(c, hm[1], hm[2], hm[3], 1.0, 10.0)
+    e1, e2 = BB8BalanceEnv(c, seed=0), BB8BalanceEnv(c2, seed=0)
+    for e in (e1, e2):
+        e.set_difficulty(0.0)
+        e.reset(seed=0)
+    assert e2.p["head_mass"] > e1.p["head_mass"] * 1.05
+    # replay: a simulated run matches the simulator; a wrong CoM value shows up as a gap and is named
+    tmp = tempfile.mkdtemp()
+    log = simulated_run_log(c, controller_from_config(c), seconds=4.0)
+    path = write_run_log(os.path.join(tmp, "run.csv"), log)
+    L = load_run_log(path)
+    good = replay_log(c, L, window_s=0.5)
+    bad_cfg = c.copy()
+    bad_cfg.robot.head_cog_offset_x_m += 0.015
+    bad = replay_log(bad_cfg, L, window_s=0.5)
+    assert good.end_error_deg < 1.0 and bad.end_error_deg > 2 * good.end_error_deg, (good.summary(), bad.summary())
+    params = [x for x in PARAMS if x[0] in ("Head CoM offset (front)", "Ball mass", "Wheel diameter")]
+    rows = explain_gap(bad_cfg, L, percent=10.0, params=params)
+    assert rows[0]["label"] == "Head CoM offset (front)" and rows[0]["best_sign"] < 0
+
+
+def test_training_queue_store():
+    from training_queue import TrainingQueue
+    tmp = tempfile.mkdtemp()
+    q = TrainingQueue(tmp)
+    c = _cfg(tmp)
+    a = q.add(c, "first")
+    c.training.total_timesteps = 1234
+    b = q.add(c, "second")
+    q.move(b.id, -1)
+    assert [i.name for i in q.items] == ["second", "first"] and q.next_item().name == "second"
+    q.mark(q.next_item(), "running", os.path.join(tmp, "s1"))
+    q2 = TrainingQueue(tmp)                                   # app restarted during the run
+    assert [i.state for i in q2.items] == ["stopped", "waiting"] and q2.items[0].session_dir.endswith("s1")
+    assert q2.items[0].cfg().training.total_timesteps == 1234 and "1,234 steps" in q2.items[0].describe()
+    q2.requeue(q2.items[0].id)
+    q2.remove(a.id)
+    assert [i.state for i in q2.items] == ["waiting"]
 
 
 if __name__ == "__main__":

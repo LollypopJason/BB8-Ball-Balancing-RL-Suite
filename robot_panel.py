@@ -108,7 +108,11 @@ class RobotPanel(QtWidgets.QWidget):
         self.btn_geom.clicked.connect(self.send_geometry)
         self.btn_log = QtWidgets.QPushButton("Get last run log")
         self.btn_log.clicked.connect(self.fetch_log)
-        for i, b in enumerate((self.btn_policy, self.btn_geom, self.btn_log)):
+        self.btn_cmp = QtWidgets.QPushButton("Compare log with simulator…")
+        self.btn_cmp.setToolTip("Replays the robot's wheel commands in the simulator: how well does the model "
+                                "predict this robot? (works offline with any saved run log)")
+        self.btn_cmp.clicked.connect(lambda: self.mw.open_replay(getattr(self, "last_log", None)))
+        for i, b in enumerate((self.btn_policy, self.btn_geom, self.btn_log, self.btn_cmp)):
             h.addWidget(b, i // 2, i % 2)
         v.addWidget(g)
         # ---- run
@@ -330,8 +334,9 @@ class RobotPanel(QtWidgets.QWidget):
         p = os.path.join(d, f"jetson_run_log_{timestamp()}.csv")
         with open(p, "wb") as f:
             f.write(data)
-        self._say(f"Run log saved: {p}")
+        self._say(f"Run log saved: {p}  (Tools → Compare robot log with simulator)")
         self.mw.log(f"Robot run log -> {p}")
+        self.last_log = p
 
     # ------------------------------------------------------------------ runs
     def run_args(self, test: str = "", controller: str = "classical", seconds: float = 0.0, **extra) -> dict:

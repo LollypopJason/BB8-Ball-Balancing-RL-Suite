@@ -29,6 +29,7 @@ import json
 import math
 import multiprocessing as mp
 import os
+import shutil
 import queue
 import sys
 import time
@@ -1229,6 +1230,11 @@ def _training_loop(cfg: AppConfig, msg_q, cmd_q, pause_ev, stop_ev, resume_path,
             export_onnx(snap, onnx_p)
             snap.save_json(os.path.join(ws, "best_policy.json"))
             self.model.save(os.path.join(session_dir, "best_model.zip"))
+            try:                    # every session keeps its own best policy (queued runs share the workspace)
+                shutil.copy2(onnx_p, os.path.join(session_dir, "best_policy.onnx"))
+                shutil.copy2(os.path.join(ws, "best_policy.json"), os.path.join(session_dir, "best_policy.json"))
+            except OSError:
+                pass
             _send(msg_q, {"type": "best", "path": onnx_p, "mean_return": mean_ret, "timesteps": self.num_timesteps,
                           "difficulty": self.difficulty, "req": req})
 

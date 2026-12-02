@@ -87,7 +87,9 @@ While a run is active a banner sits above the 3D view (in every view mode):
 * What it is doing: *Warm start* (with the phase), *Training*, *Paused* (amber border), *Stopping*.
 * A progress bar, steps done of total with %, steps/s, time left, time running.
 * Episodes so far, curriculum difficulty, and the last evaluation (survival, falls, *new best*).
-* *Show progress* (jumps to the training curves), *Pause / Resume*, *Stop*.
+* *Training console* (the live agent view; *Back to 3D view* returns), *Pause training*, *Stop training*.
+  (Later round: *Show progress* was replaced by the console, the time left is smoothed over the last minute, and
+  everything belonging to the run is outlined in the banner colour.)
 * The window title shows `Training 42 %`, so it is visible in the task bar too.
 * When the run ends the banner says so (*Training finished*, *Training stopped with an error*, *Training
   killed*) until you dismiss it.
@@ -118,7 +120,7 @@ Defined once in `config_and_distributions.THEMES`; the stylesheet and all plots 
 | `border` | `#2e3748` | `#cbd2de` | outlines |
 | `text` / `muted` | `#e2e7f0` / `#8b97ab` | `#1a2232` / `#5a667a` | text / secondary text |
 | `accent` | `#ff8a1f` | `#d96800` | BB-8 orange: primary action, running training |
-| `accent2` | `#35a7ff` | `#0b6bcb` | state and selection |
+| `accent2` | `#35a7ff` | `#0b6bcb` | state and selection; labels of settings changed from the default |
 | `btn_top` / `btn_border` | `#353f52` / `#5a677f` | `#ffffff` / `#8f9bb0` | optional buttons |
 | `imp_top` / `imp_border` | `#235a8f` / `#5cb8ff` | `#e6f1fd` / `#0b6bcb` | important buttons |
 | `dis_bg` / `dis_text` | `#1a1f27` / `#5c6779` | `#eef0f4` / `#a6aebb` | disabled buttons |

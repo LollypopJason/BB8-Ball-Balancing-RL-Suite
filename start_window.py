@@ -470,6 +470,7 @@ class StartWindow(QtWidgets.QDialog):
         self.btn_open.setObjectName("accent")
         self.btn_open.clicked.connect(self.open_selected)
         self.btn_resume = QtWidgets.QPushButton("Open and continue training")
+        self.btn_resume.setObjectName("important")
         self.btn_resume.clicked.connect(lambda: self.open_selected(resume=True))
         self.btn_folder = QtWidgets.QPushButton("Show in folder")
         self.btn_folder.clicked.connect(self._show_in_folder)

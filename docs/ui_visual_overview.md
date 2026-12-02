@@ -92,6 +92,21 @@ While a run is active a banner sits above the 3D view (in every view mode):
 * When the run ends the banner says so (*Training finished*, *Training stopped with an error*, *Training
   killed*) until you dismiss it.
 
+## Part 4 – Buttons
+
+Buttons looked almost like the input fields next to them, disabled buttons barely differed from enabled ones,
+and toolbar buttons had no border at all. Now there are three tiers you can tell apart at a glance:
+
+| Tier | Looks like | Used for |
+|---|---|---|
+| Main action | Orange fill, bold | One per panel: *Start*, *Train*, *Next*, *Open* in the start window |
+| Important | Blue fill and border, bold | Actions that apply, connect, run or stop: *Run sim*, *Stop*, *Connect*, *Apply properties*, *Apply XML & Recompile*, *Simulate episode*, *Run on the real bench*, *Send trained policy*, *Compare*, *Upload* |
+| Optional | Raised grey with a clear border, normal weight | Everything else (exports, presets, pause/resume, reset, show in folder) |
+| Disabled | Flat, grey text | Any tier while it cannot be used |
+| Danger | Red | *Reset & kill workers*, *E-STOP*, *Stop motor* |
+
+![Buttons in both themes](img/ui/buttons.png)
+
 ## Theme tokens (current)
 
 Defined once in `config_and_distributions.THEMES`; the stylesheet and all plots use them.
@@ -104,5 +119,8 @@ Defined once in `config_and_distributions.THEMES`; the stylesheet and all plots 
 | `text` / `muted` | `#e2e7f0` / `#8b97ab` | `#1a2232` / `#5a667a` | text / secondary text |
 | `accent` | `#ff8a1f` | `#d96800` | BB-8 orange: primary action, running training |
 | `accent2` | `#35a7ff` | `#0b6bcb` | state and selection |
+| `btn_top` / `btn_border` | `#353f52` / `#5a677f` | `#ffffff` / `#8f9bb0` | optional buttons |
+| `imp_top` / `imp_border` | `#235a8f` / `#5cb8ff` | `#e6f1fd` / `#0b6bcb` | important buttons |
+| `dis_bg` / `dis_text` | `#1a1f27` / `#5c6779` | `#eef0f4` / `#a6aebb` | disabled buttons |
 | `ok` / `danger` | `#3ccf7e` / `#e5484d` | `#1b8a4b` / `#c62828` | status |
 | `warn` / `warn_bg` | `#ffb300` / `#2e2408` | `#a86400` / `#fff4d6` | paused training, robot prompts |

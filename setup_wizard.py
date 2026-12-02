@@ -648,6 +648,7 @@ class SetupTrainingWizard(QtWidgets.QDialog):
         self.btn_back.clicked.connect(lambda: self._go_to_step(self.session.current_step - 1))
         nav.addWidget(self.btn_back)
         self.btn_apply = QtWidgets.QPushButton("Apply Changes to Simulator")
+        self.btn_apply.setObjectName("important")
         self.btn_apply.setToolTip("Push all wizard settings into the main simulator & 3D viewport now")
         self.btn_apply.clicked.connect(self.apply_to_main_app)
         nav.addWidget(self.btn_apply)
@@ -1168,6 +1169,7 @@ class SetupTrainingWizard(QtWidgets.QDialog):
         self.btn_w_resume = QtWidgets.QPushButton("Resume")
         self.btn_w_resume.clicked.connect(self.mw.resume_training)
         self.btn_w_stop = QtWidgets.QPushButton("Stop")
+        self.btn_w_stop.setObjectName("important")
         self.btn_w_stop.clicked.connect(self.mw.stop_training)
         for b in (self.btn_w_start, self.btn_w_pause, self.btn_w_resume, self.btn_w_stop):
             brow.addWidget(b)

@@ -404,10 +404,13 @@ class VerificationDialog(QtWidgets.QDialog):
         right.addWidget(g)
         hb = QtWidgets.QHBoxLayout()
         self.btn_pred = QtWidgets.QPushButton("Compute simulator prediction")
+        self.btn_pred.setObjectName("important")
         self.btn_import = QtWidgets.QPushButton("Import runner result (.json)…")
         self.btn_cmp = QtWidgets.QPushButton("Compare")
+        self.btn_cmp.setObjectName("important")
         self.btn_cmp.setObjectName("accent")
         self.btn_apply = QtWidgets.QPushButton("Apply to configuration")
+        self.btn_apply.setObjectName("important")
         for b in (self.btn_pred, self.btn_import, self.btn_cmp, self.btn_apply):
             hb.addWidget(b)
         right.addLayout(hb)

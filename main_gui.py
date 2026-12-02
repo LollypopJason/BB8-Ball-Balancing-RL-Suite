@@ -152,6 +152,7 @@ class MjViewport(QtWidgets.QWidget):
         lay.addWidget(self._fail_msg)
         row = QtWidgets.QHBoxLayout()
         self.btn_software = QtWidgets.QPushButton("Use software rendering (restart)")
+        self.btn_software.setObjectName("important")
         self.btn_software.clicked.connect(self.softwareRenderingRequested.emit)
         self.btn_software.setVisible(not render_setup.STATE["mode"].startswith("software"))
         retry = QtWidgets.QPushButton("Try again")
@@ -1432,6 +1433,7 @@ class MainWindow(QtWidgets.QMainWindow):
         tb.addSeparator()
         self.play_act = QtGui.QAction("▶ Run sim", self, triggered=self.toggle_sim)
         tb.addAction(self.play_act)
+        tb.widgetForAction(self.play_act).setObjectName("important")
         tb.addAction(QtGui.QAction("Reset episode", self, triggered=self.reset_episode))
         tb.addAction(QtGui.QAction("Push", self, triggered=self.manual_push, toolTip="Apply a random push to the head"))
         tb.addSeparator()
@@ -1507,6 +1509,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.tb_pause = QtWidgets.QPushButton("Pause")
         self.tb_pause.clicked.connect(self._banner_pause_resume)
         self.tb_stop = QtWidgets.QPushButton("Stop")
+        self.tb_stop.setObjectName("important")
         self.tb_stop.clicked.connect(self.stop_training)
         self.tb_close = QtWidgets.QPushButton("Dismiss")
         self.tb_close.clicked.connect(lambda: b.setVisible(False))
@@ -2236,6 +2239,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.btn_pause = QtWidgets.QPushButton("Pause")
         self.btn_resume = QtWidgets.QPushButton("Resume")
         self.btn_stop = QtWidgets.QPushButton("Stop")
+        self.btn_stop.setObjectName("important")
         self.btn_save = QtWidgets.QPushButton("Save session…")
         self.btn_load = QtWidgets.QPushButton("Open session…")
         for i, (b, fn) in enumerate(((self.btn_start, self.start_training), (self.btn_pause, self.pause_training),
@@ -2292,6 +2296,7 @@ class MainWindow(QtWidgets.QMainWindow):
         v.addWidget(g)
         hb = QtWidgets.QHBoxLayout()
         b = QtWidgets.QPushButton("Apply properties")
+        b.setObjectName("important")
         b.clicked.connect(self.apply_properties)
         hb.addWidget(b)
         b = QtWidgets.QPushButton("Clear highlight")
@@ -2308,6 +2313,8 @@ class MainWindow(QtWidgets.QMainWindow):
         for txt, fn in (("Apply XML && Recompile", self.apply_xml), ("Edit full model XML", self.show_full_xml),
                         ("Revert to procedural", self.revert_xml)):
             b = QtWidgets.QPushButton(txt)
+            if fn == self.apply_xml:
+                b.setObjectName("important")
             b.clicked.connect(fn)
             hb.addWidget(b)
         gl.addLayout(hb)
@@ -2322,6 +2329,7 @@ class MainWindow(QtWidgets.QMainWindow):
         for i, cbx in enumerate(self.bind_wheels):
             f.addRow(f"Wheel {i + 1} joint", cbx)
         b = QtWidgets.QPushButton("Bind sensors/actuators && recompile")
+        b.setObjectName("important")
         b.clicked.connect(self.apply_bindings)
         f.addRow(b)
         v.addWidget(g)

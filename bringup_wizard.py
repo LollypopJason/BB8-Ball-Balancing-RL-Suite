@@ -132,6 +132,7 @@ class BringupWizard(QtWidgets.QDialog):
         self.btn_back = QtWidgets.QPushButton("◀ Back")
         self.btn_skip = QtWidgets.QPushButton("Skip this step")
         self.btn_done = QtWidgets.QPushButton("Mark as done")
+        self.btn_done.setObjectName("important")
         self.btn_next = QtWidgets.QPushButton("Next ▶")
         self.btn_next.setObjectName("accent")
         self.btn_reset = QtWidgets.QPushButton("Start over…")

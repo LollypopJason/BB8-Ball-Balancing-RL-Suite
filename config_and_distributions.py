@@ -899,12 +899,21 @@ THEMES: Dict[str, Dict[str, str]] = {
         "text": "#e2e7f0", "muted": "#8b97ab", "accent": "#ff8a1f", "accent2": "#35a7ff",
         "danger": "#e5484d", "ok": "#3ccf7e", "plot_bg": "#0e1116", "plot_fg": "#aab3c2",
         "warn": "#ffb300", "warn_bg": "#2e2408",
+        # buttons: optional (raised grey), important (blue), disabled (flat)
+        "btn_top": "#353f52", "btn_bot": "#2a3242", "btn_border": "#5a677f", "btn_hover": "#3d495f",
+        "imp_top": "#235a8f", "imp_bot": "#1b4a77", "imp_border": "#5cb8ff", "imp_text": "#ffffff",
+        "acc_bot": "#e8760f", "acc_border": "#ffb066", "acc_text": "#111419",
+        "dis_bg": "#1a1f27", "dis_text": "#5c6779", "dis_border": "#2a313e",
     },
     "light": {
         "bg": "#f2f4f8", "panel": "#ffffff", "panel2": "#eaedf3", "hover": "#dfe5ef", "border": "#cbd2de",
         "text": "#1a2232", "muted": "#5a667a", "accent": "#d96800", "accent2": "#0b6bcb",
         "danger": "#c62828", "ok": "#1b8a4b", "plot_bg": "#ffffff", "plot_fg": "#333a46",
         "warn": "#a86400", "warn_bg": "#fff4d6",
+        "btn_top": "#ffffff", "btn_bot": "#e9edf3", "btn_border": "#8f9bb0", "btn_hover": "#f4f8fe",
+        "imp_top": "#e6f1fd", "imp_bot": "#d2e6fa", "imp_border": "#0b6bcb", "imp_text": "#08427f",
+        "acc_bot": "#c25d00", "acc_border": "#9c4b00", "acc_text": "#ffffff",
+        "dis_bg": "#eef0f4", "dis_text": "#a6aebb", "dis_border": "#d8dde5",
     },
 }
 PLOT_PENS = ["#ff8a1f", "#35a7ff", "#3ccf7e", "#e5484d", "#b07cff", "#f5d142", "#38d9d9", "#ff5fa2"]
@@ -953,26 +962,43 @@ def make_stylesheet(theme: str = "dark") -> str:
     QDockWidget::title {{ background: {t['panel2']}; padding: 6px 8px; font-weight: 600;
                           border-bottom: 1px solid {t['border']}; }}
     QToolBar {{ background: {t['panel']}; border-bottom: 1px solid {t['border']}; spacing: 6px; padding: 4px 6px; }}
-    QToolButton {{ padding: 4px 9px; border-radius: 5px; border: 1px solid transparent; }}
-    QToolButton:checked {{ background: {t['accent2']}; color: white; font-weight: 600; }}
-    QToolButton:hover {{ background: {t['hover']}; border: 1px solid {t['accent2']}; }}
+    QToolButton {{ padding: 4px 10px; border-radius: 6px; border: 1px solid {t['btn_border']}; color: {t['text']};
+                   background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {t['btn_top']}, stop:1 {t['btn_bot']}); }}
+    QToolButton:hover {{ background: {t['btn_hover']}; border-color: {t['accent2']}; }}
+    QToolButton:pressed {{ background: {t['btn_bot']}; }}
+    QToolButton:checked {{ background: {t['accent2']}; color: white; font-weight: 600; border-color: {t['accent2']}; }}
+    QToolButton:disabled {{ background: {t['dis_bg']}; color: {t['dis_text']}; border-color: {t['dis_border']}; }}
+    QToolButton#important {{ font-weight: 600; color: {t['imp_text']}; border-color: {t['imp_border']};
+        background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {t['imp_top']}, stop:1 {t['imp_bot']}); }}
+    QToolButton#important:hover {{ background: {t['imp_top']}; }}
     QStatusBar {{ background: {t['panel']}; color: {t['muted']}; border-top: 1px solid {t['border']}; }}
     QGroupBox {{ border: 1px solid {t['border']}; border-radius: 8px; margin-top: 12px; padding: 10px 8px 8px 8px;
                  background: {t['panel']}; }}
     QGroupBox::title {{ subcontrol-origin: margin; left: 10px; padding: 0 6px; color: {t['text']};
                         font-weight: 600; background: {t['panel']}; }}
-    QPushButton {{ background: {t['panel2']}; border: 1px solid {t['border']}; border-radius: 6px;
-                   padding: 5px 11px; }}
-    QPushButton:hover {{ background: {t['hover']}; border-color: {t['accent2']}; }}
-    QPushButton:pressed, QPushButton:checked {{ background: {t['accent2']}; color: white; border-color: {t['accent2']}; }}
-    QPushButton:disabled {{ color: {t['muted']}; }}
-    QPushButton#danger {{ background: {t['danger']}; color: white; font-weight: 700; border: none; }}
+    /* optional buttons: raised, clearly a button (not a field) */
+    QPushButton {{ background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {t['btn_top']}, stop:1 {t['btn_bot']});
+                   border: 1px solid {t['btn_border']}; border-radius: 6px; padding: 5px 12px; color: {t['text']};
+                   font-weight: 400; min-height: 18px; }}
+    QPushButton:hover {{ background: {t['btn_hover']}; border-color: {t['accent2']}; }}
+    QPushButton:pressed {{ background: {t['btn_bot']}; border-color: {t['accent2']}; }}
+    QPushButton:checked {{ background: {t['accent2']}; color: white; border-color: {t['accent2']}; }}
+    QPushButton:focus {{ border-color: {t['accent2']}; }}
+    /* important buttons: blue, bold */
+    QPushButton#important, QPushButton#primary {{ font-weight: 600; color: {t['imp_text']}; border: 1px solid {t['imp_border']};
+        background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {t['imp_top']}, stop:1 {t['imp_bot']}); }}
+    QPushButton#important:hover, QPushButton#primary:hover {{ background: {t['imp_top']}; border-color: {t['accent2']}; }}
+    /* the main action of a panel: orange */
+    QPushButton#accent {{ color: {t['acc_text']}; font-weight: 700; border: 1px solid {t['acc_border']};
+        background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {t['accent']}, stop:1 {t['acc_bot']}); }}
+    QPushButton#accent:hover {{ background: {t['accent']}; border-color: {t['accent2']}; }}
+    QPushButton#danger {{ background: {t['danger']}; color: white; font-weight: 700; border: 1px solid {t['danger']}; }}
     QPushButton#danger:hover {{ background: #f0595e; }}
-    QPushButton#accent {{ background: {t['accent']}; color: #111419; font-weight: 700; border: none; }}
-    QPushButton#accent:hover {{ background: #ff9c40; }}
-    QPushButton#primary {{ background: {t['accent2']}; color: white; font-weight: 600; border: none; }}
-    QPushButton#primary:hover {{ background: #4cb4ff; }}
     QPushButton#success {{ background: {t['ok']}; color: #0e1612; font-weight: 700; border: none; }}
+    /* disabled: flat and grey, whatever the tier */
+    QPushButton:disabled, QPushButton#important:disabled, QPushButton#primary:disabled, QPushButton#accent:disabled,
+    QPushButton#danger:disabled, QPushButton#success:disabled {{
+        background: {t['dis_bg']}; color: {t['dis_text']}; border: 1px solid {t['dis_border']}; font-weight: 400; }}
     QPushButton#pill {{ background: {t['panel2']}; border: 1px solid {t['border']}; border-radius: 11px;
                         padding: 2px 9px; font-size: 11px; }}
     QPushButton#pill:checked {{ background: {t['accent2']}; color: white; border-color: {t['accent2']}; }}

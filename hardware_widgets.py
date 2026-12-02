@@ -282,6 +282,7 @@ class UploadDialog(QtWidgets.QDialog):
         self.btn_download = QtWidgets.QPushButton("Download Arduino tools (~30 MB)")
         self.btn_download.clicked.connect(self.download)
         self.btn_upload = QtWidgets.QPushButton("Upload")
+        self.btn_upload.setObjectName("important")
         self.btn_upload.setObjectName("accent")
         self.btn_upload.clicked.connect(self.start_upload)
         close = QtWidgets.QPushButton("Close")

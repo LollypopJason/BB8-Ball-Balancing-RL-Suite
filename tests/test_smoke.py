@@ -522,6 +522,10 @@ def test_bench_rl_training_and_kit():
     assert not [m for m in msgs if m["type"] == "error"], [m["trace"] for m in msgs if m["type"] == "error"]
     evals = [m for m in msgs if m["type"] == "eval"]
     assert evals and all("error_unit" in m for m in evals)
+    # trained from scratch: the evaluation before any training is only a baseline, never the saved model
+    assert evals[0]["timesteps"] == 0 and evals[0].get("baseline") and not evals[0]["improved"]
+    bests = [m for m in msgs if m["type"] == "best"]
+    assert bests and all(m["timesteps"] > 0 for m in bests), [m["timesteps"] for m in bests]
     ws = os.path.join(c.workspace_dir, "stepper_bench_rl")
     best = os.path.join(ws, "best_policy.onnx")
     assert os.path.isfile(best) and not os.path.isfile(os.path.join(c.workspace_dir, "best_policy.onnx"))

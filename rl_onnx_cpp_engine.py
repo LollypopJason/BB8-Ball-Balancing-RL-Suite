@@ -1009,7 +1009,8 @@ def _training_loop(cfg: AppConfig, msg_q, cmd_q, pause_ev, stop_ev, resume_path,
                                          f"session {session_dir}"})
     algo = PPO if tc.algorithm.upper() == "PPO" else SAC
     hidden = list(cfg.network.hidden_layers)
-    warm = tc.warm_start == "bc_classical" and not (resume_path and os.path.isfile(resume_path)) \
+    resumed = bool(resume_path and os.path.isfile(resume_path))
+    warm = tc.warm_start == "bc_classical" and not resumed \
         and not is_bench_task(cfg)               # the bench task is learned from scratch (no teacher needed)
     if is_bench_task(cfg):
         _send(msg_q, {"type": "log", "text": f"Stepper bench task '{cfg.bench_rl.task}': PPO from scratch, "
@@ -1117,7 +1118,10 @@ def _training_loop(cfg: AppConfig, msg_q, cmd_q, pause_ev, stop_ev, resume_path,
             active - also on robots shifted by it; the score is the WORSE of the two."""
             nominal = cfg.copy()
             nominal.uncertainty.percent = 0.0
-            ev = evaluate_policy(policy_fn, nominal, episodes=tc.eval_episodes, seed=777,
+            # bench episodes are cheap, and 8 benches were too few: an early network trained on easy benches
+            # scored 0 stalls on them and was kept, while it stalled on 1 in 4 other benches at full difficulty
+            n_eval = max(tc.eval_episodes, 32) if is_bench_task(cfg) else tc.eval_episodes
+            ev = evaluate_policy(policy_fn, nominal, episodes=n_eval, seed=777,
                                  difficulty=self.difficulty, max_seconds=tc.eval_seconds)
             score, extra = self._score(ev), {}
             if getattr(tc, "select_on_worst", True) and cfg.uncertainty.percent > 0 and not is_bench_task(cfg):
@@ -1154,6 +1158,15 @@ def _training_loop(cfg: AppConfig, msg_q, cmd_q, pause_ev, stop_ev, resume_path,
             """Deterministic evaluation on fixed seeds at the current difficulty. 'Best' = fewest falls,
             then a score from survival, drift and tilt - noisy training returns are NOT used for this."""
             score, ev, extra = self._eval_score(SB3PolicyFn(self.model, cfg))
+            if self.num_timesteps == 0 and not warm and not resumed:
+                # nothing has been learned yet (no warm start): this is only the baseline. Saving it as the
+                # "best model" would hand out an untrained network if training is stopped early.
+                self.baseline = score
+                _send(msg_q, {"type": "eval", "timesteps": 0, "difficulty": self.difficulty, "score": score,
+                              "improved": False, "baseline": True, **ev, **extra})
+                _send(msg_q, {"type": "log", "text": f"Untrained network (before any training): score {score:.1f}"
+                                                     f" - the baseline to beat; it is not saved as a model"})
+                return
             improved = score > self.best
             _send(msg_q, {"type": "eval", "timesteps": self.num_timesteps, "difficulty": self.difficulty,
                           "score": score, "improved": improved, **ev, **extra})
@@ -1162,6 +1175,9 @@ def _training_loop(cfg: AppConfig, msg_q, cmd_q, pause_ev, stop_ev, resume_path,
                 self.best = score
                 self.best_snap = snapshot_from_sb3(self.model, cfg)
                 self.export_best(score)
+                if getattr(self, "baseline", None) is not None:
+                    _send(msg_q, {"type": "log", "text": f"Trained network saved after {self.num_timesteps:,} steps:"
+                                                         f" score {score:.1f} (untrained: {self.baseline:.1f})"})
 
         def _score(self, ev) -> float:
             if "score" in ev:                    # task-specific score (stepper bench)

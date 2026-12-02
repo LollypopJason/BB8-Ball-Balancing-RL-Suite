@@ -78,6 +78,18 @@ def main():
             bad.append(txt)
     assert not bad, bad
     wiz.close()
+    # lengths are shown in mm but stored in metres
+    mm = [sp for sp in win.cfg_tabs.widget(0).findChildren(QtWidgets.QDoubleSpinBox) if sp.suffix() == " mm"]
+    wd = next(sp for sp in mm if abs(sp.value() - 58.0) < 1e-6)            # wheel diameter
+    wd.setValue(60.0)
+    assert abs(win.cfg.robot.wheel_diameter_m - 0.060) < 1e-9, win.cfg.robot.wheel_diameter_m
+    wd.setValue(58.0)
+    # the help area shows the description of the field you point at
+    win._show_field_help(wd)
+    assert "Wheel diameter" in win.help_panel.text() and len(win.help_panel.text()) > 40
+    win.telemetry.fixed.setChecked(True)
+    assert win.telemetry.plots[0][0].getViewBox().viewRange()[1] == [-10, 10]
+    win.telemetry.fixed.setChecked(False)
     win.toggle_sim()                                   # Run Sim
     pump(app, 1.0)
     env = win.sim
@@ -160,6 +172,10 @@ def main():
     u = win.cfg.uncertainty
     assert (u.percent, u.episode_fraction, u.start_after_steps) == (5.0, 1.0, 512), u
     win.start_training()
+    # the running training is impossible to miss: banner above the 3D view + progress in the window title
+    assert win.train_banner.isVisibleTo(win) and win.tb_stop.isVisibleTo(win), "no training banner"
+    assert "Training" in win.windowTitle()
+    seen_states = set()
     acks = []
     assert wait_until(app, lambda: any("Warm start done" in b.text() for b in [win.log_box.document().lastBlock()])
                       or "warm-start" not in win.train_lbl.text() and win.train_plots.steps, 240)
@@ -170,10 +186,41 @@ def main():
     t0 = time.time()
     while (win.trainer.running or win.trainer.msg_q is not None and not win.train_plots.steps) and time.time() - t0 < 180:
         pump(app, 0.2)
+        seen_states.add(win.tb_state.text())
         if not win.trainer.running:
             break
     pump(app, 1.0)
     assert win.train_plots.steps, "no training episodes received"
+    assert seen_states & {"Training", "Warm start"}, seen_states
+    assert wait_until(app, lambda: win.tb_state.text() == "Training finished", 30), win.tb_state.text()
+    assert win.tb_close.isVisibleTo(win) and not win.tb_stop.isVisibleTo(win)
+    assert "Training" not in win.windowTitle(), win.windowTitle()
+    win.tb_close.click()
+    assert not win.train_banner.isVisibleTo(win)
+
+    # start window: the run just made is in the session browser (with its picture) and opens from there
+    from start_window import StartWindow
+    sess_dir = win.trainer.session_dir
+    assert os.path.isfile(os.path.join(sess_dir, "thumbnail.png")), "no session thumbnail"
+    sw = StartWindow(win, win.cfg.workspace_dir, win.settings, G.APP_NAME, G.APP_VERSION)
+    found = [it for it in sw.items if os.path.abspath(it.path) == os.path.abspath(sess_dir)]
+    assert found and found[0].steps > 0 and found[0].thumbnail and found[0].episodes > 0, found
+    sw.btn_details.setChecked(True)
+    assert sw.details_view.topLevelItemCount() >= 1 and sw.selected() is not None
+    sw.btn_icons.setChecked(True)
+    sw.search.setText("no such session xyz")
+    assert sw.stack.currentWidget() is sw.empty_lbl
+    sw.search.setText("")
+    for i in range(sw.icons.count()):
+        if os.path.abspath(sw.icons.item(i).data(QtCore.Qt.UserRole).path) == os.path.abspath(sess_dir):
+            sw.icons.setCurrentRow(i)
+    assert sw.selected() is not None and os.path.abspath(sw.selected().path) == os.path.abspath(sess_dir)
+    sw.open_selected()
+    assert sw.choice == ("session", sw.selected().path)
+    win.apply_start_choice(*sw.choice)
+    assert os.path.abspath(win.loaded_session_dir) == os.path.abspath(sess_dir) and win.resume_path
+    win.apply_start_choice("new")
+    assert win.loaded_session_dir is None and win.cfg.model_type == "bb8"
     log = win.log_box.toPlainText()
     assert "uncertainty" in log.lower() and "5" in log, "scheduled uncertainty never switched on"
     assert any(ln.pen.color().name() == "#ff5fa2" for _, ln in win.train_plots.markers), \

@@ -898,11 +898,13 @@ THEMES: Dict[str, Dict[str, str]] = {
         "bg": "#111419", "panel": "#181d25", "panel2": "#202632", "hover": "#283040", "border": "#2e3748",
         "text": "#e2e7f0", "muted": "#8b97ab", "accent": "#ff8a1f", "accent2": "#35a7ff",
         "danger": "#e5484d", "ok": "#3ccf7e", "plot_bg": "#0e1116", "plot_fg": "#aab3c2",
+        "warn": "#ffb300", "warn_bg": "#2e2408",
     },
     "light": {
         "bg": "#f2f4f8", "panel": "#ffffff", "panel2": "#eaedf3", "hover": "#dfe5ef", "border": "#cbd2de",
         "text": "#1a2232", "muted": "#5a667a", "accent": "#d96800", "accent2": "#0b6bcb",
         "danger": "#c62828", "ok": "#1b8a4b", "plot_bg": "#ffffff", "plot_fg": "#333a46",
+        "warn": "#a86400", "warn_bg": "#fff4d6",
     },
 }
 PLOT_PENS = ["#ff8a1f", "#35a7ff", "#3ccf7e", "#e5484d", "#b07cff", "#f5d142", "#38d9d9", "#ff5fa2"]
@@ -957,7 +959,7 @@ def make_stylesheet(theme: str = "dark") -> str:
     QStatusBar {{ background: {t['panel']}; color: {t['muted']}; border-top: 1px solid {t['border']}; }}
     QGroupBox {{ border: 1px solid {t['border']}; border-radius: 8px; margin-top: 12px; padding: 10px 8px 8px 8px;
                  background: {t['panel']}; }}
-    QGroupBox::title {{ subcontrol-origin: margin; left: 10px; padding: 0 6px; color: {t['accent']};
+    QGroupBox::title {{ subcontrol-origin: margin; left: 10px; padding: 0 6px; color: {t['text']};
                         font-weight: 600; background: {t['panel']}; }}
     QPushButton {{ background: {t['panel2']}; border: 1px solid {t['border']}; border-radius: 6px;
                    padding: 5px 11px; }}
@@ -986,7 +988,8 @@ def make_stylesheet(theme: str = "dark") -> str:
                     border-bottom: none; border-top-left-radius: 5px; border-top-right-radius: 5px;
                     margin-right: 2px; color: {t['muted']}; }}
     QTabBar::tab:hover {{ color: {t['text']}; background: {t['hover']}; }}
-    QTabBar::tab:selected {{ background: {t['panel']}; color: {t['accent']}; font-weight: 600; }}
+    QTabBar::tab:selected {{ background: {t['panel']}; color: {t['text']}; font-weight: 600;
+                             border-bottom: 2px solid {t['accent2']}; }}
     QTreeWidget, QTableWidget, QListWidget {{ background: {t['panel']}; border: 1px solid {t['border']};
                     border-radius: 5px; alternate-background-color: {t['panel2']}; }}
     QListWidget::item {{ padding: 5px 7px; border-radius: 4px; }}
@@ -995,13 +998,32 @@ def make_stylesheet(theme: str = "dark") -> str:
     QSlider::groove:horizontal {{ height: 6px; background: {t['panel2']}; border-radius: 3px;
                                   border: 1px solid {t['border']}; }}
     QSlider::sub-page:horizontal {{ background: {t['accent2']}; border-radius: 3px; }}
-    QSlider::handle:horizontal {{ background: {t['accent']}; width: 14px; margin: -5px 0; border-radius: 7px; }}
+    QSlider::handle:horizontal {{ background: {t['panel']}; border: 2px solid {t['accent2']}; width: 12px;
+                                  margin: -5px 0; border-radius: 7px; }}
     QProgressBar {{ border: 1px solid {t['border']}; border-radius: 5px; text-align: center;
                     background: {t['panel2']}; min-height: 16px; }}
     QProgressBar::chunk {{ background: {t['accent2']}; border-radius: 4px; }}
-    QLabel#muted {{ color: {t['muted']}; }}
+    QLabel#muted {{ color: {t['muted']}; font-size: 11px; }}
+    QLabel#h1 {{ font-size: 16px; font-weight: 600; }}
+    QLabel#helpPanel {{ background: {t['panel']}; border: 1px solid {t['border']}; border-radius: 6px; padding: 6px 8px;
+                        color: {t['text']}; }}
+    QLabel#h2 {{ font-size: 13px; font-weight: 600; color: {t['muted']}; padding-top: 2px; }}
+    QLabel#tileTitle {{ font-size: 13px; font-weight: 600; }}
+    QFrame#tile, QFrame#tilePrimary {{ background: {t['panel']}; border: 1px solid {t['border']}; border-radius: 6px; }}
+    QFrame#tilePrimary {{ border-left: 3px solid {t['accent']}; }}
+    QFrame#tile:hover, QFrame#tilePrimary:hover, QFrame#tile:focus, QFrame#tilePrimary:focus {{
+        border-color: {t['accent2']}; background: {t['panel2']}; }}
+    QListWidget#places {{ background: {t['panel']}; }}
+    QPushButton#estop {{ background: {t['danger']}; color: white; font-weight: 700; font-size: 15px; border: none; }}
+    QPushButton#estop:disabled {{ background: {t['panel2']}; color: {t['muted']}; border: 1px solid {t['border']}; }}
+    QFrame#promptBox {{ background: {t['warn_bg']}; border: 1px solid {t['warn']}; border-radius: 6px; }}
+    QFrame#trainBanner {{ background: {t['panel']}; border: 1px solid {t['accent']}; border-left: 4px solid {t['accent']};
+                          border-radius: 6px; }}
+    QFrame#trainBanner[paused="true"] {{ border-color: {t['warn']}; }}
+    QLabel#trainState {{ font-size: 13px; font-weight: 700; color: {t['accent']}; }}
+    QLabel#trainNumbers {{ font-size: 12px; }}
     QLabel#badge {{ background: {t['panel2']}; border: 1px solid {t['border']}; border-radius: 10px;
-                    padding: 2px 9px; font-size: 11px; font-weight: 600; color: {t['accent']}; }}
+                    padding: 2px 9px; font-size: 11px; font-weight: 600; color: {t['text']}; }}
     QLabel#badgeOk {{ background: {t['panel2']}; border: 1px solid {t['ok']}; border-radius: 10px;
                       padding: 2px 9px; font-size: 11px; font-weight: 600; color: {t['ok']}; }}
     QFrame#card {{ background: {t['panel']}; border: 1px solid {t['border']}; border-radius: 8px; }}

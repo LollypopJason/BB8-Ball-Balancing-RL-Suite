@@ -33,7 +33,7 @@ native Qt widget.
 13. [Engineering compromises & known limitations](#13-engineering-compromises--known-limitations)
 
 Review of the Gemini branch and the improvement plan: [`docs/gemini_review.md`](docs/gemini_review.md).
-Visual review of the app (what was fixed, what could be improved next): [`docs/ui_visual_overview.md`](docs/ui_visual_overview.md).
+Visual review of the app (fixes, improvements, start window, training banner): [`docs/ui_visual_overview.md`](docs/ui_visual_overview.md).
 
 ---
 
@@ -85,12 +85,13 @@ Visual review of the app (what was fixed, what could be improved next): [`docs/u
 | `deployment_jetson/arduino_stepper_bench/` | Arduino sketch for the bench (TMC2208 STEP/DIR + AS5600), same profiles as the simulator |
 | `tools/fake_bench_arduino.py` | Virtual bench Arduino (serial pty) answering with the simulation - try the bench without hardware |
 | `gui_addons.py` | Tooltips, overlays, camera presets, screenshot/video export, verification & plugin dialogs, C++ export dialog and guide viewer, help |
+| `start_window.py` | Start window: new model / wizard / bench, and the saved-session browser (icons and details views, preview, rename, delete) |
 | `cpp_guide.py` | Implementation guide for an exported C++ policy: Markdown guide, example control loop, input/output diagram |
 | `deployment_jetson/jetson_agent.py`, `robot_link.py`, `robot_panel.py` | Robot agent on the Jetson (fixed command set, access key, safety stop on disconnect), its client, and the *Robot (Jetson)* tab: upload, start/stop, prompts, live telemetry, E-STOP; plus a simulated robot on the PC |
 | `setup_wizard.py` | *Training setup wizard (simulator)*: robot, head CoM offset and shape, robustness criteria, parameter uncertainty, reward, training and export in 8 steps; sessions saved as `.bb8wizard.json` |
 | `bringup_wizard.py` | Step-by-step hardware bring-up (bench → sensors → motors → first balance) with automatic test runs, PASS/CHECK and saved progress |
 | `arduino_tools.py`, `hardware_widgets.py` | Arduino port detection, sketch upload via `arduino-cli`, wiring diagrams (bench and robot) |
-| `bench_rl_env.py`, `bench_rl_panel.py` | Reinforcement-learning tasks on the stepper bench (turn to target angles / follow speeds without losing steps), baselines, closed-loop run on the real bench; the *Train this bench* section of the Stepper Bench tab |
+| `bench_rl_env.py`, `bench_rl_panel.py` | Reinforcement-learning tasks on the stepper bench (turn to target angles / follow speeds without losing steps), baselines, closed-loop run on the real bench; the *Train this bench* section of the Bench tab |
 | `bench_c_export.py`, `deployment_jetson/bench_jetson/` | Trained bench network as plain C + a JETGPIO program that runs it closed loop on the Jetson Nano (TMC2208 STEP/DIR/EN/MS, AS5600 over I²C); `your_driver_fixed/` = the corrected TMC2208_Driver.c/.h |
 | `diy_ppo/` | Kit to train your own PPO on the bench: `stepper_bench.xml` (+ rig and robot XML), PPO from scratch, Stable-Baselines3 version, XML-only env |
 | `friendly_errors.py`, `render_setup.py` | Plain-language error messages; software OpenGL fallback for the 3D view |
@@ -124,7 +125,9 @@ On first start the app creates `./workspace/` and — because no `.onnx` exists 
 `workspace/initial_policy.onnx` (+ `.json`), a tanh network with orthogonal (or Xavier) weights.
 Training is initialised **from these exact weights**, so every run starts from a valid, inspectable ONNX file.
 
-The simulation starts **paused**: press **▶ Run Sim** (or Space) when you want it to run.
+The app opens with a **start window**: a new BB-8 model, the training setup wizard, the stepper bench, or a
+saved session from the session browser (see §3). The simulation starts **paused**: press **▶ Run sim** (or Space)
+when you want it to run.
 New here? *File → Training setup wizard (simulator)* (Ctrl+Shift+W) walks through robot, robustness and
 training step by step.
 
@@ -138,6 +141,27 @@ short multi-process training run).
 
 ## 3. Using the desktop app
 
+### Start window
+Shown when the app opens (checkbox *Show this window when the app starts*; *File → Start window…*, Ctrl+Shift+N,
+brings it back; `--no-start-window` skips it once).
+
+* **New** – *New BB-8 model* (factory defaults), *Training setup wizard*, *Stepper bench*. **Open** – a
+  configuration file or a session folder from anywhere.
+* **Saved sessions** – a file-manager view of every training run. Places: *Recent*, *Training sessions*
+  (`workspace/sessions/`), *Stepper bench sessions*, *Wizard sessions*, *Configuration presets*, plus folders
+  you add. *Icons* (a picture of the model, saved when a run starts or a session is saved) or *Details* (sortable:
+  modified, progress, steps, episodes, recent survival, model). Search box. The right panel shows the selected
+  session: progress bar, status (*finished* / *stopped at 42 %*), episodes, recent survival and falls, saved
+  models, model and training settings.
+* *Open* loads the session (▶ Start then continues from its last model); *Open and continue training* starts
+  immediately. Double-click opens, F2 / right-click renames (stored in `session.json`), Del deletes (asks first).
+
+### While training runs
+A banner above the 3D view shows the phase (*Warm start*, *Training*, *Paused*), a progress bar, steps / total,
+steps per second, time left and time running, the number of episodes, the curriculum difficulty and the last
+evaluation, with *Show progress*, *Pause / Resume* and *Stop*. The window title shows `Training 42 %`. When the
+run ends the banner says how (*finished*, *stopped with an error*, *killed*) until dismissed.
+
 ### Execution modes (toolbar)
 | Mode | What happens |
 |---|---|
@@ -145,9 +169,9 @@ short multi-process training run).
 | **Parallel Grid (1–8)** | Up to 8 viewports. While training they show the *actual training environments* streamed from the worker (~25 Hz, including each env's randomised geometry); otherwise 8 local evaluation envs driven by the selected policy. |
 | **Headless Turbo** | OpenGL rendering fully off in the GUI *and* the worker stops streaming frames — physics/training run as fast as the CPU allows. Plots/logs keep updating. |
 
-### Hardware resource governor
-* **CPU %** (25/50/75/100) → number of cores the training process tree is pinned to (`psutil.cpu_affinity`, inherited by every SubprocVecEnv worker) and `torch.set_num_threads`.
-* **RAM ceiling %** → monitored with `psutil` in both GUI and worker; exceeding it triggers an immediate checkpoint (and optionally pauses training: `resources.pause_on_ram_ceiling`).
+### Hardware resource governor (status bar)
+* **CPU limit** (25/50/75/100) → number of cores the training process tree is pinned to (`psutil.cpu_affinity`, inherited by every SubprocVecEnv worker) and `torch.set_num_threads`.
+* **RAM ceiling** → monitored with `psutil` in both GUI and worker; exceeding it triggers an immediate checkpoint (and optionally pauses training: `resources.pause_on_ram_ceiling`).
 
 ### ⛔ ESC / "Reset & Kill Workers"
 Immediately stops the simulation timer, **kills the whole training process tree** (psutil, children first), flushes and closes the IPC queues, releases every GL renderer, then asks whether to restore *all* parameters to factory defaults.
@@ -182,9 +206,10 @@ arbitrary edits, *Revert to procedural* to go back).
 * **Tools** – *Real-world verification examples*, *Plugin Manager*, plugin actions, open workspace.
 * **Help** – Quick start (F1), keyboard & mouse shortcuts, about.
 * The last configuration, window layout, theme and recent presets are **remembered** between launches
-  (`--fresh` or *File → New* to start clean). Every config tab has **↺ Reset this tab to defaults**.
-* Every field has a **tooltip** (meaning, units, effect); invalid input (e.g. hidden layers `64, abc`) is
-  outlined in red and rejected instead of silently ignored.
+  (`--fresh` or *File → New* to start clean). Every config tab has **Reset this tab**.
+* Every field has a description (meaning, units, effect), shown as tooltip and in the **help area** at the bottom
+  of the configuration dock for the field under the mouse or with focus. Lengths are entered in **mm** (stored in
+  metres). Invalid input (e.g. hidden layers `64, abc`) is outlined in red and rejected instead of silently ignored.
 * The viewport starts with the **classical controller** driving the robot, so BB-8 balances out of the box;
   pick *Behaviour-cloned*, *Best policy*, a plugin controller or any `.onnx` in *Interactive policy*.
 * **F12** saves a 1920×1080 screenshot; *File → Export → Episode video* renders the recorded timeline to
@@ -288,7 +313,7 @@ contact actually uses.
 
 ### Parameter uncertainty (±% on everything you set)
 
-*Network & Training tab → Parameter uncertainty* (also wizard step 5). On a chosen share of training episodes
+*Training tab → Parameter uncertainty* (also wizard step 5). On a chosen share of training episodes
 every physical value is shifted by a random ±% (each value independently): ball / wheel / head sizes and masses,
 zenith and wheel mounting angles, head CoM, motor data, and the centre of every randomization range above.
 Timing, rewards and observations are not changed. It covers the fact that your measurements are never exact.
@@ -338,7 +363,7 @@ Frames: head x = forward (the "eye"), z = up. Wheel speed positive = right-hande
 ## 7. Training
 
 The end goal is an RL policy; the suite gets there in three stages that run automatically when you press
-**▶ Start** (*Network & Training* tab):
+**▶ Start** (*Training* tab):
 
 1. **Classical teacher** (`classical_controller.py`). A cart-pole style controller on the ball:
    `a = k_tilt·θ + k_rate·θ̇ + k_vel·v + k_pos·x`, gains from **pole placement** (all four closed-loop poles at
@@ -408,7 +433,7 @@ use it for the first hardware tests and as the reference every RL policy has to 
 
 ## 7b. Training the stepper bench
 
-Not only the robot can be trained: select **Stepper Bench** in the model switcher, open the *Stepper Bench* tab and
+Not only the robot can be trained: select **Stepper Bench** in the model switcher, open the *Bench* tab and
 press **Train (PPO)** in *Train this bench*. The same training worker, plots, curriculum, best-model selection and
 grid view are used; results go to `workspace/stepper_bench_rl/` and never overwrite the robot's policy.
 
@@ -552,7 +577,7 @@ documented at the top of the sketch.
 
 ### 9.3b The easy way: export a Jetson package
 
-*File → Export → Jetson deployment package* (or the button in *Network & Training*) writes
+*File → Export → Jetson deployment package* (or the button in the *Training* tab) writes
 `bb8_jetson_package_<time>.zip`. Unzip it on the Jetson and follow its `DEPLOY.md`:
 
 ```bash
@@ -674,7 +699,7 @@ from a bundle to reproduce the exact trained configuration.
 
 ## 9b. Stepper bench: one motor + encoder
 
-**Helpers in the Stepper Bench tab:** **Auto-detect** finds the Arduino running the bench sketch and connects;
+**Helpers in the Bench tab:** **Auto-detect** finds the Arduino running the bench sketch and connects;
 **Upload sketch…** compiles and uploads `arduino_stepper_bench.ino` with `arduino-cli` (found next to the app, in an
 installed Arduino IDE 2, on PATH, or downloaded once from downloads.arduino.cc after you agree); the board is
 identified automatically (pick it from a list for clones); **Wiring diagram…** shows the connections. The same
@@ -867,7 +892,9 @@ the wiring diagrams, a sketch upload through a fake `arduino-cli`, the 3D-view f
 rendering switch, the Robot tab against the simulated robot (mirrored into 3D + plots) and the bring-up wizard
 running a test step on it; the sim not starting by itself; parameter uncertainty scheduled during a real
 training run; the C++ export dialog with the implementation guide and the guide viewer; no group box, button or dock
-title losing its "&".
+title losing its "&"; the training banner (visible while training, progress in the window title, *finished* at the end);
+the start window listing the run just made with its picture and opening it; mm fields storing metres; the help area;
+fixed plot scales.
 
 ---
 

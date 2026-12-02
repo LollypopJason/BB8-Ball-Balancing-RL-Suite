@@ -5,8 +5,8 @@ live plots and a 3D view are the right shape for it. The goal is that every valu
 shows its state, and colour means something. No cards, gradients or animations.
 
 The review was done on real screenshots of every tab, the wizard and the dialogs, in both themes (rendered
-headless with the same code the app runs). Part 1 lists what was broken and is now fixed. Part 2 is the list of
-small improvements that keep the look, for you to pick from.
+headless with the same code the app runs). Part 1 lists what was broken and is now fixed. Part 2 lists the small
+improvements that keep the look (all done). Part 3 covers the start window and the training banner.
 
 ---
 
@@ -35,78 +35,62 @@ small improvements that keep the look, for you to pick from.
 
 ---
 
-## Part 2 – Recommended next (small changes, same look)
+## Part 2 – Improvements (done)
 
-Ordered by value for the effort. None of these are done yet; tell me which ones you want.
+All nine items from the first version of this document are now in the app.
 
-### P1 · One meaning per colour (small)
+![After the improvements](img/ui/main_after_p.png)
 
-Orange currently marks group titles, the selected tab, the wizard button, *Train* and *Start*; blue marks toggles,
-selection, sliders and primary buttons. Everything is accented, so nothing stands out.
+| # | Change | Where to see it |
+|---|---|---|
+| P1 | **One meaning per colour.** Orange only marks the primary action (*Start*, *Train*, *Open*) and the running-training banner. Blue is state and selection (checked toggles, the selected tab's underline, sliders, focus). Group titles and badges are plain text colour. | Every tab |
+| P2 | **Lengths in mm** with one decimal (58.0 mm instead of 0.0580 m); the configuration is still stored in metres. Numbers are right-aligned. Randomisation ranges read `2.0000 – 3.0000 kg` instead of `min … max …`, which also ended the clipped five-decimal rows. | Robot, Terrain, Randomization tabs |
+| P3 | **One label column per tab**: the fields of all groups start at the same x. | Config dock |
+| P4 | **One toolbar row, no emoji.** CPU limit, RAM ceiling, the resource readout and the theme switch moved to the status bar; buttons are plain text. | Window top and bottom |
+| P5 | **Plots like instruments.** The legend is part of each plot's title line, the bottom axis reads `time [s]`, and *Fixed scales* keeps tilt ±10°, wheel speed ±45 rad/s, torque ±0.5 N·m, gyro ±1.5 rad/s. | Live Telemetry |
+| P6 | **Short tab names** (*Terrain, Episode, Training, Bench*), full description as tooltip. | Config dock |
+| P7 | **Help area** at the bottom of the config dock: the name and description of the field under the mouse or with focus. Replaces "Hover any field for help". | Config dock |
+| P8 | Robot tab E-STOP and prompt box use theme colours (were fixed dark colours). | Robot (Jetson) tab |
+| P9 | **Type scale**: 16 / 13 / 12 / 11 px for title, section, body and secondary text. | Everywhere |
 
-| Colour | Use it only for |
-|---|---|
-| Orange `#ff8a1f` (BB-8) | The one primary action on a screen (*Train*, *Start*, *Export*) and the app identity. |
-| Blue `#35a7ff` | State and selection: checked toggles, selected tab, focus, slider fill. |
-| Green / red | OK and danger (E-STOP, *Reset & Kill*, safety stop). |
-| Text / muted | Everything else, including group titles (semibold text colour instead of orange). |
+The window's minimum width dropped from 1618 to 1509 px (fits a 1920-px screen at 125 % scaling); on smaller
+screens the side panels can be closed or floated. Long status texts wrap or are cut instead of widening the window.
 
-Effect: on every tab the button you are meant to press is the only orange thing.
+## Part 3 – Start window and visible training
 
-### P2 · Units and number format (small)
+### Start window
 
-* Lengths below 1 m in mm: `0.0580 m` → `58.0 mm`, `0.0850 m` → `85.0 mm` (the wizard already does this; the
-  config tabs do not).
-* Fixed decimals per quantity (mass 2 decimals, angles 1, friction 4) instead of per widget.
-* Numbers right-aligned in their fields so digits line up down a column.
-* This also fixes the last clipped values: the five-decimal friction rows on the Randomization tab
-  (*Lateral roller resistance*, *Rolling resistance*) are still a few pixels too wide at the default dock width.
+Opens with the app, like the welcome screen of a CAD program (turn it off with the checkbox at the bottom;
+*File → Start window…*, Ctrl+Shift+N, brings it back).
 
-### P3 · Aligned label column per tab (small)
+![Start window](img/ui/start_window.png)
 
-Each group sizes its own label column, so the field column jumps left and right between groups
-(*Ball* vs *Omniwheels* on the Randomization tab). One shared label width per tab gives one straight edge.
+* **New**: a new BB-8 model (factory defaults), the training setup wizard, or the stepper bench.
+* **Open**: a configuration file or a session folder from anywhere.
+* **Saved sessions**: a file-manager view of everything you trained.
+  * Places on the left: *Recent*, *Training sessions*, *Stepper bench sessions*, *Wizard sessions*,
+    *Configuration presets*, plus any folder you add.
+  * *Icons* view with a picture of the model (saved when a run starts or a session is saved), or *Details* view
+    with sortable columns: modified, progress, steps, episodes, recent survival, model.
+  * The panel on the right shows the selected session: picture, progress bar, status (*finished* or *stopped at
+    42 %*), episodes, recent survival and falls, saved models, model, algorithm, network, uncertainty.
+  * *Open* loads it (Start then continues from its last model), *Open and continue training* starts right away.
+    Double-click opens; right-click or F2 renames (the name is stored in the session; the folder keeps its
+    name); Del deletes after a confirmation.
 
-### P4 · One toolbar row and one icon style (medium)
+### Training you cannot miss
 
-The toolbar takes two rows; the second is mostly read-only resource numbers. Move *CPU / RAM* readings and the
-governor settings into the status bar (it now only shows short messages such as "Mode: single"). Replace the mixed Unicode glyphs
-(⟲ ➜ ☀ ⛔ 🧭 📷 👁) with one monochrome icon set, or plain text. Gains one row of vertical space for the 3D view.
+While a run is active a banner sits above the 3D view (in every view mode):
 
-### P5 · Plots that read like instruments (small)
+![Training banner](img/ui/training_banner.png)
 
-* x-axis label `time [s]` on the bottom telemetry plot (the axes are linked).
-* Legend as one row above each plot instead of a column on top of the data.
-* Optional fixed y-ranges per plot (tilt ±5°, wheel speed ±45 rad/s) so a quiet signal does not look like noise
-  blown up to full height.
-
-### P6 · Shorter config tab names (small)
-
-Seven tabs do not fit the dock. *Terrain*, *Episode*, *Training*, *Bench* (full names as tooltips) fit five or six
-without scrolling.
-
-### P7 · Help where you look (medium)
-
-"Hover any field for help." repeats on every tab, and tooltips disappear when the mouse moves. A small help
-area at the bottom of the config dock that shows the description of the focused field (like a property inspector)
-keeps the explanation on screen while you type the value.
-
-### P8 · Leftover hard-coded colours (small)
-
-The Robot tab's E-STOP and prompt box use fixed dark colours; the prompt box is wrong in the light theme. Move
-them to theme tokens like the rest.
-
-### P9 · Type scale (small)
-
-Everything is 12 px today. Three sizes are enough: 11 px secondary text, 12 px body, 14 px section headers, plus
-a monospace font for channel names and code (already used in the C++ guide).
-
-### What to keep
-
-The dark default theme, the BB-8 orange, the dock layout with the 3D view in the centre, dense forms. These suit
-the work. If you want to see P1 or P4 before any code changes, they can be mocked up in Figma first.
-
----
+* What it is doing: *Warm start* (with the phase), *Training*, *Paused* (amber border), *Stopping*.
+* A progress bar, steps done of total with %, steps/s, time left, time running.
+* Episodes so far, curriculum difficulty, and the last evaluation (survival, falls, *new best*).
+* *Show progress* (jumps to the training curves), *Pause / Resume*, *Stop*.
+* The window title shows `Training 42 %`, so it is visible in the task bar too.
+* When the run ends the banner says so (*Training finished*, *Training stopped with an error*, *Training
+  killed*) until you dismiss it.
 
 ## Theme tokens (current)
 
@@ -118,6 +102,7 @@ Defined once in `config_and_distributions.THEMES`; the stylesheet and all plots 
 | `panel` / `panel2` | `#181d25` / `#202632` | `#ffffff` / `#eaedf3` | groups / input fields |
 | `border` | `#2e3748` | `#cbd2de` | outlines |
 | `text` / `muted` | `#e2e7f0` / `#8b97ab` | `#1a2232` / `#5a667a` | text / secondary text |
-| `accent` | `#ff8a1f` | `#d96800` | BB-8 orange (see P1) |
+| `accent` | `#ff8a1f` | `#d96800` | BB-8 orange: primary action, running training |
 | `accent2` | `#35a7ff` | `#0b6bcb` | state and selection |
 | `ok` / `danger` | `#3ccf7e` / `#e5484d` | `#1b8a4b` / `#c62828` | status |
+| `warn` / `warn_bg` | `#ffb300` / `#2e2408` | `#a86400` / `#fff4d6` | paused training, robot prompts |

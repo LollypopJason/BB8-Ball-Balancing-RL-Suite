@@ -826,6 +826,47 @@ def test_cpp_implementation_guide():
     assert "stepper-bench policy" in guide_markdown(type(snap)(["x"], [1.0], snap.weights, snap.biases))
 
 
+def test_start_window_session_scan():
+    import json
+    from start_window import read_training_session, rename_session, scan_sessions
+    ws = tempfile.mkdtemp()
+
+    def mk(folder, steps, total, bench=False):
+        c = default_config()
+        c.training.total_timesteps = total
+        if bench:
+            c.model_type = "stepper_bench"
+        d = os.path.join(ws, *(("stepper_bench_rl",) if bench else ()), "sessions", folder)
+        os.makedirs(d)
+        c.save(os.path.join(d, "config.json"))
+        with open(os.path.join(d, "training_progress.csv"), "w") as f:
+            f.write("timesteps,wall_s,episode_return,survival_s,mean_tilt_deg,max_tilt_deg,final_target_dist,"
+                    "fallen,missed_steps,difficulty\n")
+            for i in range(100):
+                f.write(f"{(i + 1) * steps // 100},{i},1,{10 + i * 0.1:.1f},1,2,0.1,{int(i % 4 == 0)},0,1\n")
+        open(os.path.join(d, "latest_model.zip"), "w").close()
+        return d
+    a = mk("session_20261201_160000", 1_500_000, 3_000_000)
+    mk("session_20261130_090000", 3_000_000, 3_000_000)
+    mk("session_20261129_120000", 400_000, 400_000, bench=True)
+    os.makedirs(os.path.join(ws, "sessions", "not_a_session"))          # ignored: no config.json
+    os.makedirs(os.path.join(ws, "wizard_sessions"))
+    json.dump({"name": "Outdoor", "completed_steps": [0, 1]}, open(os.path.join(ws, "wizard_sessions",
+                                                                               "o.bb8wizard.json"), "w"))
+    preset = os.path.join(ws, "p.json")
+    default_config().save(preset)
+    items = scan_sessions(ws, presets=[preset, os.path.join(ws, "missing.json")])
+    kinds = sorted(i.kind for i in items)
+    assert kinds == ["bench_session", "preset", "session", "session", "wizard"], kinds
+    s = read_training_session(a)
+    assert s.name == "Session 1 Dec 2026, 16:00" and s.steps == 1_500_000 and s.status == "stopped at 50 %"
+    assert s.episodes == 100 and abs(s.recent_survival_s - (10 + 0.1 * 69.5)) < 0.01 and s.recent_falls_pct == 25.0
+    assert s.has_latest and not s.has_best and "BB-8" in s.model
+    assert [i.status for i in items if i.kind == "bench_session"] == ["finished"]
+    rename_session(s, "Slope test")
+    assert read_training_session(a).name == "Slope test"
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

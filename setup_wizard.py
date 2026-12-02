@@ -585,7 +585,7 @@ class SetupTrainingWizard(QtWidgets.QDialog):
         top.setObjectName("card")
         tl = QtWidgets.QHBoxLayout(top)
         tl.setContentsMargins(10, 6, 10, 6)
-        self.lbl_session_title = QtWidgets.QLabel("🧭 Training setup wizard")
+        self.lbl_session_title = QtWidgets.QLabel("Training setup wizard")
         self.lbl_session_title.setStyleSheet("font-size: 14px; font-weight: 700;")
         tl.addWidget(self.lbl_session_title)
         self.lbl_saved = QtWidgets.QLabel("Unsaved session")
@@ -593,10 +593,10 @@ class SetupTrainingWizard(QtWidgets.QDialog):
         tl.addWidget(self.lbl_saved)
         tl.addStretch(1)
         for text, fn, obj in (
-            ("💾 Save Session", self.save_session, "primary"),
+            ("Save session", self.save_session, "primary"),
             ("Save As…", self.save_session_as, ""),
-            ("📂 Load Session…", self.load_session_dialog, ""),
-            ("↺ New", self.new_session, ""),
+            ("Open session…", self.load_session_dialog, ""),
+            ("New", self.new_session, ""),
         ):
             b = QtWidgets.QPushButton(text)
             if obj:
@@ -695,7 +695,7 @@ class SetupTrainingWizard(QtWidgets.QDialog):
         self.recent_list.itemDoubleClicked.connect(self._resume_selected_recent)
         gl.addWidget(self.recent_list)
         hl = QtWidgets.QHBoxLayout()
-        b_res = QtWidgets.QPushButton("📂 Resume Selected Session")
+        b_res = QtWidgets.QPushButton("Resume selected session")
         b_res.setObjectName("primary")
         b_res.clicked.connect(self._resume_selected_recent)
         b_ref = QtWidgets.QPushButton("↻ Refresh List")
@@ -833,7 +833,7 @@ class SetupTrainingWizard(QtWidgets.QDialog):
         self.lbl_com_readout.setStyleSheet("padding: 8px; border-radius: 6px; font-weight: 600;")
         f.addRow("Equilibrium lean", self.lbl_com_readout)
 
-        self.btn_toggle_cog_3d = QtWidgets.QPushButton("👁 Show CoG && Vertical Axis in 3D Viewport")
+        self.btn_toggle_cog_3d = QtWidgets.QPushButton("Show CoG && vertical axis in the 3D view")
         self.btn_toggle_cog_3d.setCheckable(True)
         self.btn_toggle_cog_3d.toggled.connect(self._toggle_cog_overlay_in_main)
         f.addRow("", self.btn_toggle_cog_3d)
@@ -1163,11 +1163,11 @@ class SetupTrainingWizard(QtWidgets.QDialog):
         self.btn_w_start = QtWidgets.QPushButton("▶ Apply && Start Training")
         self.btn_w_start.setObjectName("accent")
         self.btn_w_start.clicked.connect(self._start_training)
-        self.btn_w_pause = QtWidgets.QPushButton("⏸ Pause")
+        self.btn_w_pause = QtWidgets.QPushButton("Pause")
         self.btn_w_pause.clicked.connect(self.mw.pause_training)
-        self.btn_w_resume = QtWidgets.QPushButton("⏵ Resume")
+        self.btn_w_resume = QtWidgets.QPushButton("Resume")
         self.btn_w_resume.clicked.connect(self.mw.resume_training)
-        self.btn_w_stop = QtWidgets.QPushButton("⏹ Stop")
+        self.btn_w_stop = QtWidgets.QPushButton("Stop")
         self.btn_w_stop.clicked.connect(self.mw.stop_training)
         for b in (self.btn_w_start, self.btn_w_pause, self.btn_w_resume, self.btn_w_stop):
             brow.addWidget(b)
@@ -1222,7 +1222,7 @@ class SetupTrainingWizard(QtWidgets.QDialog):
             ("Export Jetson Package (.zip)", self.mw.export_jetson_package),
             ("Export Full Experiment Bundle (.zip)", self.mw.export_bundle),
             ("Open Hardware Bring-up Wizard…", self.mw.open_bringup_wizard),
-            ("💾 Save Final Wizard Session", self.save_session),
+            ("Save final wizard session", self.save_session),
         )
         for i, (txt, fn) in enumerate(exports):
             b = QtWidgets.QPushButton(txt)
@@ -1338,7 +1338,7 @@ class SetupTrainingWizard(QtWidgets.QDialog):
             return
         self.session.name = self.ed_name.text().strip() or "BB-8 Training Run"
         self.session.notes = self.ed_notes.toPlainText()
-        self.lbl_session_title.setText(f"🧭 {self.session.name}")
+        self.lbl_session_title.setText(self.session.name)
 
     def _on_geom_changed(self) -> None:
         if self._syncing:

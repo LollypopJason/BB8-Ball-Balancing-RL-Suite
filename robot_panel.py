@@ -129,11 +129,9 @@ class RobotPanel(QtWidgets.QWidget):
         self.btn_start.clicked.connect(self.start_run)
         self.btn_stop = QtWidgets.QPushButton("■ Stop")
         self.btn_stop.clicked.connect(self.stop_run)
-        self.btn_estop = QtWidgets.QPushButton("⛔ E-STOP")
-        self.btn_estop.setObjectName("danger")
+        self.btn_estop = QtWidgets.QPushButton("E-STOP")
         self.btn_estop.setMinimumHeight(40)
-        self.btn_estop.setStyleSheet("QPushButton{background:#c62828;color:white;font-weight:bold;font-size:12pt}"
-                                     "QPushButton:disabled{background:#5a2a2a;color:#bbb}")
+        self.btn_estop.setObjectName("estop")             # theme colours (stylesheet)
         self.btn_estop.setToolTip("Stops the run immediately and commands zero speed on every motor driver "
                                   "(also: Esc anywhere in the app).")
         self.btn_estop.clicked.connect(self.estop)
@@ -149,8 +147,7 @@ class RobotPanel(QtWidgets.QWidget):
         v.addWidget(g)
         # ---- prompt
         self.prompt_box = QtWidgets.QFrame()
-        self.prompt_box.setStyleSheet("QFrame{background:#3a2a00;border:1px solid #ffb300;border-radius:6px}"
-                                      "QLabel{color:#ffe08a}")
+        self.prompt_box.setObjectName("promptBox")        # theme colours (stylesheet)
         pl = QtWidgets.QHBoxLayout(self.prompt_box)
         self.prompt_lbl = QtWidgets.QLabel()
         self.prompt_lbl.setWordWrap(True)

@@ -22,9 +22,9 @@ from config_and_distributions import AppConfig, _scale_dp
 # +- p/100 * span; "dp": a randomisation distribution moved as a whole (its nominal value).
 PARAMS: List[Tuple[str, str, str, float]] = [
     ("Ball radius", "rel", "robot.ball_radius_m", 0.0),
-    ("Ball mass", "dp", "randomization.ball.mass_kg", 0.0),
+    ("Ball mass", "rel", "robot.ball_mass_kg", 0.0),
     ("Ball inertia factor", "rel", "robot.ball_inertia_factor", 0.0),
-    ("Head mass", "dp", "randomization.head.mass_kg", 0.0),          # the env draws the head mass from here
+    ("Head mass", "rel", "robot.head_mass_kg", 0.0),
     ("Head CoG height", "rel", "robot.head_cog_height_m", 0.0),
     ("Head CoM offset (front)", "abs", "robot.head_cog_offset_x_m", 0.15),
     ("Zenith angle", "rel", "robot.zenith_angle_deg", 0.0),

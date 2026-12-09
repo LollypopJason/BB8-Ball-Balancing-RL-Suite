@@ -242,9 +242,9 @@ class SetupTrainingWizard(QtWidgets.QDialog):
         self.sp_ball_diam = _fspin(self.cfg.robot.ball_radius_m * 200.0, 10.0, 100.0, 1.0, 1, "cm")
         self.sp_ball_diam.valueChanged.connect(self._on_geom_changed)
         f.addRow("Ball outer diameter", self.sp_ball_diam)
-        self.sp_ball_mass = _fspin(self.cfg.randomization.ball.mass_kg.nominal(), 0.2, 15.0, 0.1, 2, "kg")
+        self.sp_ball_mass = _fspin(self.cfg.robot.ball_mass_kg, 0.05, 15.0, 0.005, 3, "kg")
         self.sp_ball_mass.valueChanged.connect(self._on_geom_changed)
-        f.addRow("Ball mass (nominal)", self.sp_ball_mass)
+        f.addRow("Ball mass", self.sp_ball_mass)
         self.sp_ball_inertia = _fspin(self.cfg.robot.ball_inertia_factor, 0.35, 0.67, 0.01, 3)
         self.sp_ball_inertia.setToolTip("0.40 = solid sphere, 0.667 = thin hollow shell, ~0.62 = styrofoam + epoxy shell")
         self.sp_ball_inertia.valueChanged.connect(self._on_geom_changed)
@@ -474,15 +474,12 @@ class SetupTrainingWizard(QtWidgets.QDialog):
         self.sp_hcom_z = _fspin(10.0, 0.0, 50.0, 1.0, 1, "mm (1σ)")
         self.sp_hcom_z.valueChanged.connect(self._on_criteria_changed)
         cf.addRow("Vertical CoM uncertainty (Z)", self.sp_hcom_z)
-        self.sp_hmass_sp = _fspin(15.0, 0.0, 50.0, 1.0, 0, "% ±")
-        self.sp_hmass_sp.valueChanged.connect(self._on_criteria_changed)
-        cf.addRow("Head mass variation", self.sp_hmass_sp)
         v.addWidget(g_com)
 
         # Criterion 3: Ball Imperfections
         g_ball = QtWidgets.QGroupBox("3. Ball Imperfections (hand-coated / uneven sphere)")
         bf = QtWidgets.QFormLayout(g_ball)
-        self.chk_ball_imp = QtWidgets.QCheckBox("Randomize ball shape, dents, internal CoM && mass")
+        self.chk_ball_imp = QtWidgets.QCheckBox("Randomize ball shape, dents && internal CoM")
         self.chk_ball_imp.toggled.connect(self._on_criteria_changed)
         bf.addRow(self.chk_ball_imp)
         self.sp_ball_ns = _fspin(0.8, 0.0, 5.0, 0.2, 2, "% stretch")
@@ -494,9 +491,6 @@ class SetupTrainingWizard(QtWidgets.QDialog):
         self.sp_ball_com = _fspin(8.0, 0.0, 25.0, 1.0, 1, "mm max")
         self.sp_ball_com.valueChanged.connect(self._on_criteria_changed)
         bf.addRow("Ball CoM offset |d|", self.sp_ball_com)
-        self.sp_bmass_sp = _fspin(20.0, 0.0, 50.0, 2.0, 0, "% ±")
-        self.sp_bmass_sp.valueChanged.connect(self._on_criteria_changed)
-        bf.addRow("Ball mass variation", self.sp_bmass_sp)
         v.addWidget(g_ball)
 
         # Criterion 4: External Pushes
@@ -764,7 +758,7 @@ class SetupTrainingWizard(QtWidgets.QDialog):
             self.ed_notes.setPlainText(s.notes)
             # Step 2
             self.sp_ball_diam.setValue(rc.ball_radius_m * 200.0)
-            self.sp_ball_mass.setValue(self.cfg.randomization.ball.mass_kg.nominal())
+            self.sp_ball_mass.setValue(self.cfg.robot.ball_mass_kg)
             self.sp_ball_inertia.setValue(rc.ball_inertia_factor)
             self.sl_zenith.setValue(int(round(rc.zenith_angle_deg * 10)))
             self.lbl_zenith.setText(f"{rc.zenith_angle_deg:.1f}°")
@@ -802,12 +796,10 @@ class SetupTrainingWizard(QtWidgets.QDialog):
             self.chk_head_com_rand.setChecked(bool(c.get("head_com_rand_on", True)))
             self.sp_hcom_xy.setValue(float(c.get("head_com_xy_std_mm", 10.0)))
             self.sp_hcom_z.setValue(float(c.get("head_com_z_std_mm", 10.0)))
-            self.sp_hmass_sp.setValue(float(c.get("head_mass_spread_pct", 15.0)))
             self.chk_ball_imp.setChecked(bool(c.get("ball_imperfections_on", True)))
             self.sp_ball_ns.setValue(float(c.get("ball_non_sphericity_pct", 0.8)))
             self.sp_ball_dent.setValue(float(c.get("ball_dent_mm", 2.0)))
             self.sp_ball_com.setValue(float(c.get("ball_com_offset_mm", 8.0)))
-            self.sp_bmass_sp.setValue(float(c.get("ball_mass_spread_pct", 20.0)))
             self.chk_pushes.setChecked(bool(c.get("pushes_on", True)))
             self.sp_push_n.setValue(float(c.get("push_max_n", 5.0)))
             self.sp_push_iv.setValue(float(c.get("push_interval_s", 4.5)))
@@ -863,12 +855,7 @@ class SetupTrainingWizard(QtWidgets.QDialog):
             return
         rc = self.cfg.robot
         rc.ball_radius_m = self.sp_ball_diam.value() / 200.0
-        bm = self.sp_ball_mass.value()
-        old_dp = self.cfg.randomization.ball.mass_kg
-        nom = old_dp.nominal()
-        # move the whole mass distribution to the new nominal, keeping its randomization range
-        self.cfg.randomization.ball.mass_kg = (_scale_dp(old_dp, bm / nom) if nom > 1e-9
-                                               else DP.const(bm, "kg", 0.05, 20.0))
+        rc.ball_mass_kg = self.sp_ball_mass.value()
         rc.ball_inertia_factor = self.sp_ball_inertia.value()
         rc.zenith_angle_deg = self.sl_zenith.value() / 10.0
         self.lbl_zenith.setText(f"{rc.zenith_angle_deg:.1f}°")
@@ -962,12 +949,10 @@ class SetupTrainingWizard(QtWidgets.QDialog):
             self.chk_head_com_rand.setChecked(c["head_com_rand_on"])
             self.sp_hcom_xy.setValue(c["head_com_xy_std_mm"])
             self.sp_hcom_z.setValue(c["head_com_z_std_mm"])
-            self.sp_hmass_sp.setValue(c["head_mass_spread_pct"])
             self.chk_ball_imp.setChecked(c["ball_imperfections_on"])
             self.sp_ball_ns.setValue(c["ball_non_sphericity_pct"])
             self.sp_ball_dent.setValue(c["ball_dent_mm"])
             self.sp_ball_com.setValue(c["ball_com_offset_mm"])
-            self.sp_bmass_sp.setValue(c["ball_mass_spread_pct"])
             self.chk_pushes.setChecked(c["pushes_on"])
             self.sp_push_n.setValue(c["push_max_n"])
             self.sp_push_iv.setValue(c["push_interval_s"])
@@ -1002,12 +987,10 @@ class SetupTrainingWizard(QtWidgets.QDialog):
             "head_com_rand_on": self.chk_head_com_rand.isChecked(),
             "head_com_xy_std_mm": self.sp_hcom_xy.value(),
             "head_com_z_std_mm": self.sp_hcom_z.value(),
-            "head_mass_spread_pct": self.sp_hmass_sp.value(),
             "ball_imperfections_on": self.chk_ball_imp.isChecked(),
             "ball_non_sphericity_pct": self.sp_ball_ns.value(),
             "ball_dent_mm": self.sp_ball_dent.value(),
             "ball_com_offset_mm": self.sp_ball_com.value(),
-            "ball_mass_spread_pct": self.sp_bmass_sp.value(),
             "pushes_on": self.chk_pushes.isChecked(),
             "push_max_n": self.sp_push_n.value(),
             "push_interval_s": self.sp_push_iv.value(),
@@ -1047,8 +1030,8 @@ class SetupTrainingWizard(QtWidgets.QDialog):
             f"{f'ON ({t.rough_amplitude_m*1000:.1f} mm)' if t.rough_heightfield else 'OFF'}  |  "
             f"Grip tiles: {'ON' if t.variable_grip else 'OFF'}",
             f"• Head CoM uncertainty: dx={r.head.cog_dx_m.describe()}, dy={r.head.cog_dy_m.describe()}, "
-            f"dz={r.head.cog_dz_m.describe()}  |  Mass: {r.head.mass_kg.describe()}",
-            f"• Ball: mass={r.ball.mass_kg.describe()}, non-sphericity={r.ball.non_sphericity.describe()}, "
+            f"dz={r.head.cog_dz_m.describe()}  |  Mass: {self.cfg.robot.head_mass_kg:.3f} kg (constant)",
+            f"• Ball: mass={self.cfg.robot.ball_mass_kg:.3f} kg (constant), non-sphericity={r.ball.non_sphericity.describe()}, "
             f"dents={r.ball.dent_depth_m.describe()}, CoM={r.ball.com_offset_m.describe()}",
             f"• Pushes: {f'ON ({d.magnitude_n.describe()} every {d.interval_s.describe()})' if d.enabled else 'OFF'}",
             f"• Actuators: voltage={r.actuators.voltage_torque_scale.describe()}, "

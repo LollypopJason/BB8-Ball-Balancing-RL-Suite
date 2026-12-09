@@ -12,7 +12,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import numpy as np  # noqa: E402
-from PySide6 import QtCore, QtWidgets  # noqa: E402
+from PySide6 import QtCore, QtGui, QtWidgets  # noqa: E402
 
 import main_gui as G  # noqa: E402
 from config_and_distributions import default_config  # noqa: E402
@@ -502,6 +502,35 @@ def main():
     rp.run_args = orig_args
     wz.close()
     rp.disconnect()
+
+    # the mouse wheel never changes a value (only typing / the arrows do)
+    spin = next(w for o, at, w in win._bound if at == "ball_inertia_factor")
+    v0 = spin.value()
+    pos = QtCore.QPointF(spin.width() / 2, spin.height() / 2)
+    ev = QtGui.QWheelEvent(pos, spin.mapToGlobal(pos), QtCore.QPoint(0, 0), QtCore.QPoint(0, 120),
+                           QtCore.Qt.NoButton, QtCore.Qt.NoModifier, QtCore.Qt.NoScrollPhase, False)
+    QtWidgets.QApplication.sendEvent(spin, ev)
+    assert spin.value() == v0, "the wheel changed a value"
+    # reward function drop-down: Lagrange shows its own group
+    win.cfg_tabs.setCurrentIndex(3)
+    lag = [g for g in win.cfg_tabs.widget(3).findChildren(QtWidgets.QGroupBox) if g.title() == "Lagrange reward"][0]
+    combo = next(w for o, at, w in win._bound if at == "mode")
+    combo.setCurrentIndex(combo.findData("lagrange"))
+    assert win.cfg.episode.reward.mode == "lagrange" and lag.isVisibleTo(win)
+    combo.setCurrentIndex(combo.findData("standard"))
+    assert not lag.isVisibleTo(win)
+    # inputs & outputs tab: one graph per input / output, filled while the 3D view runs
+    win.set_mode("single")
+    win.right_dock.show()
+    win.right_tabs.setCurrentWidget(win.io_panel)
+    if not win.sim_running:
+        win.toggle_sim()
+    assert wait_until(app, lambda: len(win.io_panel.buf) > 20, 20)
+    win.toggle_sim()
+    pump(app, 0.5)
+    win.io_panel.refresh()
+    assert len(win.io_panel.curves) == 23 and win.io_panel.curves[0].getData()[0] is not None, \
+        (win.io_panel.isVisible(), len(win.io_panel.buf))
 
     # undo / redo of settings + changed-from-default markers
     spin = next(w for o, at, w in win._bound if at == "ball_inertia_factor")

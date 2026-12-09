@@ -15,7 +15,7 @@ import mujoco
 import numpy as np
 import pyqtgraph as pg
 import render_setup
-from PySide6 import QtGui, QtWidgets
+from PySide6 import QtCore, QtGui, QtWidgets
 from PySide6.QtCore import QTimer, Qt, Signal
 from bb8_gym_env import quat_to_rpy, wrap_pi
 from config_and_distributions import AppConfig, DIST_MODES, DistributionParameter, PLOT_PENS, RAMP_GROUPS, THEMES
@@ -958,3 +958,60 @@ def _config_paths(cfg) -> Dict[int, tuple]:
                 walk(x, path + (i,))
     walk(cfg, ())
     return out
+
+
+class NoWheelFilter(QtCore.QObject):
+    """App-wide: the mouse wheel never changes a value (spin boxes, drop-downs, sliders). Values change only by
+    typing or clicking the arrows; the wheel scrolls the panel underneath instead."""
+
+    VALUE_WIDGETS = (QtWidgets.QAbstractSpinBox, QtWidgets.QComboBox, QtWidgets.QAbstractSlider)
+
+    def eventFilter(self, obj, ev):
+        if ev.type() != QtCore.QEvent.Wheel or not isinstance(obj, QtWidgets.QWidget):
+            return False
+        w = obj
+        for _ in range(3):                       # the event may arrive at the spin box's inner line edit
+            if w is None:
+                return False
+            if isinstance(w, self.VALUE_WIDGETS) and not isinstance(w, QtWidgets.QScrollBar):
+                break
+            w = w.parentWidget()
+        else:
+            return False
+        area = w.parentWidget()
+        while area is not None and not isinstance(area, QtWidgets.QAbstractScrollArea):
+            area = area.parentWidget()
+        if area is not None:
+            QtWidgets.QApplication.sendEvent(area.verticalScrollBar(), ev)
+        return True                              # consumed: the value does not change
+
+
+ENCODER_CHOICES = (("i2c", 12, "AS5600 over I²C (one bus per encoder)"),
+                   ("analog", 12, "AS5600 analog OUT → MCP3208 (12 bit, SPI)"),
+                   ("analog", 10, "AS5600 analog OUT → MCP3008 (10 bit, SPI)"))
+ENCODER_TIP = ("How the encoder angle reaches the Jetson.\n"
+               "I²C: the AS5600 registers (12 bit). Its address is fixed (0x36): every encoder needs its own I²C bus.\n"
+               "Analog: the AS5600 OUT pin (0–3.3 V = 0–360°) into an SPI ADC, because the Jetson has no analog "
+               "inputs. Uses no I²C bus. The simulator then models the ADC's resolution and noise (a 10-bit ADC "
+               "gives a 4× coarser angle step and a noisier speed).\n"
+               "The Jetson runners read the same setting (robot_hw_config.json / --encoder analog).")
+
+
+def encoder_combo(obj, on_change) -> QtWidgets.QComboBox:
+    """Drop-down that sets obj.encoder_interface and obj.encoder_adc_bits."""
+    cb = QtWidgets.QComboBox()
+    for iface, bits, text in ENCODER_CHOICES:
+        cb.addItem(text, (iface, bits))
+    cur = (getattr(obj, "encoder_interface", "i2c"), int(getattr(obj, "encoder_adc_bits", 12)))
+    idx = next((i for i, (f, b, _t) in enumerate(ENCODER_CHOICES)
+                if f == cur[0] and (f == "i2c" or b == cur[1])), 0)
+    cb.setCurrentIndex(idx)
+    cb.setToolTip(ENCODER_TIP)
+
+    def changed(i):
+        iface, bits = cb.itemData(i)
+        obj.encoder_interface = iface
+        obj.encoder_adc_bits = bits
+        on_change()
+    cb.currentIndexChanged.connect(changed)
+    return cb

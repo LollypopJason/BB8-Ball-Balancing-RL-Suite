@@ -20,9 +20,18 @@
 
   "i2c_bus": 1,
   "imu_i2c_addr": 66,
-  "encoder_mux_addr": 112,
-  "encoder_mux_channels": [0, 1, 2],
+
+  "_encoder_comment": "encoder_interface 'i2c': each AS5600 has the fixed address 0x36, so each needs its own I2C bus (encoder_i2c_buses, one per wheel; the IMU at 0x42 may share one). 'analog': AS5600 OUT pin (0..3.3 V = 0..360 deg, ADC VREF = AS5600 VDD) into an MCP3208 (12 bit) or MCP3008 (10 bit) on SPI (enable SPI1 with jetson-io: pins 19 MOSI, 21 MISO, 23 SCK, 24 CS0). encoder_mux_addr: only if you ever add a TCA9548A (null = none).",
+  "encoder_interface": "i2c",
+  "encoder_i2c_buses": [0, 1, 2],
   "encoder_i2c_addr": 54,
+  "encoder_mux_addr": null,
+  "encoder_mux_channels": [0, 1, 2],
+  "encoder_adc_chip": "mcp3208",
+  "encoder_adc_spi": "/dev/spidev0.0",
+  "encoder_adc_speed_hz": 1000000,
+  "encoder_adc_channels": [0, 1, 2],
+  "encoder_analog_range": [0.0, 1.0],
 
   "motor_driver_mode": "uart",
   "tmc_uart_ports": ["/dev/ttyUSB0", "/dev/ttyUSB1", "/dev/ttyUSB2"],

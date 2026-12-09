@@ -22,6 +22,30 @@ Copy the folder `bench_jetson` to the Jetson.
 
 Check the encoder is seen: `sudo i2cdetect -y -r 1` must show `36`.
 
+### Analog encoder instead of I²C (`--encoder analog`)
+
+The AS5600 OUT pin gives 0–3.3 V for 0–360°. The Jetson has **no analog inputs** (pin 33 and every other header
+pin is digital), so the voltage goes through an SPI ADC. This uses no I²C bus.
+
+| MCP3208 (12 bit) or MCP3008 (10 bit) | Connect to |
+|---|---|
+| VDD and VREF | Jetson 3.3 V (the same 3.3 V as the AS5600: the reading is then ratiometric) |
+| AGND, DGND | GND |
+| CLK / DOUT / DIN / CS | Jetson pin 23 (SCK) / 21 (MISO) / 19 (MOSI) / 24 (CS0) |
+| CH0 | AS5600 OUT |
+
+Enable SPI once: `sudo /opt/nvidia/jetson-io/jetson-io.py` → *Configure 40-pin header* → *spi1*, reboot;
+`/dev/spidev0.0` must exist. Run with:
+
+```bash
+sudo ./bench_policy_runner --encoder analog --adc mcp3208 --adc-ch 0 --mode test-encoder
+```
+
+Each reading is the median of 3 conversions, so a sample caught while the output jumps from 3.3 V to 0 V at the
+360°/0° wrap is ignored instead of becoming a speed spike. The analog pin has no magnet status: check the angle by
+turning the shaft in `--mode test-encoder`. Select the same encoder in the app (Bench tab → *Encoder*) before
+training, so the simulator trains with the ADC's resolution (a 10-bit MCP3008 has a 4× coarser angle step).
+
 ## 3. Build and run (Jetson)
 
 ```bash

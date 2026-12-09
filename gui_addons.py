@@ -34,6 +34,12 @@ TOOLTIPS: Dict[str, str] = {
                                          "0.2 m in 20 s at 4). 0 = off. Applies to the classical controller in the 3D "
                                          "view, its C++ / Jetson export and the evaluation baseline.",
     "UncertaintyConfig.auto_max": "Upper limit for the automatic uncertainty ramp.",
+    "RewardWeights.lagrange_v": "Lagrange reward: weight of the normalised potential energy V_n of the head (1 upright, "
+                                "0 at the fall angle).",
+    "RewardWeights.lagrange_t": "Lagrange reward: weight of the normalised kinetic energy T_n of the whole robot "
+                                "(joules / m_head·g·l). Higher = calmer, less motion.",
+    "RewardWeights.lagrange_drift": "Lagrange reward: penalty per metre away from the start point, measured with the "
+                                    "robot's own wheel-encoder + gyro odometry.",
     "RewardWeights.tilt_progress": "Progressive reward: + this per degree the tilt gets closer to 0, - the same per "
                                    "degree it grows (a difference, so wobbling earns nothing). 0 = off.",
     "RewardWeights.stagnation": "Small penalty per control step the robot hangs at the same tilt outside the dead "
@@ -51,7 +57,11 @@ TOOLTIPS: Dict[str, str] = {
     "RobotGeometryConfig.ball_inertia_factor": "I = k*m*R^2. 0.4 = solid sphere, 0.667 = thin shell. A styrofoam core "
                                                "with a heavy epoxy shell is ~0.55-0.65.",
     "RobotGeometryConfig.ball_mesh_subdivisions": "Tessellation of the dented ball mesh (3 -> 642 vertices).",
-    "RobotGeometryConfig.head_mass_kg": "Total head mass incl. motors, wheels, Jetson, battery (geometry/inertia).",
+    "RobotGeometryConfig.head_mass_kg": "Total head mass incl. motors, wheels, Jetson, battery [kg]. A constant: "
+                                        "weigh it. Builds the model (inertia, wheel preload) and is the mass the "
+                                        "simulator uses; it is not randomised (parameter uncertainty can shift it).",
+    "RobotGeometryConfig.ball_mass_kg": "Ball mass [kg]. A constant: weigh it. Not randomised (parameter "
+                                        "uncertainty can shift it). Inertia = k·m·R².",
     "RobotGeometryConfig.head_cog_height_m": "Height of the head's centre of gravity above the TOP of the ball. "
                                              "The most important balancing parameter - measure it (Tools -> verification).",
     "RobotGeometryConfig.head_cog_offset_x_m": "Nominal forward/back (+X = front/eye side) offset of the head unit's "
@@ -136,7 +146,6 @@ TOOLTIPS: Dict[str, str] = {
     "RewardWeights.fall_penalty": "One-off penalty when the robot falls.",
 }
 ROW_TOOLTIPS: Dict[str, str] = {
-    "Mass": "Ball mass. Weigh your ball.",
     "Sliding grip μ": "Ball-floor sliding friction coefficient.",
     "Torsional friction": "Resistance to spinning about the vertical axis.",
     "Rolling resistance": "Rolling resistance (MuJoCo length unit). Identify it with the ramp roll-out experiment.",
@@ -145,7 +154,6 @@ ROW_TOOLTIPS: Dict[str, str] = {
     "CoM offset |d|": "Ball centre-of-mass offset (uneven coating).",
     "Longitudinal grip μ": "Omniwheel grip in the driving direction (limits transmissible torque -> slip).",
     "Lateral roller resistance": "Friction of the free-spinning rollers.",
-    "Total head mass": "Randomised head mass incl. everything mounted.",
     "CoG offset dx": "Head CoG offset forward/back (unbalanced battery etc.).",
     "CoG offset dy": "Head CoG offset sideways.",
     "CoG offset dz": "Head CoG height error.",

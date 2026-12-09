@@ -217,11 +217,9 @@ def test_wizard_and_ui_offscreen():
             for idx in range(len(WIZARD_STEPS)):
                 wiz._go_to_step(idx)
                 assert wiz.session.current_step == idx
-            # Changing the nominal ball mass keeps the randomization range (it used to become a constant)
-            wiz.cfg.randomization.ball.mass_kg = DP.uniform(2.0, 3.0, "kg", 0.05, 20.0)
-            wiz.sp_ball_mass.setValue(5.0)
-            bm = wiz.cfg.randomization.ball.mass_kg
-            assert bm.is_random() and bm.nominal() == pytest.approx(5.0) and bm.high / bm.low == pytest.approx(1.5)
+            # ball mass is a constant robot value (not randomised)
+            wiz.sp_ball_mass.setValue(0.955)
+            assert wiz.cfg.robot.ball_mass_kg == pytest.approx(0.955)
 
             # Head shape: dome / lower part / gap / measured inertia
             wiz.sp_head_dome.setValue(120.0)

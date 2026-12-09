@@ -6,7 +6,8 @@ jetson_control_loop.py - BB-8 real-time policy runner for the NVIDIA Jetson Nano
 Pipeline (100 Hz by default):
 
     Arduino Nano 33 IoT (LSM6DS3 + Mahony)  --I2C 0x42-->  |
-    3x AS5600 magnetic encoders via TCA9548A --I2C 0x70--> |  Jetson Nano
+    3x AS5600 magnetic encoders: one I2C bus  -->          |  Jetson Nano
+      each (0x36), or analog OUT -> MCP3208 --SPI-->      |
                                                             |  obs -> policy (ONNX Runtime or
                                                             |  exported C++ .so) -> wheel rad/s
     3x TMC2208 (UART VACTUAL velocity mode)  <--UART------  |
@@ -29,6 +30,7 @@ Backends
                                          desktop app: Tools -> Real-world verification examples)
 
 Dependencies on the Jetson:  pip3 install numpy smbus2 pyserial onnxruntime  (JetPack wheel for GPU)
+                             + spidev for analog encoders (encoder_interface "analog")
 Run (real-time priority recommended):  sudo chrt -f 80 python3 jetson_control_loop.py --policy best_policy.onnx
 """
 import argparse
@@ -129,19 +131,90 @@ class ArduinoIMU:
 
 
 class AS5600Encoders:
-    """3x AS5600 (fixed address 0x36) behind a TCA9548A I2C multiplexer."""
+    """3x AS5600 over I2C. The AS5600 address is fixed (0x36), so without a multiplexer every encoder needs its
+    own bus: ``buses`` = one SMBus per wheel. With a TCA9548A (``mux_addr``) they share ``buses[0]``."""
 
-    def __init__(self, bus, mux_addr: int, channels: List[int], addr: int = 0x36, signs=(1, 1, 1)):
-        self.bus, self.mux, self.ch, self.addr = bus, mux_addr, channels, addr
+    def __init__(self, buses, addr: int = 0x36, signs=(1, 1, 1), mux_addr=None, mux_channels=(0, 1, 2)):
+        self.buses, self.addr, self.mux, self.mux_ch = list(buses), addr, mux_addr, list(mux_channels)
         self.signs = np.asarray(signs, float)
 
     def read_angles(self) -> np.ndarray:
         out = np.zeros(3)
-        for i, ch in enumerate(self.ch):
-            self.bus.write_byte(self.mux, 1 << ch)
-            hi, lo = self.bus.read_i2c_block_data(self.addr, 0x0C, 2)   # RAW ANGLE (12 bit)
+        for i in range(3):
+            bus = self.buses[0] if self.mux is not None else self.buses[i]
+            if self.mux is not None:
+                bus.write_byte(self.mux, 1 << int(self.mux_ch[i]))
+            hi, lo = bus.read_i2c_block_data(self.addr, 0x0C, 2)        # RAW ANGLE (12 bit)
             out[i] = ((hi & 0x0F) << 8 | lo) * (2 * math.pi / 4096.0)
         return out * self.signs
+
+
+def adc_frame(chip: str, ch: int) -> List[int]:
+    """SPI bytes for one single-ended conversion (MCP3208 12 bit / MCP3008 10 bit)."""
+    if chip == "mcp3008":
+        return [0x01, (0x08 | ch) << 4, 0x00]
+    return [0x06 | ((ch >> 2) & 1), (ch & 3) << 6, 0x00]
+
+
+def adc_decode(chip: str, r) -> int:
+    if chip == "mcp3008":
+        return ((r[1] & 0x03) << 8) | r[2]
+    return ((r[1] & 0x0F) << 8) | r[2]
+
+
+def analog_to_angle(counts: int, bits: int, lo: float = 0.0, hi: float = 1.0) -> float:
+    """AS5600 OUT voltage (ratiometric, ADC VREF = AS5600 VDD) -> angle [rad] in [0, 2 pi)."""
+    frac = (counts / float((1 << bits) - 1) - lo) / max(hi - lo, 1e-6)
+    return min(max(frac, 0.0), 1.0 - 1e-9) * 2 * math.pi
+
+
+class AnalogEncoders:
+    """3x AS5600 analog OUT pin -> MCP3208 / MCP3008 on SPI (the Jetson has no analog inputs). Each angle is the
+    median of 3 conversions: a sample caught while the output jumps 3.3 V -> 0 V at the 360/0 deg wrap is thrown
+    away instead of becoming a huge speed spike."""
+
+    def __init__(self, spi_dev: str = "/dev/spidev0.0", chip: str = "mcp3208", channels=(0, 1, 2),
+                 rng=(0.0, 1.0), signs=(1, 1, 1), speed_hz: int = 1000000):
+        import spidev                                     # pip3 install spidev
+        bus, cs = (int(x) for x in spi_dev.replace("/dev/spidev", "").split("."))
+        self.spi = spidev.SpiDev()
+        self.spi.open(bus, cs)
+        self.spi.max_speed_hz, self.spi.mode = int(speed_hz), 0
+        self.chip, self.ch, self.rng = chip, [int(c) for c in channels], (float(rng[0]), float(rng[1]))
+        self.bits = 10 if chip == "mcp3008" else 12
+        self.signs = np.asarray(signs, float)
+
+    def read_counts(self, ch: int) -> int:
+        vals = sorted(adc_decode(self.chip, self.spi.xfer2(adc_frame(self.chip, ch))) for _ in range(3))
+        return vals[1]
+
+    def read_angles(self) -> np.ndarray:
+        out = np.array([analog_to_angle(self.read_counts(c), self.bits, *self.rng) for c in self.ch])
+        return out * self.signs
+
+
+def make_encoders(cfg: dict, imu_bus, open_bus):
+    """Encoders as configured in robot_hw_config.json; ``open_bus(n)`` opens an I2C bus."""
+    signs = cfg.get("encoder_direction_sign", [1, 1, 1])
+    if cfg.get("encoder_interface", "i2c") == "analog":
+        return AnalogEncoders(cfg.get("encoder_adc_spi", "/dev/spidev0.0"), cfg.get("encoder_adc_chip", "mcp3208"),
+                              cfg.get("encoder_adc_channels", [0, 1, 2]), cfg.get("encoder_analog_range", [0.0, 1.0]),
+                              signs, int(cfg.get("encoder_adc_speed_hz", 1000000)))
+    addr = int(cfg.get("encoder_i2c_addr", 0x36))
+    if cfg.get("encoder_mux_addr") is not None:
+        return AS5600Encoders([imu_bus], addr, signs, int(cfg["encoder_mux_addr"]), cfg.get("encoder_mux_channels"))
+    nums = [int(b) for b in cfg.get("encoder_i2c_buses", [0, 1, 2])]
+    if len(set(nums)) != 3:
+        raise SystemExit("encoder_i2c_buses must name 3 different I2C buses: every AS5600 has the same address "
+                         "(0x36), so two on one bus cannot be told apart. Use encoder_interface 'analog' if "
+                         "you have no free buses.")
+    opened = {int(cfg.get("i2c_bus", 1)): imu_bus}
+    buses = []
+    for n in nums:
+        if n not in opened:
+            opened[n] = open_bus(n)
+        buses.append(opened[n])
+    return AS5600Encoders(buses, addr, signs)
 
 
 class EncoderEstimator:
@@ -217,8 +290,7 @@ class RealHardware:
         self.cfg = cfg
         self.bus = SMBus(cfg["i2c_bus"])
         self.imu = ArduinoIMU(self.bus, cfg["imu_i2c_addr"])
-        self.enc = AS5600Encoders(self.bus, cfg["encoder_mux_addr"], cfg["encoder_mux_channels"],
-                                  cfg["encoder_i2c_addr"], cfg["encoder_direction_sign"])
+        self.enc = make_encoders(cfg, self.bus, SMBus)
         self.dry = dry_run
         self.drivers = []
         if not dry_run:

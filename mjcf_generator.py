@@ -592,8 +592,7 @@ def generate_bb8_xml(cfg: AppConfig, structural: Optional[StructuralSample] = No
             decals.append(f'<geom name="ball_spot_{k}_{mesh}" type="mesh" mesh="{mesh}" zaxis="{_v(d)}" '
                           f'material="{mat}" {VIS} mass="0"/>')
 
-    bb = cfg.randomization.ball
-    ball_mass = bb.mass_kg.nominal()
+    ball_mass = rc.ball_mass_kg
     I = rc.ball_inertia_factor * ball_mass * R ** 2
     spawn_z = R + float(t_info["spawn_z_offset"]) + 0.0005
     sx, sy = cfg.episode.spawn_x_m, cfg.episode.spawn_y_m
@@ -668,7 +667,7 @@ def generate_validation_rig_xml(cfg: AppConfig, preload_n: Optional[float] = Non
         preload_n = rc.head_mass_kg * 9.81 / (3 * math.cos(f.zenith))
     k_spring = 3000.0
     cz = R + 0.35
-    ball_mass = cfg.randomization.ball.mass_kg.nominal()
+    ball_mass = rc.ball_mass_kg
     I = rc.ball_inertia_factor * ball_mass * R ** 2
     rr = 0.4 * rw
     rcen = rw - rr

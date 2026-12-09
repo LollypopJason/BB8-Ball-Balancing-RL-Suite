@@ -36,7 +36,7 @@ import numpy as np
 
 APP_NAME = "BB-8 RL Suite & Deployment Studio"
 APP_VERSION = "1.0.0"
-CONFIG_SCHEMA_VERSION = 2       # bump + add a step to CONFIG_MIGRATIONS whenever a saved field changes meaning
+CONFIG_SCHEMA_VERSION = 3       # bump + add a step to CONFIG_MIGRATIONS whenever a saved field changes meaning
 
 # ----------------------------------------------------------------------------
 # Hardware ground-truth constants (datasheet values, used as defaults)
@@ -181,7 +181,8 @@ class RobotGeometryConfig:
     wheel_width_m: float = 0.024
     rollers_per_row: int = 6                 # multi-roller approximation (2 staggered rows)
     omniwheel_model: str = "virtual"         # "virtual" (Jacobian transmission) | "roller" (contact rollers)
-    head_mass_kg: float = 2.2
+    ball_mass_kg: float = 0.955              # weighed ball (constant: not randomised)
+    head_mass_kg: float = 1.485              # total head incl. wheels, motors, electronics (constant: not randomised)
     head_radius_m: float = 0.15              # head dome radius (30 cm head, BB-8 proportions)
     head_dome_height_m: float = 0.0          # dome height above the collar (0 = auto: 0.66 x radius)
     head_collar_height_m: float = 0.0        # height of the cylindrical lower part (0 = auto: 0.24 x radius)
@@ -192,6 +193,11 @@ class RobotGeometryConfig:
     head_cog_offset_x_m: float = 0.0         # nominal head CoM offset along +X (forward) [m]
     head_cog_offset_y_m: float = 0.0         # nominal head CoM offset along +Y (left) [m]
     imu_height_m: float = 0.06               # IMU site height above top of the ball
+    # wheel encoders (AS5600): "i2c" = one I2C bus per encoder (fixed address 0x36, no multiplexer) |
+    # "analog" = the AS5600 OUT pin through an SPI ADC (MCP3208 12 bit / MCP3008 10 bit; the Jetson has no ADC)
+    encoder_interface: str = "i2c"
+    encoder_adc_bits: int = 12               # analog: ADC resolution (sets the angle step and speed noise)
+    encoder_adc_noise_lsb: float = 1.0       # analog: noise of the analog path in ADC counts (1 sigma)
     stepper_holding_torque_nm: float = STEPPER_HOLDING_TORQUE_NM
     stepper_rotor_inertia: float = STEPPER_ROTOR_INERTIA_KGM2
     stepper_full_steps_per_rev: int = STEPPER_FULL_STEPS_PER_REV
@@ -238,7 +244,6 @@ class RobotGeometryConfig:
 
 @dataclass
 class BallRandomization:
-    mass_kg: DP = _u(2.0, 3.0, "kg", 0.05, 20)     # 50 cm hollow styrofoam + epoxy/sawdust shell (estimate - weigh yours)
     sliding_grip: DP = _u(0.7, 1.1, "mu", 0.05, 3)
     torsional_friction: DP = _u(0.002, 0.01, "m", 0.0, 0.1)
     rolling_resistance: DP = _u(0.0005, 0.004, "m", 0.0, 0.05)
@@ -260,7 +265,6 @@ class WheelRandomization:
 
 @dataclass
 class HeadRandomization:
-    mass_kg: DP = _u(2.0, 2.4, "kg", 0.2, 20)
     cog_dx_m: DP = _n(0.0, 0.004, "m", -0.05, 0.05)
     cog_dy_m: DP = _n(0.0, 0.004, "m", -0.05, 0.05)
     cog_dz_m: DP = _n(0.0, 0.006, "m", -0.08, 0.08)
@@ -348,6 +352,16 @@ class RewardWeights:
     tilt_progress: float = 0.5              # per degree of tilt reduced (0 = off)
     stagnation: float = 0.05                # per control step stuck at the same tilt outside the dead zone (0 = off)
     stagnation_deadzone_deg: float = 2.0    # below this counts as upright (a randomised head CoM needs ~1-1.5 deg lean)
+    # reward function: "standard" (the terms above) | "lagrange" (energy based, below)
+    mode: str = "standard"
+    # Lagrange reward: r = lagrange_v * V_n - lagrange_t * T_n - lagrange_drift * drift [per control step]
+    #   V_n: potential energy of the head CoM above the ball centre, 1 = upright, 0 = at the fall angle
+    #   T_n: kinetic energy of the whole robot / (m_head * g * l)   (the energy of tipping the head over)
+    #   drift: distance from the start point [m] from wheel-encoder + gyro odometry (what the robot itself knows)
+    lagrange_v: float = 1.0
+    lagrange_t: float = 0.5
+    lagrange_drift: float = 0.5
+    lagrange_odometry_obs: bool = True      # the robot also READS that odometry (the home-direction inputs)
 
 
 @dataclass
@@ -473,6 +487,8 @@ class StepperBenchConfig:
     latency_s: float = 0.0                  # command -> step output delay
     encoder_bits: int = 12                  # AS5600 = 12 bit
     encoder_noise_lsb: float = 0.7
+    encoder_interface: str = "i2c"          # "i2c" (AS5600 registers, 12 bit) | "analog" (OUT pin -> SPI ADC)
+    encoder_adc_bits: int = 12              # analog: MCP3208 = 12, MCP3008 = 10
     encoder_lpf_alpha: float = 0.5          # same velocity estimator as the Jetson runner
     control_hz: float = 100.0
     profile: str = "staircase"              # step | staircase | ramp | sine | move
@@ -644,8 +660,21 @@ def _migrate_v1_to_v2(d: Dict[str, Any]) -> Dict[str, Any]:
     return d
 
 
+def _migrate_v2_to_v3(d: Dict[str, Any]) -> Dict[str, Any]:
+    """v3: ball and head mass are robot constants, no longer randomisation ranges. A ball mass the user had set
+    as a constant is kept; a range (the old estimate 2-3 kg) is dropped for the measured default. The head mass
+    in the robot section was already the value the model was built from."""
+    d = copy.deepcopy(d)
+    rnd = d.get("randomization") or {}
+    ball = (rnd.get("ball") or {}).pop("mass_kg", None)
+    (rnd.get("head") or {}).pop("mass_kg", None)
+    if isinstance(ball, dict) and ball.get("mode") == "constant" and "value" in ball:
+        d.setdefault("robot", {})["ball_mass_kg"] = float(ball["value"])
+    return d
+
+
 # version -> function that turns a dict of that version into the next version
-CONFIG_MIGRATIONS = {1: _migrate_v1_to_v2}
+CONFIG_MIGRATIONS = {1: _migrate_v1_to_v2, 2: _migrate_v2_to_v3}
 
 
 def migrate_config_dict(d: Dict[str, Any]) -> Dict[str, Any]:
@@ -782,11 +811,13 @@ def apply_ideal_preset(cfg: AppConfig) -> AppConfig:
 
 # ----------------------------------------------------------------------------- parameter uncertainty
 # Robot values that change the generated model (the episode gets a rebuilt MuJoCo model).
-UNCERTAIN_GEOMETRY_REL = ("ball_radius_m", "wheel_diameter_m", "wheel_width_m", "zenith_angle_deg", "head_mass_kg",
+UNCERTAIN_GEOMETRY_REL = ("ball_radius_m", "wheel_diameter_m", "wheel_width_m", "zenith_angle_deg",
                           "head_radius_m", "head_cog_height_m", "imu_height_m", "ball_inertia_factor")
 # Values with no natural scale (centred on 0): shifted by +-percent of this length / angle instead.
 UNCERTAIN_GEOMETRY_ABS = {"head_cog_offset_x_m": 0.15, "head_cog_offset_y_m": 0.15}
 UNCERTAIN_AZIMUTH_SCALE_DEG = 20.0          # +-5 % -> wheel mounting angle error +-1 deg
+# Masses: set on the model at every reset (no rebuild), shifted on every uncertain episode.
+UNCERTAIN_MASS_REL = ("ball_mass_kg", "head_mass_kg")
 # Robot values used by the motor model every step (no rebuild).
 UNCERTAIN_MOTOR_REL = ("stepper_holding_torque_nm", "stepper_rotor_inertia", "stepper_kv",
                        "stepper_corner_speed_rads", "stepper_torque_at_max_frac")
@@ -821,7 +852,7 @@ def perturb_config(cfg: AppConfig, percent: float, rng: np.random.Generator,
         for k, scale in UNCERTAIN_GEOMETRY_ABS.items():
             setattr(rc, k, getattr(rc, k) + e() * scale)
         rc.wheel_azimuths_deg = [a + e() * UNCERTAIN_AZIMUTH_SCALE_DEG for a in rc.wheel_azimuths_deg]
-    for k in UNCERTAIN_MOTOR_REL:
+    for k in UNCERTAIN_MASS_REL + UNCERTAIN_MOTOR_REL:
         setattr(rc, k, getattr(rc, k) * (1.0 + e()))
     rc.stepper_torque_at_max_frac = min(1.0, rc.stepper_torque_at_max_frac)
 
@@ -865,12 +896,10 @@ def apply_robustness_preset(cfg: AppConfig, preset: str) -> AppConfig:
     d = out.disturbance
     t.off_ideal_nominal = False
     if p == "mild":
-        r.ball.mass_kg = DP.uniform(2.2, 2.8, "kg", 0.05, 20)
         r.ball.sliding_grip = DP.uniform(0.8, 1.05, "mu", 0.05, 3)
         r.ball.non_sphericity = DP.const(0.0, "frac", 0.0, 0.1)
         r.ball.dent_depth_m = DP.const(0.0, "m", 0.0, 0.02)
         r.ball.com_offset_m = DP.uniform(0.0, 0.003, "m", 0.0, 0.03)
-        r.head.mass_kg = DP.uniform(max(0.2, out.robot.head_mass_kg * 0.92), out.robot.head_mass_kg * 1.08, "kg", 0.2, 20)
         r.head.cog_dx_m = DP.normal(0.0, 0.004, "m", -0.05, 0.05)
         r.head.cog_dy_m = DP.normal(0.0, 0.004, "m", -0.05, 0.05)
         r.head.cog_dz_m = DP.normal(0.0, 0.005, "m", -0.08, 0.08)
@@ -883,12 +912,10 @@ def apply_robustness_preset(cfg: AppConfig, preset: str) -> AppConfig:
         t.variable_grip = False
         d.enabled = False
     elif p == "real_world":
-        r.ball.mass_kg = DP.uniform(2.0, 3.0, "kg", 0.05, 20)
         r.ball.sliding_grip = DP.uniform(0.65, 1.15, "mu", 0.05, 3)
         r.ball.non_sphericity = DP.uniform(0.0, 0.008, "frac", 0.0, 0.1)
         r.ball.dent_depth_m = DP.uniform(0.0, 0.002, "m", 0.0, 0.02)
         r.ball.com_offset_m = DP.uniform(0.0, 0.008, "m", 0.0, 0.03)
-        r.head.mass_kg = DP.uniform(max(0.2, out.robot.head_mass_kg * 0.85), out.robot.head_mass_kg * 1.15, "kg", 0.2, 20)
         r.head.cog_dx_m = DP.normal(0.0, 0.010, "m", -0.05, 0.05)
         r.head.cog_dy_m = DP.normal(0.0, 0.010, "m", -0.05, 0.05)
         r.head.cog_dz_m = DP.normal(0.0, 0.010, "m", -0.08, 0.08)
@@ -908,12 +935,10 @@ def apply_robustness_preset(cfg: AppConfig, preset: str) -> AppConfig:
         d.magnitude_n = DP.uniform(1.5, 5.0, "N", 0.0, 500)
         d.interval_s = DP.uniform(3.0, 6.0, "s", 0.05, 600)
     elif p == "aggressive":
-        r.ball.mass_kg = DP.uniform(1.7, 3.4, "kg", 0.05, 20)
         r.ball.sliding_grip = DP.uniform(0.50, 1.25, "mu", 0.05, 3)
         r.ball.non_sphericity = DP.uniform(0.0, 0.015, "frac", 0.0, 0.1)
         r.ball.dent_depth_m = DP.uniform(0.0, 0.004, "m", 0.0, 0.02)
         r.ball.com_offset_m = DP.uniform(0.0, 0.015, "m", 0.0, 0.03)
-        r.head.mass_kg = DP.uniform(max(0.2, out.robot.head_mass_kg * 0.78), out.robot.head_mass_kg * 1.25, "kg", 0.2, 20)
         r.head.cog_dx_m = DP.normal(0.0, 0.018, "m", -0.05, 0.05)
         r.head.cog_dy_m = DP.normal(0.0, 0.018, "m", -0.05, 0.05)
         r.head.cog_dz_m = DP.normal(0.0, 0.015, "m", -0.08, 0.08)

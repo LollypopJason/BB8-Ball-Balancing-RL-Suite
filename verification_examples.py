@@ -78,7 +78,7 @@ def simulate_coastdown(cfg: AppConfig, ramp_height: float, ramp_length: float = 
     import mujoco
     b = cfg.randomization.ball
     R = cfg.robot.ball_radius_m
-    m = b.mass_kg.nominal()
+    m = cfg.robot.ball_mass_kg
     I = cfg.robot.ball_inertia_factor * m * R * R
     roll = b.rolling_resistance.nominal() if rolling_resistance is None else rolling_resistance
     slide, tors = b.sliding_grip.nominal(), b.torsional_friction.nominal()
@@ -189,7 +189,7 @@ def _wheel_jacobian(cfg):
 
 def pred_measure(cfg):
     rc = cfg.robot
-    return {"ball_diameter_m": 2 * rc.ball_radius_m, "ball_mass_kg": cfg.randomization.ball.mass_kg.nominal(),
+    return {"ball_diameter_m": 2 * rc.ball_radius_m, "ball_mass_kg": rc.ball_mass_kg,
             "head_mass_kg": rc.head_mass_kg, "head_cog_above_ball_m": rc.head_cog_height_m,
             "wheel_diameter_m": rc.wheel_diameter_m, "zenith_deg": rc.zenith_angle_deg}
 
@@ -202,13 +202,12 @@ def apply_measure(cfg, m):
         ch.append(f"ball radius -> {rc.ball_radius_m:.3f} m")
     if m.get("ball_mass_kg"):
         mm = m["ball_mass_kg"]
-        cfg.randomization.ball.mass_kg = DP.uniform(0.95 * mm, 1.05 * mm, "kg", 0.05, 20)
-        ch.append(f"ball mass -> U({0.95 * mm:.2f}, {1.05 * mm:.2f}) kg")
+        rc.ball_mass_kg = mm
+        ch.append(f"ball mass -> {mm:.3f} kg")
     if m.get("head_mass_kg"):
         hm = m["head_mass_kg"]
         rc.head_mass_kg = hm
-        cfg.randomization.head.mass_kg = DP.uniform(0.95 * hm, 1.05 * hm, "kg", 0.2, 20)
-        ch.append(f"head mass -> {hm:.2f} kg (randomised +-5 %)")
+        ch.append(f"head mass -> {hm:.3f} kg")
     if m.get("head_cog_above_ball_m"):
         rc.head_cog_height_m = m["head_cog_above_ball_m"]
         ch.append(f"head CoG height -> {rc.head_cog_height_m:.3f} m")

@@ -185,7 +185,15 @@ shows the project name and `*` for unsaved changes; closing or opening another p
 remember which project they belong to (shown in the start window). The app no longer restores "the last
 configuration" by itself: it opens the start window.
 
+### Inputs & Outputs tab
+*Telemetry & Training dock → Inputs & Outputs*: one graph for every value the policy gets (all 20 observation
+channels in physical units; inputs masked off in the Training tab are marked *not used*) and every value it
+gives (the three motor commands), over the last 10 s of the 3D view. It only redraws while it is open.
+
 ### Settings: undo / redo and changed markers
+Values change only by typing or clicking the arrows: the **mouse wheel never changes a value** (it scrolls the
+panel instead), in every panel and dialog.
+
 Every change in the settings panel can be undone (*Edit → Undo*, Ctrl+Z, or *↶ Undo* in each tab's bar; *Redo*
 Ctrl+Y). A burst of changes (scrolling a spin box) is one step; *Reset this tab*, presets and dialog "apply"
 actions are one step each. Settings that differ from the factory default have their label in **blue**; the
@@ -345,14 +353,21 @@ or **Normal(μ,σ)** (with safety clamps) and is **re-sampled on every reset** �
 
 | Group | Parameters |
 |---|---|
-| Ball | mass, sliding grip, torsional friction, rolling resistance, non-sphericity, dent depth (+count), CoM offset |
+| Ball | sliding grip, torsional friction, rolling resistance, non-sphericity, dent depth (+count), CoM offset |
 | Omniwheels | longitudinal grip, lateral roller resistance, rolling resistance, **per-wheel diameter offset** and **per-wheel grip offset** (asymmetric wear) |
-| Head | total mass, CoG offset dx/dy/dz |
+| Head | CoG offset dx/dy/dz |
 | Actuators | supply-voltage torque scale, deadband, latency (control ticks), servo stiffness, **control-loop timing jitter** (a tick sometimes takes one physics step more or less) |
 | IMU/encoders | orientation noise & drift, yaw drift, gyro noise & bias walk, accel noise & bias walk, encoder velocity noise, **IMU mounting tilt** (constant attitude offset per episode), **stale samples** (the previous reading again, like an I²C hiccup) |
 | Terrain | ground grip factor (per tile when *Variable grip* is on), **ground slope** (the whole floor incl. rough heightfield and obstacles tilts; the robot is spawned on the surface by ray cast) |
 | Pushes | interval [s], magnitude [N], azimuth & elevation [deg], duration [s] — applied with `xfrc_applied` to head or ball |
 | Episode | initial tilt, initial yaw, training target X/Y |
+
+**Ball mass and head mass are constants** (Robot tab: *Ball mass*, default 0.955 kg; *Head mass (total)*, default
+1.485 kg), not randomised. The head mass used to exist twice (a "geometry" value that built the model and a
+randomised "total head mass" the simulator actually used), so changing the Robot-tab value had no effect on the
+simulation. Now there is one value of each, used everywhere. *Parameter uncertainty* (below) can still shift
+both by its ±%, like every other value you entered. Older project files are converted when opened (a constant
+ball mass you had set is kept; the old 2–3 kg range is replaced by the default).
 
 Parameters that change geometry (dents, non-sphericity, wheel diameters in roller mode) trigger an automatic
 MJCF regeneration + recompile at reset (~0.1–0.2 s); everything else is patched in place (`mj_setConst`).
@@ -496,6 +511,20 @@ reach bonus; − fall penalty. **Progressive shaping**: *Tilt progress* pays per
 penalty for every step the tilt stays (|Δ| < 0.02°) at the same value outside a dead zone (default 2°: a robot
 balancing under randomisation holds ~1–1.5° of lean, which must not be punished).
 
+**Lagrange reward** (*Episode tab → Reward function → Lagrange*): `reward = weight_V·V_n − weight_T·T_n −
+weight_drift·drift` every control step, instead of the standard terms.
+* `V_n`: potential energy of the head's centre of mass above the ball centre (joules), normalised: 1 = upright,
+  0 = at the fall angle.
+* `T_n`: kinetic energy of the whole robot (MuJoCo's energy, joules) divided by `m_head·g·l`, the energy of
+  tipping the head over.
+* `drift`: distance from the start point measured the way the robot itself can: ball velocity from the wheel
+  encoders and gyro (`v = R·(ω_gyro − J⁻¹·ω_wheels)`), integrated in the start frame. In tests it stays within
+  2 cm of the true position over 0.5 m of push-induced motion.
+* *Robot reads its drift from the same odometry* (on by default): the "back to start" inputs (`target_dx/dy`
+  without a waypoint) also come from that odometry instead of the simulator's true position, as on the robot.
+* With a waypoint the standard target terms replace the drift term; the fall penalty always applies. The
+  weights are adjustable live.
+
 **Measured results** (simulator, 4-core CPU at ~1.4 k steps/s, full randomisation + random pushes,
 evaluated on fresh seeds; default settings):
 
@@ -573,10 +602,10 @@ The ONNX graph and the C++ code are verified against the numpy reference forward
  │ LSM6DS3 6-DoF IMU    │               │  /dev/i2c-1 (pins 3 SDA, 5 SCL, 3.3 V) │
  │ Mahony AHRS @416 Hz  │               │                                       │
  └──────────────────────┘     ┌─────────┴──────────┐   I2C 0x70   ┌──────────┐  │
-                              │   NVIDIA Jetson    ├─────────────►│ TCA9548A │  │
-                              │       Nano         │              │ I2C mux  │  │
-                              │ policy @100 Hz     │              └┬───┬───┬─┘  │
-                              │ (ONNX RT / C++)    │      ch0 ch1 ch2 (0x36 each)
+                              │   NVIDIA Jetson    ├─────────────►│ 3 I2C    │  │
+                              │       Nano         │ one bus each │ buses or │  │
+                              │ policy @100 Hz     │ (0x36 fixed) │ SPI ADC  │  │
+                              │ (ONNX RT / C++)    │ or SPI ADC   └┬───┬───┬─┘  │
                               └──┬───────────┬─────┘               ▼   ▼   ▼     │
                        USB/UART  │           │ GPIO (alt.)     AS5600 ×3 magnetic│
                      (VACTUAL)   ▼           ▼ STEP/DIR/EN     encoders on the   │
@@ -604,14 +633,25 @@ The ONNX graph and the C++ code are verified against the numpy reference forward
 The LSM6DS3 sits on the Nano's *main* I2C bus where the SAMD21 must be master, so the Jetson link uses the
 second hardware I2C (SERCOM1) on D11/D13 where the SAMD21 is a slave.
 
-**AS5600 encoders** (all address 0x36 → TCA9548A mux at 0x70 on the same Jetson bus)
+**AS5600 encoders** — two ways (`encoder_interface` in `robot_hw_config.json`, and *Robot tab → Wheel encoders*
+in the app so the simulator trains with the same resolution):
 
-| TCA9548A | Connects to |
+* **I²C** (`"i2c"`): every AS5600 has the same fixed address 0x36, so without a multiplexer each encoder needs
+  **its own I²C bus**: `"encoder_i2c_buses": [a, b, c]` (wheel 1, 2, 3; three different buses). The IMU (0x42)
+  may share one of them. `"encoder_mux_addr"` is only for an optional TCA9548A (`null` = none).
+* **Analog** (`"analog"`): the AS5600 OUT pin (0–3.3 V = 0–360°) into an **MCP3208** (12 bit) or **MCP3008**
+  (10 bit) SPI ADC — the Jetson has no analog inputs. Uses no I²C bus at all.
+
+| MCP3208 / MCP3008 | Connects to |
 |---|---|
-| SDA/SCL | Jetson pins 3/5, VIN 3.3 V (pin 1), GND |
-| SD0/SC0 | AS5600 #1 (motor 1, azimuth 0°) |
-| SD1/SC1 | AS5600 #2 (motor 2, 120°) |
-| SD2/SC2 | AS5600 #3 (motor 3, 240°) |
+| VDD, VREF | Jetson 3.3 V (same supply as the AS5600s: ratiometric reading) |
+| AGND, DGND | GND |
+| CLK / DOUT / DIN / CS | Jetson pins 23 / 21 / 19 / 24 (SPI1, enable with `jetson-io`) |
+| CH0 / CH1 / CH2 | AS5600 OUT of wheel 1 / 2 / 3 (`"encoder_adc_channels"`) |
+
+  Each angle is the median of 3 conversions (a sample caught at the 360° → 0° jump is dropped). With a 10-bit
+  ADC the angle step is 4× coarser (0.35°), so the wheel-speed estimate is noisier: select the same ADC in the app
+  before training. Python runner: `pip3 install spidev`.
 
 AS5600: VCC 3.3 V, DIR → GND, diametric 6 × 2.5 mm magnet glued centred on the rear shaft, 0.5–3 mm gap.
 

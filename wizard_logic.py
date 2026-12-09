@@ -42,9 +42,8 @@ def default_criteria(tier: str = "real_world") -> Dict[str, Any]:
             "rough_ground_on": False, "rough_amp_mm": 0.0, "variable_grip_on": False,
             "ramps_on": False, "bumps_on": False,
             "head_com_rand_on": False, "head_com_xy_std_mm": 0.0, "head_com_z_std_mm": 0.0,
-            "head_mass_spread_pct": 0.0,
             "ball_imperfections_on": False, "ball_non_sphericity_pct": 0.0,
-            "ball_dent_mm": 0.0, "ball_com_offset_mm": 0.0, "ball_mass_spread_pct": 0.0,
+            "ball_dent_mm": 0.0, "ball_com_offset_mm": 0.0,
             "pushes_on": False, "push_max_n": 0.0, "push_interval_s": 5.0,
             "actuator_sensor_on": False, "voltage_sag_min": 1.0,
             "latency_max_steps": 0, "imu_noise_scale": 0.0, "wheel_wear_pct": 0.0,
@@ -56,9 +55,8 @@ def default_criteria(tier: str = "real_world") -> Dict[str, Any]:
             "rough_ground_on": False, "rough_amp_mm": 4.0, "variable_grip_on": False,
             "ramps_on": False, "bumps_on": False,
             "head_com_rand_on": True, "head_com_xy_std_mm": 4.0, "head_com_z_std_mm": 5.0,
-            "head_mass_spread_pct": 8.0,
             "ball_imperfections_on": True, "ball_non_sphericity_pct": 0.0,
-            "ball_dent_mm": 0.0, "ball_com_offset_mm": 3.0, "ball_mass_spread_pct": 12.0,
+            "ball_dent_mm": 0.0, "ball_com_offset_mm": 3.0,
             "pushes_on": False, "push_max_n": 3.0, "push_interval_s": 5.0,
             "actuator_sensor_on": True, "voltage_sag_min": 0.90,
             "latency_max_steps": 1, "imu_noise_scale": 0.8, "wheel_wear_pct": 1.0,
@@ -70,9 +68,8 @@ def default_criteria(tier: str = "real_world") -> Dict[str, Any]:
             "rough_ground_on": True, "rough_amp_mm": 14.0, "variable_grip_on": True,
             "ramps_on": False, "bumps_on": True,
             "head_com_rand_on": True, "head_com_xy_std_mm": 18.0, "head_com_z_std_mm": 15.0,
-            "head_mass_spread_pct": 22.0,
             "ball_imperfections_on": True, "ball_non_sphericity_pct": 1.5,
-            "ball_dent_mm": 4.0, "ball_com_offset_mm": 15.0, "ball_mass_spread_pct": 30.0,
+            "ball_dent_mm": 4.0, "ball_com_offset_mm": 15.0,
             "pushes_on": True, "push_max_n": 10.0, "push_interval_s": 3.0,
             "actuator_sensor_on": True, "voltage_sag_min": 0.72,
             "latency_max_steps": 3, "imu_noise_scale": 1.8, "wheel_wear_pct": 4.0,
@@ -84,9 +81,8 @@ def default_criteria(tier: str = "real_world") -> Dict[str, Any]:
         "rough_ground_on": True, "rough_amp_mm": 8.0, "variable_grip_on": True,
         "ramps_on": False, "bumps_on": False,
         "head_com_rand_on": True, "head_com_xy_std_mm": 10.0, "head_com_z_std_mm": 10.0,
-        "head_mass_spread_pct": 15.0,
         "ball_imperfections_on": True, "ball_non_sphericity_pct": 0.8,
-        "ball_dent_mm": 2.0, "ball_com_offset_mm": 8.0, "ball_mass_spread_pct": 20.0,
+        "ball_dent_mm": 2.0, "ball_com_offset_mm": 8.0,
         "pushes_on": True, "push_max_n": 5.0, "push_interval_s": 4.5,
         "actuator_sensor_on": True, "voltage_sag_min": 0.80,
         "latency_max_steps": 2, "imu_noise_scale": 1.0, "wheel_wear_pct": 2.0,
@@ -167,43 +163,29 @@ def apply_criteria_to_config(
     t.bumps_stairs = bool(criteria.get("bumps_on", False))
 
     # 2. Head CoM uncertainty (relative to vertical axis of ball, around nominal offset)
-    hm = float(out.robot.head_mass_kg)
     if criteria.get("head_com_rand_on", False):
         xy_m = max(0.0, float(criteria.get("head_com_xy_std_mm", 10.0)) / 1000.0)
         z_m = max(0.0, float(criteria.get("head_com_z_std_mm", 10.0)) / 1000.0)
-        sp = max(0.0, float(criteria.get("head_mass_spread_pct", 15.0)) / 100.0)
         r.head.cog_dx_m = DP.normal(0.0, xy_m, "m", -0.06, 0.06) if xy_m > 0 else DP.const(0.0, "m", -0.06, 0.06)
         r.head.cog_dy_m = DP.normal(0.0, xy_m, "m", -0.06, 0.06) if xy_m > 0 else DP.const(0.0, "m", -0.06, 0.06)
         r.head.cog_dz_m = DP.normal(0.0, z_m, "m", -0.08, 0.08) if z_m > 0 else DP.const(0.0, "m", -0.08, 0.08)
-        r.head.mass_kg = (
-            DP.uniform(max(0.2, hm * (1.0 - sp)), hm * (1.0 + sp), "kg", 0.2, 20.0) if sp > 0
-            else DP.const(hm, "kg", 0.2, 20.0)
-        )
     else:
         r.head.cog_dx_m = DP.const(0.0, "m", -0.06, 0.06)
         r.head.cog_dy_m = DP.const(0.0, "m", -0.06, 0.06)
         r.head.cog_dz_m = DP.const(0.0, "m", -0.08, 0.08)
-        r.head.mass_kg = DP.const(hm, "kg", 0.2, 20.0)
 
     # 3. Ball imperfections
-    bm_nom = max(0.1, float(r.ball.mass_kg.nominal()))
     if criteria.get("ball_imperfections_on", False):
         ns = max(0.0, float(criteria.get("ball_non_sphericity_pct", 0.8)) / 100.0)
         dent = max(0.0, float(criteria.get("ball_dent_mm", 2.0)) / 1000.0)
         bcom = max(0.0, float(criteria.get("ball_com_offset_mm", 8.0)) / 1000.0)
-        bsp = max(0.0, float(criteria.get("ball_mass_spread_pct", 20.0)) / 100.0)
         r.ball.non_sphericity = DP.uniform(0.0, ns, "frac", 0.0, 0.1) if ns > 0 else DP.const(0.0, "frac", 0.0, 0.1)
         r.ball.dent_depth_m = DP.uniform(0.0, dent, "m", 0.0, 0.02) if dent > 0 else DP.const(0.0, "m", 0.0, 0.02)
         r.ball.com_offset_m = DP.uniform(0.0, bcom, "m", 0.0, 0.03) if bcom > 0 else DP.const(0.0, "m", 0.0, 0.03)
-        r.ball.mass_kg = (
-            DP.uniform(max(0.05, bm_nom * (1.0 - bsp)), bm_nom * (1.0 + bsp), "kg", 0.05, 20.0) if bsp > 0
-            else DP.const(bm_nom, "kg", 0.05, 20.0)
-        )
     else:
         r.ball.non_sphericity = DP.const(0.0, "frac", 0.0, 0.1)
         r.ball.dent_depth_m = DP.const(0.0, "m", 0.0, 0.02)
         r.ball.com_offset_m = DP.const(0.0, "m", 0.0, 0.03)
-        r.ball.mass_kg = DP.const(bm_nom, "kg", 0.05, 20.0)
 
     # 4. External pushes (always on for the push-recovery mission: that is what it trains)
     if criteria.get("pushes_on", False) or mission == "push_recovery":

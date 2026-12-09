@@ -33,6 +33,7 @@
 #include <unistd.h>
 #include <linux/i2c.h>
 #include <linux/i2c-dev.h>
+#include <linux/spi/spidev.h>
 
 #include <jetgpio.h>
 #include "bench_policy.h"
@@ -51,7 +52,12 @@ static struct {
     char mode[16], controller[8], targets[256], log[256];
     double seconds, hold;
     unsigned seed;
-} S = {38, 40, 7, 36, 37, 35, 1, "run", "policy", "", "", 30.0, 0.0, 1};
+    char encoder[8], spi_dev[32], adc[8];   /* encoder "i2c" | "analog" (AS5600 OUT -> MCP3208/MCP3008 on SPI) */
+    int adc_ch;
+} S = {38, 40, 7, 36, 37, 35, 1, "run", "policy", "", "", 30.0, 0.0, 1, "i2c", "/dev/spidev0.0", "mcp3208", 0};
+
+static int analog(void) { return !strcmp(S.encoder, "analog"); }
+static int adc_bits(void) { return !strcmp(S.adc, "mcp3008") ? 10 : 12; }
 
 static volatile sig_atomic_t g_run = 1;
 static void on_signal(int s) { (void)s; g_run = 0; }
@@ -171,7 +177,8 @@ static void motor_stop(void)
     gpioWrite((unsigned)S.en, 1);                          /* driver off */
 }
 
-/* ------------------------------------------------------------------ AS5600 over I2C */
+/* ------------------------------------------------------------------ AS5600 over I2C, or its analog OUT pin via
+ * an SPI ADC (the Jetson has no analog inputs). Raw values are always reported in AS5600 12-bit units. */
 static int i2c_fd = -1;
 
 #ifdef BENCH_SIM
@@ -179,14 +186,53 @@ double jetgpio_mock_shaft_angle(void);                     /* host test: the moc
 static int as5600_read(int *raw, int *magnet)
 {
     double a = fmod(jetgpio_mock_shaft_angle(), TWO_PI);
-    *raw = (int)((a < 0 ? a + TWO_PI : a) / TWO_PI * 4096) & 4095;
+    a = a < 0 ? a + TWO_PI : a;
+    if (analog()) {                                        /* ADC resolution, scaled to 12-bit units */
+        int n = 1 << adc_bits(), c = (int)(a / TWO_PI * n) & (n - 1);
+        *raw = (c * 4096 / n) & 4095;
+    } else {
+        *raw = (int)(a / TWO_PI * 4096) & 4095;
+    }
     *magnet = 1;
     return 0;
 }
 static int as5600_open(void) { return 0; }
 #else
+static int spi_fd = -1;
+
+static int adc_convert(int ch, int *counts)                /* one single-ended conversion, SPI mode 0 */
+{
+    uint8_t tx[3], rx[3] = {0, 0, 0};
+    if (adc_bits() == 10) { tx[0] = 0x01; tx[1] = (uint8_t)((0x08 | ch) << 4); tx[2] = 0; }
+    else { tx[0] = (uint8_t)(0x06 | ((ch >> 2) & 1)); tx[1] = (uint8_t)((ch & 3) << 6); tx[2] = 0; }
+    struct spi_ioc_transfer t;
+    memset(&t, 0, sizeof t);
+    t.tx_buf = (unsigned long)tx;
+    t.rx_buf = (unsigned long)rx;
+    t.len = 3;
+    t.speed_hz = 1000000;
+    t.bits_per_word = 8;
+    if (ioctl(spi_fd, SPI_IOC_MESSAGE(1), &t) < 1) return -1;
+    *counts = adc_bits() == 10 ? (((rx[1] & 0x03) << 8) | rx[2]) : (((rx[1] & 0x0F) << 8) | rx[2]);
+    return 0;
+}
+
+static int analog_read(int *raw, int *magnet)
+{
+    int v[3], t;                                           /* median of 3: drops a sample caught at the */
+    for (int k = 0; k < 3; ++k)                            /* 360 -> 0 deg jump of the analog output     */
+        if (adc_convert(S.adc_ch, &v[k]) != 0) return -1;
+    if (v[0] > v[1]) { t = v[0]; v[0] = v[1]; v[1] = t; }
+    if (v[1] > v[2]) { t = v[1]; v[1] = v[2]; v[2] = t; }
+    if (v[0] > v[1]) { t = v[0]; v[0] = v[1]; v[1] = t; }
+    *raw = (int)((long)v[1] * 4096 / (1 << adc_bits())) & 4095;
+    *magnet = 1;                                           /* the analog pin has no magnet status */
+    return 0;
+}
+
 static int as5600_read(int *raw, int *magnet)
 {
+    if (analog()) return analog_read(raw, magnet);
     uint8_t reg = 0x0B, b[3];                              /* STATUS, RAW ANGLE high, low */
     struct i2c_msg m[2] = {{0x36, 0, 1, &reg}, {0x36, I2C_M_RD, 3, b}};
     struct i2c_rdwr_ioctl_data d = {m, 2};
@@ -198,6 +244,18 @@ static int as5600_read(int *raw, int *magnet)
 
 static int as5600_open(void)
 {
+    if (analog()) {
+        uint8_t mode = SPI_MODE_0;
+        uint32_t hz = 1000000;
+        if ((spi_fd = open(S.spi_dev, O_RDWR)) < 0) {
+            fprintf(stderr, "cannot open %s (%s) - enable SPI1 with jetson-io (pins 19/21/23/24)\n", S.spi_dev,
+                    strerror(errno));
+            return -1;
+        }
+        ioctl(spi_fd, SPI_IOC_WR_MODE, &mode);
+        ioctl(spi_fd, SPI_IOC_WR_MAX_SPEED_HZ, &hz);
+        return 0;
+    }
     char dev[24];
     snprintf(dev, sizeof dev, "/dev/i2c-%d", S.i2c_bus);
     if ((i2c_fd = open(dev, O_RDWR)) < 0) {
@@ -334,6 +392,8 @@ static void usage(void)
            "  --seed N       random targets\n"
            "  pins (defaults = TMC2208_Driver.h): --step 38 --dir 40 --en 7 --ms1 36 --ms2 37\n"
            "  --as5600-dir 35 (-1 = not connected)   --i2c-bus 1 (pins 3/5)\n"
+           "  --encoder i2c|analog   analog = AS5600 OUT pin into an SPI ADC (no I2C bus needed):\n"
+           "  --spi-dev /dev/spidev0.0 --adc mcp3208|mcp3008 --adc-ch 0\n"
            "This network: %s task, trained for %d microsteps (set via MS1/MS2 automatically).\n",
            (double)BENCH_POLICY_HOLD_MIN_S, (double)BENCH_POLICY_HOLD_MAX_S,
            BENCH_POLICY_TASK_SPEED ? "speed" : "position", BENCH_POLICY_MICROSTEPS);
@@ -345,7 +405,8 @@ static void parse(int argc, char **argv)
         {"mode", 1, 0, 'M'}, {"controller", 1, 0, 'C'}, {"seconds", 1, 0, 't'}, {"targets", 1, 0, 'G'},
         {"hold", 1, 0, 'H'}, {"log", 1, 0, 'L'}, {"seed", 1, 0, 'S'}, {"step", 1, 0, 's'}, {"dir", 1, 0, 'd'},
         {"en", 1, 0, 'e'}, {"ms1", 1, 0, '1'}, {"ms2", 1, 0, '2'}, {"as5600-dir", 1, 0, 'a'},
-        {"i2c-bus", 1, 0, 'b'}, {"help", 0, 0, 'h'}, {0, 0, 0, 0}};
+        {"i2c-bus", 1, 0, 'b'}, {"encoder", 1, 0, 'E'}, {"spi-dev", 1, 0, 'P'}, {"adc", 1, 0, 'A'},
+        {"adc-ch", 1, 0, 'c'}, {"help", 0, 0, 'h'}, {0, 0, 0, 0}};
     for (int c; (c = getopt_long(argc, argv, "h", o, NULL)) != -1;) {
         switch (c) {
         case 'M': snprintf(S.mode, sizeof S.mode, "%s", optarg); break;
@@ -362,6 +423,10 @@ static void parse(int argc, char **argv)
         case '2': S.ms2 = atoi(optarg); break;
         case 'a': S.as5600_dir = atoi(optarg); break;
         case 'b': S.i2c_bus = atoi(optarg); break;
+        case 'E': snprintf(S.encoder, sizeof S.encoder, "%s", optarg); break;
+        case 'P': snprintf(S.spi_dev, sizeof S.spi_dev, "%s", optarg); break;
+        case 'A': snprintf(S.adc, sizeof S.adc, "%s", optarg); break;
+        case 'c': S.adc_ch = atoi(optarg); break;
         default: usage(); exit(c == 'h' ? 0 : 2);
         }
     }
@@ -382,11 +447,19 @@ int main(int argc, char **argv)
     if (S.as5600_dir >= 0 && gpioSetMode((unsigned)S.as5600_dir, JET_OUTPUT) == 0)
         gpioWrite((unsigned)S.as5600_dir, 0);              /* fixed counting direction (never floating) */
     if (as5600_open() != 0 || shaft_update(&sh, 1) != 0 || !sh.have) {
-        fprintf(stderr, "AS5600 not answering on I2C bus %d (pins 3/5). Check 3.3 V, GND, SDA, SCL; "
-                        "'sudo i2cdetect -y -r %d' must show 36.\n", S.i2c_bus, S.i2c_bus);
+        if (analog())
+            fprintf(stderr, "no reading from the %s on %s (channel %d). Check its 3.3 V, GND, CS/SCK/MOSI/MISO "
+                            "and the AS5600 OUT -> CH%d wire.\n", S.adc, S.spi_dev, S.adc_ch, S.adc_ch);
+        else
+            fprintf(stderr, "AS5600 not answering on I2C bus %d (pins 3/5). Check 3.3 V, GND, SDA, SCL; "
+                            "'sudo i2cdetect -y -r %d' must show 36.\n", S.i2c_bus, S.i2c_bus);
         goto end;
     }
-    printf("AS5600 found, magnet %s\n", magnet_text(sh.magnet));
+    if (analog())
+        printf("AS5600 analog via %s channel %d (%d bit; no magnet status in analog mode - check the angle "
+               "with --mode test-encoder)\n", S.adc, S.adc_ch, adc_bits());
+    else
+        printf("AS5600 found, magnet %s\n", magnet_text(sh.magnet));
 
     if (!strcmp(S.mode, "test-encoder")) {                 /* motor stays off: turn the shaft by hand */
         printf("Turn the shaft by hand (Ctrl-C to stop).\n");
@@ -487,6 +560,9 @@ end:
     if (motor) motor_stop();
     if (log) fclose(log);
     if (i2c_fd >= 0) close(i2c_fd);
+#ifndef BENCH_SIM
+    if (spi_fd >= 0) close(spi_fd);
+#endif
     gpioTerminate();
     return ok ? 0 : 1;
 }

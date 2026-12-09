@@ -1,8 +1,9 @@
 // =============================================================================
 // jetson_control_loop.cpp - BB-8 real-time closed-loop controller (Jetson Nano)
 // =============================================================================
-// Sensors : Arduino Nano 33 IoT IMU (I2C slave 0x42) + 3x AS5600 encoders behind a
-//           TCA9548A multiplexer (0x70) on /dev/i2c-1 (40-pin header pins 3/5).
+// Sensors : Arduino Nano 33 IoT IMU (I2C slave 0x42) + 3x AS5600 encoders, either one I2C bus per
+//           encoder (fixed address 0x36, no multiplexer) or their analog OUT pins through an MCP3208 /
+//           MCP3008 SPI ADC (encoder_interface "analog" in robot_hw_config.json).
 // Policy  : default  -> exported zero-dependency bb8_policy_inference.cpp (compiled in)
 //           -DUSE_ONNXRUNTIME=ON -> ONNX Runtime C++ API on best_policy.onnx
 // Motors  : default  -> TMC2208 UART VACTUAL velocity mode (driver's internal step generator)
@@ -30,6 +31,7 @@
 #include <fcntl.h>
 #include <linux/i2c-dev.h>
 #include <linux/i2c.h>
+#include <linux/spi/spidev.h>
 #include <sched.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -136,16 +138,61 @@ static bool read_imu(I2CBus& bus, uint8_t addr, ImuSample& s) {
   return true;
 }
 
-static bool read_encoders(I2CBus& bus, uint8_t mux, const std::vector<double>& ch, uint8_t addr,
-                          const std::vector<double>& sign, float out[3]) {
-  for (int i = 0; i < 3; ++i) {
-    uint8_t sel = (uint8_t)(1u << (int)ch[i]);
-    uint8_t raw[2];
-    if (!bus.write(mux, &sel, 1) || !bus.write_read(addr, 0x0C, raw, 2)) return false;
-    out[i] = (float)sign[i] * (float)(((raw[0] & 0x0F) << 8) | raw[1]) * (2.f * (float)M_PI / 4096.f);
+// ----------------------------------------------------------------------------
+// Wheel encoders: AS5600 over I2C (one bus each, or a TCA9548A if configured) or analog OUT -> SPI ADC
+// ----------------------------------------------------------------------------
+class SpiAdc {                       // MCP3208 (12 bit) / MCP3008 (10 bit), SPI mode 0
+ public:
+  SpiAdc(const std::string& dev, bool mcp3008, uint32_t hz) : mcp3008_(mcp3008), hz_(hz) {
+    fd_ = open(dev.c_str(), O_RDWR);
+    if (fd_ < 0) { perror(dev.c_str()); fprintf(stderr, "enable SPI1 with jetson-io (pins 19/21/23/24)\n"); exit(1); }
+    uint8_t mode = SPI_MODE_0; ioctl(fd_, SPI_IOC_WR_MODE, &mode);
+    ioctl(fd_, SPI_IOC_WR_MAX_SPEED_HZ, &hz_);
   }
-  return true;
-}
+  ~SpiAdc() { if (fd_ >= 0) close(fd_); }
+  int bits() const { return mcp3008_ ? 10 : 12; }
+  bool read(int ch, int& counts) {
+    uint8_t tx[3], rx[3] = {0, 0, 0};
+    if (mcp3008_) { tx[0] = 0x01; tx[1] = (uint8_t)((0x08 | ch) << 4); tx[2] = 0; }
+    else { tx[0] = (uint8_t)(0x06 | ((ch >> 2) & 1)); tx[1] = (uint8_t)((ch & 3) << 6); tx[2] = 0; }
+    spi_ioc_transfer t; memset(&t, 0, sizeof t);
+    t.tx_buf = (unsigned long)tx; t.rx_buf = (unsigned long)rx; t.len = 3; t.speed_hz = hz_; t.bits_per_word = 8;
+    if (ioctl(fd_, SPI_IOC_MESSAGE(1), &t) < 1) return false;
+    counts = mcp3008_ ? (((rx[1] & 0x03) << 8) | rx[2]) : (((rx[1] & 0x0F) << 8) | rx[2]);
+    return true;
+  }
+ private:
+  int fd_ = -1; bool mcp3008_; uint32_t hz_;
+};
+
+struct Encoders {
+  bool analog = false;
+  std::vector<I2CBus*> buses;        // i2c: one per wheel (or buses[0] for all with a multiplexer)
+  uint8_t addr = 0x36; int mux = 0; std::vector<double> mux_ch, sign, adc_ch, range{0.0, 1.0};
+  SpiAdc* adc = nullptr;
+
+  bool read(float out[3]) {
+    for (int i = 0; i < 3; ++i) {
+      float a;
+      if (analog) {                  // median of 3 conversions: drops a sample caught at the 360 -> 0 deg jump
+        int v[3];
+        for (int k = 0; k < 3; ++k) if (!adc->read((int)adc_ch[i], v[k])) return false;
+        std::sort(v, v + 3);
+        float frac = ((float)v[1] / (float)((1 << adc->bits()) - 1) - (float)range[0]) /
+                     std::max((float)(range[1] - range[0]), 1e-6f);
+        a = std::min(std::max(frac, 0.f), 0.999999f) * 2.f * (float)M_PI;
+      } else {
+        I2CBus* b = mux ? buses[0] : buses[i];
+        uint8_t raw[2];
+        if (mux) { uint8_t sel = (uint8_t)(1u << (int)mux_ch[i]); if (!b->write((uint8_t)mux, &sel, 1)) return false; }
+        if (!b->write_read(addr, 0x0C, raw, 2)) return false;
+        a = (float)(((raw[0] & 0x0F) << 8) | raw[1]) * (2.f * (float)M_PI / 4096.f);
+      }
+      out[i] = (float)sign[i] * a;
+    }
+    return true;
+  }
+};
 
 static float wrap_pi(float a) { a = std::fmod(a + (float)M_PI, 2.f * (float)M_PI); if (a < 0) a += 2.f * (float)M_PI; return a - (float)M_PI; }
 
@@ -287,8 +334,34 @@ int main(int argc, char** argv) {
 
   I2CBus bus((int)cfg.num("i2c_bus", 1));
   const uint8_t imu_addr = (uint8_t)cfg.num("imu_i2c_addr", 0x42);
-  const uint8_t mux = (uint8_t)cfg.num("encoder_mux_addr", 0x70), enc_addr = (uint8_t)cfg.num("encoder_i2c_addr", 0x36);
-  const auto mux_ch = cfg.nums("encoder_mux_channels"); const auto esign = cfg.nums("encoder_direction_sign");
+  Encoders enc;
+  enc.sign = cfg.nums("encoder_direction_sign");
+  std::map<int, I2CBus*> enc_buses;                     // buses opened for the encoders (besides the IMU bus)
+  if (cfg.str("encoder_interface", "i2c") == "analog") {
+    enc.analog = true;
+    enc.adc = new SpiAdc(cfg.str("encoder_adc_spi", "/dev/spidev0.0"), cfg.str("encoder_adc_chip", "mcp3208") == "mcp3008",
+                         (uint32_t)cfg.num("encoder_adc_speed_hz", 1000000));
+    enc.adc_ch = cfg.nums("encoder_adc_channels"); if (enc.adc_ch.size() < 3) enc.adc_ch = {0, 1, 2};
+    auto r = cfg.nums("encoder_analog_range"); if (r.size() == 2) enc.range = r;
+  } else {
+    enc.addr = (uint8_t)cfg.num("encoder_i2c_addr", 0x36);
+    enc.mux = (int)cfg.num("encoder_mux_addr", 0);          // null / 0 = no multiplexer
+    enc.mux_ch = cfg.nums("encoder_mux_channels");
+    if (enc.mux) enc.buses.push_back(&bus);
+    else {
+      auto nb = cfg.nums("encoder_i2c_buses");
+      if (nb.size() < 3 || nb[0] == nb[1] || nb[0] == nb[2] || nb[1] == nb[2]) {
+        fprintf(stderr, "encoder_i2c_buses must name 3 different I2C buses (every AS5600 is 0x36); "
+                        "or use encoder_interface \"analog\"\n");
+        return 1;
+      }
+      for (int i = 0; i < 3; ++i) {
+        int n = (int)nb[i];
+        if (n == (int)cfg.num("i2c_bus", 1)) enc.buses.push_back(&bus);
+        else { if (!enc_buses.count(n)) enc_buses[n] = new I2CBus(n); enc.buses.push_back(enc_buses[n]); }
+      }
+    }
+  }
   { uint8_t c = 0x01; bus.write(imu_addr, &c, 1); usleep(1300000); c = 0x02; bus.write(imu_addr, &c, 1); }  // gyro calib
 
 #ifdef USE_STEP_DIR
@@ -342,8 +415,8 @@ int main(int argc, char** argv) {
   while (g_run) {
     timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
     ImuSample imu{}; float ang[3];
-    if (!read_imu(bus, imu_addr, imu) || !read_encoders(bus, mux, mux_ch, enc_addr, esign, ang)) {
-      if (++io_errors > 5) { fprintf(stderr, "I2C failure - stopping\n"); break; }
+    if (!read_imu(bus, imu_addr, imu) || !enc.read(ang)) {
+      if (++io_errors > 5) { fprintf(stderr, "sensor read failure (IMU / encoders) - stopping\n"); break; }
       continue;
     }
     io_errors = 0;

@@ -208,7 +208,7 @@ def test_warm_start_and_curriculum():
     env = BB8BalanceEnv(c)
     env.set_difficulty(0.0)
     env.reset(seed=1)
-    assert abs(env.p["ball_mass"] - c.randomization.ball.mass_kg.nominal()) < 1e-9
+    assert abs(env.p["ball_mass"] - c.robot.ball_mass_kg) < 1e-9
 
 
 def test_plugins():
@@ -644,16 +644,18 @@ def test_parameter_uncertainty():
     c = default_config()
     p = perturb_config(c, 5.0, np.random.default_rng(1))
     rc0, rc1 = c.robot, p.robot
-    for k in ("ball_radius_m", "zenith_angle_deg", "head_mass_kg", "head_cog_height_m", "stepper_holding_torque_nm"):
+    for k in ("ball_radius_m", "zenith_angle_deg", "head_mass_kg", "ball_mass_kg", "head_cog_height_m",
+              "stepper_holding_torque_nm"):
         a, b = getattr(rc0, k), getattr(rc1, k)
         assert a != b and abs(b / a - 1) <= 0.05 + 1e-9, k
     assert abs(rc1.head_cog_offset_x_m) <= 0.05 * 0.15 + 1e-12 and rc1.head_cog_offset_x_m != 0
     assert all(abs(x - y) <= 1.0 + 1e-9 for x, y in zip(rc1.wheel_azimuths_deg, rc0.wheel_azimuths_deg))
-    lo0, lo1 = c.randomization.ball.mass_kg.low, p.randomization.ball.mass_kg.low
+    lo0, lo1 = c.randomization.ball.sliding_grip.low, p.randomization.ball.sliding_grip.low
     assert lo0 != lo1 and abs(lo1 / lo0 - 1) <= 0.05 + 1e-9
     assert c.robot.control_hz == p.robot.control_hz and c.robot.physics_timestep_s == p.robot.physics_timestep_s
     q = perturb_config(c, 5.0, np.random.default_rng(1), include_geometry=False)
     assert geometry_key(q.robot) == geometry_key(c.robot) and q.robot.stepper_kv != c.robot.stepper_kv
+    assert q.robot.ball_mass_kg != c.robot.ball_mass_kg          # masses are shifted without a rebuild
     assert perturb_config(c, 0.0, np.random.default_rng(1)) is c
     # in the env: every episode perturbed at fraction 1, none at 0, rebuilds only for geometry
     c.uncertainty.percent, c.uncertainty.episode_fraction = 5.0, 1.0
@@ -912,7 +914,7 @@ def test_robustness_schedule_and_reward_shaping():
     env = BB8BalanceEnv(c, seed=3)
     env.set_difficulty(0.25)                     # head group (0.3..0.7) still off
     env.reset(seed=3)
-    assert abs(env.p["head_mass"] - c.randomization.head.mass_kg.nominal()) < 1e-9
+    assert env.p["cog"].tolist() == [0.0, 0.0, 0.0] and env.p["head_mass"] == c.robot.head_mass_kg
     # reward shaping: getting closer to upright pays, hanging at the same tilt costs
     w = c.episode.reward
     env.prev_tilt_deg = 6.0
@@ -993,6 +995,75 @@ def test_training_queue_store():
     q2.requeue(q2.items[0].id)
     q2.remove(a.id)
     assert [i.state for i in q2.items] == ["waiting"]
+
+
+def test_masses_lagrange_reward_and_encoders():
+    """Ball / head mass are constants; Lagrange reward with encoder odometry; analog encoders (sim + Jetson)."""
+    from classical_controller import controller_from_config
+    c = default_config()
+    assert c.robot.ball_mass_kg == 0.955 and c.robot.head_mass_kg == 1.485
+    assert not hasattr(c.randomization.ball, "mass_kg") and not hasattr(c.randomization.head, "mass_kg")
+    env = BB8BalanceEnv(c, seed=1)
+    env.set_difficulty(1.0)
+    env.reset(seed=1)
+    assert env.p["ball_mass"] == 0.955 and env.p["head_mass"] == 1.485          # full randomisation: unchanged
+    assert abs(env.model.body_mass[env.ball_bid] - 0.955) < 1e-9
+    # old files: a constant ball mass is kept, a range (the old 2-3 kg estimate) is dropped for the default
+    old = default_config().to_dict()
+    old["schema_version"] = 2
+    old["randomization"]["ball"]["mass_kg"] = DP.const(1.2, "kg").__dict__
+    old["randomization"]["head"]["mass_kg"] = DP.uniform(2.0, 2.4, "kg").__dict__
+    old["robot"].pop("ball_mass_kg")
+    assert AppConfig.from_dict(old).robot.ball_mass_kg == 1.2
+    old["randomization"]["ball"]["mass_kg"] = DP.uniform(2.0, 3.0, "kg").__dict__
+    assert AppConfig.from_dict(old).robot.ball_mass_kg == 0.955
+    # Lagrange reward: upright V_n ~ 1, terms present; odometry from the encoders follows the real ball
+    c.episode.reward.mode = "lagrange"
+    c.disturbance.enabled = True
+    env = BB8BalanceEnv(c, seed=5, training=False)
+    env.set_difficulty(1.0)
+    _o, info = env.reset(seed=5)
+    ctrl = controller_from_config(c)
+    o, worst = info["obs_full"], 0.0
+    for _ in range(1500):
+        _o, _r, term, _t, info = env.step(ctrl(o))
+        o = info["obs_full"]
+        true = env.ball_pos()[:2] - np.array([c.episode.spawn_x_m, c.episode.spawn_y_m])
+        worst = max(worst, abs(np.linalg.norm(true) - np.linalg.norm(env.odo_pos)))
+        assert not term
+    t = info["reward_terms"]
+    assert set(t) >= {"lagrange_V", "lagrange_T", "drift_odometry"} and "upright" not in t, t
+    e = env.energies()
+    assert 0.9 < e["V_n"] <= 1.0 and e["T_J"] >= 0.0 and e["V_J"] > 0.0
+    assert worst < 0.05, worst
+    # the robot READS that odometry: home-direction inputs = -odometry, turned into the current heading frame
+    da = o[2] - env._odo_yaw0
+    ev_ = -env.odo_pos
+    want = [np.cos(da) * ev_[0] + np.sin(da) * ev_[1], -np.sin(da) * ev_[0] + np.cos(da) * ev_[1]]
+    assert np.allclose(o[15:17], want, atol=1e-9), (o[15:17], want)
+    # analog encoders in the simulator: coarser, noisier speed than I2C
+    def enc_noise(iface, bits):
+        cc = default_config()
+        cc.robot.encoder_interface, cc.robot.encoder_adc_bits = iface, bits
+        ev = BB8BalanceEnv(cc, seed=2, training=False)
+        ev.set_difficulty(0.0)
+        ev.reset(seed=2)
+        return np.std([ev._observe()[9] - ev.enc_vel[0] for _ in range(400)])
+    assert enc_noise("analog", 10) > 2 * enc_noise("i2c", 12)
+    # Jetson runner: ADC frames / decoding / angle; I2C needs three different buses
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "deployment_jetson"))
+    import jetson_control_loop as J
+    assert J.adc_frame("mcp3208", 5) == [0x07, 0x40, 0x00] and J.adc_frame("mcp3008", 2) == [0x01, 0xA0, 0x00]
+    assert J.adc_decode("mcp3208", [0, 0x0A, 0xBC]) == 0xABC and J.adc_decode("mcp3008", [0, 0x03, 0xFF]) == 1023
+    assert abs(J.analog_to_angle(2048, 12) - np.pi) < 2e-3 and J.analog_to_angle(4095, 12) < 2 * np.pi
+    opened = []
+    enc = J.make_encoders({"encoder_i2c_buses": [0, 1, 7], "i2c_bus": 1}, "IMU", lambda n: opened.append(n) or n)
+    assert enc.buses == [0, "IMU", 7] and opened == [0, 7] and enc.mux is None
+    try:
+        J.make_encoders({"encoder_i2c_buses": [1, 1, 2]}, "IMU", lambda n: n)
+        raise AssertionError("two encoders on one bus must be refused")
+    except SystemExit as ex:
+        assert "0x36" in str(ex)
 
 
 if __name__ == "__main__":

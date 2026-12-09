@@ -204,6 +204,9 @@ class MainWindow(ProjectMixin, TrainingMixin, ExportMixin, SettingsHistoryMixin,
         from training_queue import TrainingQueue
         self.train_queue = TrainingQueue(self.cfg.workspace_dir)
         self._train_failed = self._train_stopped = False
+        from gui_widgets import NoWheelFilter
+        self._no_wheel = NoWheelFilter(self)               # values change by typing / arrows only, never the wheel
+        QtWidgets.QApplication.instance().installEventFilter(self._no_wheel)
         self._undo_stack, self._redo_stack, self._undo_timer, self._undo_base = [], [], None, None
         self._build_config_tabs()
         self._reset_undo()
@@ -218,7 +221,11 @@ class MainWindow(ProjectMixin, TrainingMixin, ExportMixin, SettingsHistoryMixin,
         self.train_plots = TrainingPlots()
         self.log_box = QtWidgets.QPlainTextEdit(readOnly=True)
         self.log_box.setMaximumBlockCount(5000)
+        from io_plots import IOPlotsPanel
+        self.io_panel = IOPlotsPanel()
         tabs.addTab(self.telemetry, "Live Telemetry")
+        tabs.addTab(self.io_panel, "Inputs && Outputs")
+        tabs.setTabToolTip(1, "One graph for every input of the policy and every output it gives (3D view)")
         tabs.addTab(self.train_plots, "Training Progress")
         tabs.addTab(self.log_box, "Log")
         self.robot_panel = RobotPanel(self)
@@ -949,12 +956,13 @@ class MainWindow(ProjectMixin, TrainingMixin, ExportMixin, SettingsHistoryMixin,
         om.setCurrentIndex(0 if rc.omniwheel_model == "virtual" else 1)
         f.addRow("Omniwheel model", self._bind(rc, "omniwheel_model", om, "rebuild"))
         v.addWidget(g)
-        g = QtWidgets.QGroupBox("Ball && head (nominal)")
+        g = QtWidgets.QGroupBox("Ball && head")
         f = QtWidgets.QFormLayout(g)
         f.addRow("Ball radius", self._bind(rc, "ball_radius_m", mmspin(rc.ball_radius_m, 0.05, 0.5, 0.005), "rebuild"))
         f.addRow("Ball inertia factor k (I=kmR²)", self._bind(rc, "ball_inertia_factor", fspin(rc.ball_inertia_factor, 0.3, 0.7, 0.01, 3), "rebuild"))
         f.addRow("Ball mesh subdivisions", self._bind(rc, "ball_mesh_subdivisions", ispin(rc.ball_mesh_subdivisions, 1, 5), "rebuild"))
-        f.addRow("Head mass (geometry)", self._bind(rc, "head_mass_kg", fspin(rc.head_mass_kg, 0.2, 20, 0.05, 3, "kg"), "rebuild"))
+        f.addRow("Ball mass", self._bind(rc, "ball_mass_kg", fspin(rc.ball_mass_kg, 0.05, 20, 0.005, 3, "kg"), "rebuild"))
+        f.addRow("Head mass (total)", self._bind(rc, "head_mass_kg", fspin(rc.head_mass_kg, 0.2, 20, 0.005, 3, "kg"), "rebuild"))
         f.addRow("Head CoG above ball top", self._bind(rc, "head_cog_height_m", mmspin(rc.head_cog_height_m, 0.0, 0.5, 0.005), "rebuild"))
         self.head_com_eq_lbl = QtWidgets.QLabel()
         self.head_com_eq_lbl.setObjectName("muted")
@@ -997,6 +1005,12 @@ class MainWindow(ProjectMixin, TrainingMixin, ExportMixin, SettingsHistoryMixin,
             irow.addWidget(sp_)
         f.addRow("Head inertia [kg·m²]", irow)
         f.addRow("IMU height above ball top", self._bind(rc, "imu_height_m", mmspin(rc.imu_height_m, 0, 0.4, 0.005), "rebuild"))
+        from gui_widgets import encoder_combo
+        f.addRow("Wheel encoders", encoder_combo(rc, lambda: (self.config_changed("rebuild"),
+                                                               self._update_changed_marker(rc, "encoder_interface",
+                                                                                           self._enc_combo))))
+        self._enc_combo = f.itemAt(f.rowCount() - 1, QtWidgets.QFormLayout.FieldRole).widget()
+        self._bound.append((rc, "encoder_interface", self._enc_combo))
         v.addWidget(g)
         g = QtWidgets.QGroupBox("JK42HS40-1704-83AF + TMC2208")
         f = QtWidgets.QFormLayout(g)
@@ -1050,7 +1064,6 @@ class MainWindow(ProjectMixin, TrainingMixin, ExportMixin, SettingsHistoryMixin,
         v.addWidget(self._robustness_schedule_group())
         g = QtWidgets.QGroupBox("Ball")
         f = QtWidgets.QFormLayout(g)
-        self._dp_row(f, "Mass", r.ball.mass_kg)
         self._dp_row(f, "Sliding grip μ", r.ball.sliding_grip)
         self._dp_row(f, "Torsional friction", r.ball.torsional_friction, decimals=5)
         self._dp_row(f, "Rolling resistance", r.ball.rolling_resistance, decimals=5)
@@ -1070,7 +1083,6 @@ class MainWindow(ProjectMixin, TrainingMixin, ExportMixin, SettingsHistoryMixin,
         v.addWidget(g)
         g = QtWidgets.QGroupBox("Head")
         f = QtWidgets.QFormLayout(g)
-        self._dp_row(f, "Total head mass", r.head.mass_kg)
         self._dp_row(f, "CoG offset dx", r.head.cog_dx_m)
         self._dp_row(f, "CoG offset dy", r.head.cog_dy_m)
         self._dp_row(f, "CoG offset dz", r.head.cog_dz_m)
@@ -1176,11 +1188,56 @@ class MainWindow(ProjectMixin, TrainingMixin, ExportMixin, SettingsHistoryMixin,
         self._dp_row(f, "Training target Y distribution", e.target_y_m)
         f.addRow("Reach radius", self._bind(e, "target_reach_radius_m", fspin(e.target_reach_radius_m, 0.01, 2, 0.01, 3, "m"), "live"))
         v.addWidget(g)
-        g = QtWidgets.QGroupBox("Reward weights")
+        rw = e.reward
+        g = QtWidgets.QGroupBox("Reward function")
         f = QtWidgets.QFormLayout(g)
-        for k in e.reward.__dataclass_fields__:
-            f.addRow(k, self._bind(e.reward, k, fspin(getattr(e.reward, k), 0, 1000, 0.01, 3), "live"))
+        mode = QtWidgets.QComboBox()
+        mode.addItem("Standard (upright, rates, effort, drift, ...)", "standard")
+        mode.addItem("Lagrange (energy: weight_V·V − weight_T·T)", "lagrange")
+        mode.setCurrentIndex(max(0, mode.findData(getattr(rw, "mode", "standard"))))
+        mode.setToolTip("Standard: the weighted terms below.\nLagrange: reward = weight_V·V_n − weight_T·T_n − "
+                        "weight_drift·drift, from the robot's potential and kinetic energy (normalised joules) and "
+                        "its drift measured with its own wheel encoders + gyro.")
+        f.addRow("Reward", self._bind(rw, "mode", mode, "live"))
         v.addWidget(g)
+        lag_fields = ("lagrange_v", "lagrange_t", "lagrange_drift", "lagrange_odometry_obs")
+        gs = QtWidgets.QGroupBox("Standard reward weights")
+        fs = QtWidgets.QFormLayout(gs)
+        for k in rw.__dataclass_fields__:
+            if k == "mode" or k in lag_fields:
+                continue
+            fs.addRow(k, self._bind(rw, k, fspin(getattr(rw, k), 0, 1000, 0.01, 3), "live"))
+        v.addWidget(gs)
+        gl = QtWidgets.QGroupBox("Lagrange reward")
+        fl = QtWidgets.QFormLayout(gl)
+        note = QtWidgets.QLabel(
+            "reward = weight_V·V<sub>n</sub> − weight_T·T<sub>n</sub> − weight_drift·drift, every control step.<br>"
+            "V<sub>n</sub>: potential energy of the head CoM above the ball centre, normalised: 1 = upright, "
+            "0 = at the fall angle.<br>T<sub>n</sub>: kinetic energy of the whole robot [J] ÷ m<sub>head</sub>·g·l "
+            "(the energy of tipping the head over).<br>drift: distance from the start [m], from the robot's own "
+            "wheel encoders + gyro (odometry), not from the simulator's true position.<br>With a waypoint the "
+            "target terms of the standard weights apply instead of the drift. The fall penalty always applies.")
+        note.setWordWrap(True)
+        note.setObjectName("muted")
+        fl.addRow(note)
+        fl.addRow("weight_V", self._bind(rw, "lagrange_v", fspin(rw.lagrange_v, 0, 1000, 0.05, 3), "live"))
+        fl.addRow("weight_T", self._bind(rw, "lagrange_t", fspin(rw.lagrange_t, 0, 1000, 0.05, 3), "live"))
+        fl.addRow("weight_drift", self._bind(rw, "lagrange_drift", fspin(rw.lagrange_drift, 0, 1000, 0.05, 3),
+                                             "live"))
+        odo = QtWidgets.QCheckBox("Robot reads its drift from the same odometry")
+        odo.setChecked(rw.lagrange_odometry_obs)
+        odo.setToolTip("The 'back to the start' inputs (target_dx/dy without a waypoint) come from the wheel "
+                       "encoders + gyro, as on the real robot, instead of the simulator's true position.")
+        fl.addRow(self._bind(rw, "lagrange_odometry_obs", odo, "live"))
+        v.addWidget(gl)
+
+        def show_mode(*_):
+            lag = mode.currentData() == "lagrange"
+            gl.setVisible(lag)
+            gs.setTitle("Reward weights (waypoint and fall terms also used by Lagrange)" if lag
+                        else "Standard reward weights")
+        mode.currentIndexChanged.connect(show_mode)
+        show_mode()
         v.addStretch(1)
         return w
 
@@ -1659,6 +1716,9 @@ class MainWindow(ProjectMixin, TrainingMixin, ExportMixin, SettingsHistoryMixin,
         s = self.sim
         if isinstance(s, BB8BalanceEnv):
             a = self._policy_action(self.last_obs_full, s.action_space.shape[0])
+            a3 = np.zeros(3)
+            a3[list(s.act_idx)[:len(a)]] = np.asarray(a, float)[:len(s.act_idx)]
+            self.io_panel.add(float(s.data.time), self.last_obs_full, a3)   # what went in, what came out
             o, r, term, trunc, info = s.step(a)
             self.last_obs_full = info["obs_full"]
             ob = info["obs_full"]
@@ -1747,6 +1807,13 @@ class MainWindow(ProjectMixin, TrainingMixin, ExportMixin, SettingsHistoryMixin,
             self._fps_frames, self._fps_t = 0, now
         if now - self._last_plot > 0.1:
             self._last_plot = now
+            if not self.scrubbing and self.right_tabs.currentWidget() is self.io_panel:
+                n = self.cfg.network
+                key = (tuple(sorted(n.obs_mask.items())), tuple(n.action_mask))
+                if key != getattr(self, "_io_mask_key", None):
+                    self._io_mask_key = key
+                    self.io_panel.set_masks(n.obs_mask, n.action_mask)
+                self.io_panel.refresh()
             if not self.scrubbing and mode == "single":
                 self.telemetry.refresh(self.recorder.arrays(), live=self.sim_running)
                 n = len(self.recorder)

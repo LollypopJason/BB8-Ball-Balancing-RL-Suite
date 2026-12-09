@@ -207,14 +207,14 @@ class BB8BalanceEnv(gym.Env):
         r, rng = self.cfg.randomization, self._rng
         d = lambda dp, g: self._draw(dp, ideal, g)
         p = {
-            "ball_mass": d(r.ball.mass_kg, "ball"), "ball_slide": d(r.ball.sliding_grip, "ball"),
+            "ball_mass": float(self.cfg.robot.ball_mass_kg), "ball_slide": d(r.ball.sliding_grip, "ball"),
             "ball_torsion": d(r.ball.torsional_friction, "ball"), "ball_roll": d(r.ball.rolling_resistance, "ball"),
             "ball_com_off": d(r.ball.com_offset_m, "ball"),
             "wheel_grip": d(r.wheels.longitudinal_grip, "wheels"),
             "roller_res": d(r.wheels.lateral_roller_resistance, "wheels"),
             "wheel_roll_res": d(r.wheels.rolling_resistance, "wheels"),
             "wheel_grip_off": [d(x, "wheels") for x in r.wheels.grip_offset_frac],
-            "head_mass": d(r.head.mass_kg, "head"),
+            "head_mass": float(self.cfg.robot.head_mass_kg),       # constants (parameter uncertainty may shift them)
             "cog": np.array([d(r.head.cog_dx_m, "head"), d(r.head.cog_dy_m, "head"), d(r.head.cog_dz_m, "head")]),
             "v_scale": d(r.actuators.voltage_torque_scale, "actuators"),
             "deadband": d(r.actuators.deadband_rads, "actuators"),
@@ -356,6 +356,7 @@ class BB8BalanceEnv(gym.Env):
     def _init_episode_state(self) -> None:
         self.episode_count = getattr(self, "episode_count", -1) + 1
         self.prev_tilt_deg: Optional[float] = None
+        self._init_odometry()
         self._hist = None                              # memory starts empty every episode
         self.step_count = 0
         self.sim_time = 0.0
@@ -732,16 +733,28 @@ class BB8BalanceEnv(gym.Env):
             acc = acc - np.cross(mount, acc)
         enc_v = self.enc_vel + rng.normal(0, ip["encoder_noise_std_rads"], 3)
         enc_p = wrap_pi(self.enc_pos)
+        rc_ = self.cfg.robot
+        if getattr(rc_, "encoder_interface", "i2c") == "analog":
+            # AS5600 OUT pin -> SPI ADC: coarser angle steps + analog noise. The speed is a difference of two
+            # angle readings: extra speed noise over the 12-bit digital reading (already in encoder_noise_std)
+            q = 2 * math.pi / 2 ** int(rc_.encoder_adc_bits)
+            q12 = 2 * math.pi / 4096
+            var = (q * q / 6 + 2 * (rc_.encoder_adc_noise_lsb * q) ** 2) - q12 * q12 / 6
+            enc_v = enc_v + rng.normal(0, math.sqrt(max(var, 0.0)) / dt, 3)
+            enc_p = wrap_pi(np.round(enc_p / q) * q + rng.normal(0, rc_.encoder_adc_noise_lsb * q, 3))
         if self._stale is not None and ip.get("dropout_prob", 0.0) > 0 and rng.random() < ip["dropout_prob"]:
             rpy, gyro, acc, enc_v, enc_p = (x.copy() for x in self._stale)    # I2C hiccup: last sample again
         self._stale = (rpy.copy(), gyro.copy(), acc.copy(), np.asarray(enc_v).copy(), np.asarray(enc_p).copy())
         # target error in the (IMU-yaw) heading frame; without a waypoint it points back to the spawn
         # point (= odometry origin on the real robot) so the policy can observe and hold its position
+        self._update_odometry(rpy, gyro, enc_v)
         home = self.target if self.target_enabled else (
             np.array([self.cfg.episode.spawn_x_m, self.cfg.episode.spawn_y_m]) if self.cfg.episode.hold_spawn_position
             else None)
         if home is not None:
             e = home - self.ball_pos()[:2]
+            if not self.target_enabled and self._odometry_obs():
+                e = -self.odo_pos_world()              # what the robot knows: wheel odometry, not the true position
             n = np.linalg.norm(e)
             clip = self.cfg.episode.target_obs_clip_m
             if n > clip:
@@ -767,8 +780,87 @@ class BB8BalanceEnv(gym.Env):
         o = (full * self.obs_scale)[self.obs_idx]
         return np.clip(o, -10.0, 10.0).astype(np.float32)
 
+    # ------------------------------------------------------- odometry + energies (Lagrange reward)
+    def _init_odometry(self) -> None:
+        """Ball position from the wheel encoders + gyro, integrated like the robot does it (start frame)."""
+        from classical_controller import omniwheel_jacobian
+        rc = getattr(self, "_base_cfg", None)
+        rc = (rc if (rc is not None and getattr(self, "perturbed", False)) else self.cfg).robot   # the robot's belief
+        J = omniwheel_jacobian(rc.ball_radius_m, [rc.wheel_radius_m] * 3, rc.zenith_angle_deg, rc.wheel_azimuths_deg)
+        self._odo_Jinv = np.linalg.inv(J)
+        self._odo_R = float(rc.ball_radius_m)
+        self.odo_pos = np.zeros(2)                    # in the start frame (yaw at the first reading)
+        self._odo_yaw0: Optional[float] = None
+        self._odo_t = -1.0
+
+    def _update_odometry(self, rpy: np.ndarray, gyro: np.ndarray, enc_v: np.ndarray) -> None:
+        t = float(self.data.time)
+        if t <= self._odo_t + 1e-9:                   # one update per control step, even if observed twice
+            return
+        first = self._odo_t < 0.0
+        self._odo_t = t
+        yaw = float(rpy[2])
+        if self._odo_yaw0 is None:
+            self._odo_yaw0 = yaw
+        if first:
+            return
+        w_ball = np.asarray(gyro, float) - self._odo_Jinv @ np.asarray(enc_v, float)
+        v = self._odo_R * np.array([w_ball[1], -w_ball[0]])          # head frame
+        c, s_ = math.cos(yaw - self._odo_yaw0), math.sin(yaw - self._odo_yaw0)
+        self.odo_pos += self.dt_ctrl * np.array([c * v[0] - s_ * v[1], s_ * v[0] + c * v[1]])
+
+    def odo_pos_world(self) -> np.ndarray:
+        """Odometry position in the frame of the measured yaw (the home-error code rotates it by the measured yaw
+        into the heading frame, exactly as for the true position)."""
+        y0 = self._odo_yaw0 or 0.0
+        c, s_ = math.cos(y0), math.sin(y0)
+        p = self.odo_pos
+        return np.array([c * p[0] - s_ * p[1], s_ * p[0] + c * p[1]])
+
+    def _odometry_obs(self) -> bool:
+        w = self.cfg.episode.reward
+        return getattr(w, "mode", "standard") == "lagrange" and bool(getattr(w, "lagrange_odometry_obs", True))
+
+    def energies(self) -> Dict[str, float]:
+        """V, T in joules and normalised (see RewardWeights): V of the head CoM above the ball centre, T of the
+        whole robot (MuJoCo kinetic energy)."""
+        m, d = self.model, self.data
+        r = d.xipos[self.head_bid] - d.xpos[self.ball_bid]
+        l = max(float(np.linalg.norm(r)), 1e-6)
+        mh = float(m.body_mass[self.head_bid]) + float(getattr(self, "wheel_mass_total", 0.0))
+        V = mh * GRAVITY * float(r[2])
+        cf = math.cos(math.radians(self.cfg.episode.fall_tilt_deg))
+        V_n = (float(r[2]) / l - cf) / max(1.0 - cf, 1e-6)
+        mujoco.mj_energyVel(m, d)
+        T = float(d.energy[1])
+        e_ref = mh * GRAVITY * l
+        return {"V_J": V, "T_J": T, "V_n": float(np.clip(V_n, -1.0, 1.0)), "T_n": T / max(e_ref, 1e-9),
+                "e_ref_J": e_ref}
+
+    def _reward_lagrange(self, a: np.ndarray) -> Tuple[float, Dict[str, float]]:
+        w = self.cfg.episode.reward
+        e = self.energies()
+        t = {"lagrange_V": w.lagrange_v * e["V_n"], "lagrange_T": -w.lagrange_t * e["T_n"]}
+        if self.plugins.rewards:
+            t.update(self.plugins.reward_terms(self))
+        if self.target_enabled:
+            dist = self._target_dist()
+            t["target_distance"] = -w.target_distance * min(dist, 3.0)
+            t["target_progress"] = w.target_progress * ((self.prev_dist or dist) - dist)
+            if dist < self.cfg.episode.target_reach_radius_m:
+                t["target_reached"] = w.target_reached_bonus * self.dt_ctrl * 10
+                self.target_reached = True
+            self.prev_dist = dist
+        else:
+            t["drift_odometry"] = -w.lagrange_drift * min(float(np.linalg.norm(self.odo_pos)), 5.0)
+        self.last_energies = e
+        return float(sum(t.values())), t
+
     def _reward(self, obs: np.ndarray, a: np.ndarray, tilt: float) -> Tuple[float, Dict[str, float]]:
         w = self.cfg.episode.reward
+        if getattr(w, "mode", "standard") == "lagrange":
+            self.prev_tilt_deg = math.degrees(tilt)
+            return self._reward_lagrange(a)
         fall = math.radians(self.cfg.episode.fall_tilt_deg)
         gyro = self.data.sensordata[self.s_gyro:self.s_gyro + 3]
         t = {

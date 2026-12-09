@@ -89,6 +89,8 @@ class BenchPanel(QtWidgets.QWidget):
                    "Cogging torque felt when turning the unpowered motor by hand")
         self._bind(f, "Extra latency", _fspin(b.latency_s, 0, 0.5, 0.005, 3, "s"), "latency_s",
                    "Delay between command and step output (identified from a real log)")
+        from gui_widgets import encoder_combo
+        f.addRow("Encoder", encoder_combo(b, self._rebuild_if_bench))
         v.addWidget(g)
         # ---- 3D view: how the bench stands on the desk (visual only) --------------
         g = QtWidgets.QGroupBox("3D view orientation")

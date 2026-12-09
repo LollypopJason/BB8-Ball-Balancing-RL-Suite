@@ -123,7 +123,10 @@ class StepperModel:
         self.n_sub = max(20, int(round(self.dt_ctrl / 1e-4)))
         self.dt = self.dt_ctrl / self.n_sub
         self.rng = np.random.default_rng(seed)
-        self.enc_counts = 2 ** b.encoder_bits
+        # analog: the AS5600 OUT pin read by an SPI ADC -> the ADC sets the resolution; logs keep 12-bit units
+        self.enc_counts = 2 ** (b.encoder_adc_bits if getattr(b, "encoder_interface", "i2c") == "analog"
+                                else b.encoder_bits)
+        self.log_counts = 2 ** b.encoder_bits
         self.reset()
 
     def reset(self):
@@ -184,7 +187,7 @@ class StepperModel:
         self.enc_vel = b.encoder_lpf_alpha * d / self.dt_ctrl + (1 - b.encoder_lpf_alpha) * self.enc_vel
         theta_cmd = self.step_acc / self.spr
         return {"t": self.t, "cmd_rads": cmd_rads, "step_hz": step_hz, "theta_cmd": theta_cmd, "theta": self.theta,
-                "omega": self.omega, "enc_raw": raw, "enc_pos": self.enc_unwrapped, "enc_vel": self.enc_vel,
+                "omega": self.omega, "enc_raw": int(round(raw * self.log_counts / self.enc_counts)) % self.log_counts, "enc_pos": self.enc_unwrapped, "enc_vel": self.enc_vel,
                 "lag_steps": (theta_q - self.theta) / FULL_STEP_RAD, "torque": self.torque}
 
 

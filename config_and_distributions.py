@@ -197,6 +197,9 @@ class RobotGeometryConfig:
     # "analog" = the AS5600 OUT pin through an SPI ADC (MCP3208 12 bit / MCP3008 10 bit; the Jetson has no ADC)
     encoder_interface: str = "i2c"
     encoder_adc_bits: int = 12               # analog: ADC resolution (sets the angle step and speed noise)
+    # how fast a wheel speed command may change [rad/s^2] (0 = no limit). Applied the same way in the simulator
+    # and on the Jetson; the policy sees the limited command as its previous command.
+    max_wheel_accel_rads2: float = 0.0
     encoder_adc_noise_lsb: float = 1.0       # analog: noise of the analog path in ADC counts (1 sigma)
     stepper_holding_torque_nm: float = STEPPER_HOLDING_TORQUE_NM
     stepper_rotor_inertia: float = STEPPER_ROTOR_INERTIA_KGM2

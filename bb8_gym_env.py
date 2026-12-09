@@ -361,6 +361,7 @@ class BB8BalanceEnv(gym.Env):
         self.step_count = 0
         self.sim_time = 0.0
         self.prev_action = np.zeros(3)
+        self._action_before = np.zeros(3)
         self.cmd_queue: collections.deque = collections.deque()
         self.enc_pos = np.zeros(3)
         self.enc_vel = np.zeros(3)
@@ -567,6 +568,10 @@ class BB8BalanceEnv(gym.Env):
         for k, i in enumerate(self.act_idx):
             if k < len(act):
                 a[i] = act[k]
+        lim = float(getattr(rc, "max_wheel_accel_rads2", 0.0) or 0.0)
+        if lim > 0 and not self.torque_mode:              # acceleration limit: same rule as on the Jetson
+            da = lim * self.dt_ctrl / max(rc.stepper_max_speed_rads, 1e-6)
+            a = self.prev_action + np.clip(a - self.prev_action, -da, da)
         # command latency (control steps)
         self.cmd_queue.append(a.copy())
         while len(self.cmd_queue) > self.p["latency"] + 1:
@@ -589,6 +594,9 @@ class BB8BalanceEnv(gym.Env):
         self._integrate(cmd)
         self.step_count += 1
         self.sim_time = d.time
+        # the command just sent is the "previous command" the policy reads next - as on the Jetson, where the
+        # runner keeps the last command it sent (this used to be updated after the observation: one tick late)
+        self._action_before, self.prev_action = self.prev_action, a
         obs_full = self._observe()
         tilt = self.head_tilt()
         self.tilt_hist.append(tilt)
@@ -603,7 +611,6 @@ class BB8BalanceEnv(gym.Env):
             terminated, reward = True, -self.cfg.episode.reward.fall_penalty
             mujoco.mj_resetData(m, d)
         truncated = self.step_count >= self.max_steps and not terminated
-        self.prev_action = a
         self.episode_return += reward
         info = self._info(obs_full, reward, terms)
         if terminated or truncated:
@@ -868,7 +875,7 @@ class BB8BalanceEnv(gym.Env):
             "upright": w.upright * (1.0 - min(1.0, (tilt / fall) ** 2)),
             "ang_vel": -w.ang_vel * float(gyro[:2] @ gyro[:2] + 0.25 * gyro[2] ** 2),
             "action": -w.action * float(a @ a),
-            "action_rate": -w.action_rate * float((a - self.prev_action) @ (a - self.prev_action)),
+            "action_rate": -w.action_rate * float((a - self._action_before) @ (a - self._action_before)),
         }
         # progressive shaping: + for every degree closer to upright, - for every degree further away
         # (difference of a potential: it cannot be collected by wobbling), plus a small penalty for hanging

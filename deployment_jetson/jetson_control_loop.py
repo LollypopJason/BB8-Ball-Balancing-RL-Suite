@@ -742,6 +742,7 @@ def main():
     odo = Odometry(cfg)
     target = np.array([cfg["target_x_m"], cfg["target_y_m"]])
     max_w = cfg["max_wheel_speed_rads"]
+    max_acc = float(cfg.get("max_wheel_accel_rads2", 0.0) or 0.0)    # rad/s^2, 0 = no limit
     prev_cmd = np.zeros(3)
     cutoff = math.radians(cfg["tilt_cutoff_deg"])
     running = True
@@ -789,6 +790,8 @@ def main():
             act = np.zeros(3)
             for j, i in enumerate(act_idx):
                 act[i] = a[j]
+            if max_acc > 0:                      # acceleration limit (as in the simulator it was trained in)
+                act = prev_cmd + np.clip(act - prev_cmd, -max_acc * dt / max_w, max_acc * dt / max_w)
             tilt = math.acos(max(-1.0, min(1.0, math.cos(rpy[0]) * math.cos(rpy[1]))))
             wheel_cmd = act * max_w
             wheel_cmd[np.abs(wheel_cmd) < cfg["deadband_rads"]] = 0.0

@@ -59,8 +59,9 @@ class BenchRLGroup(QtWidgets.QGroupBox):
                    "on the real bench and loses steps (stall).")
         for label, attr, lo, hi, stepv, unit, tip in (
                 ("Max speed", "max_cmd_rads", 5.0, 120.0, 5.0, "rad/s", "Fastest command the network may give. "),
-                ("Max speed change", "max_step_rads", 0.5, 60.0, 1.0, "rad/s per tick",
-                 "How much the network may change the speed every 10 ms (× 100 = acceleration in rad/s²). "),
+                ("Max acceleration", "max_step_rads", 50.0, 6000.0, 50.0, "rad/s²",
+                 "How aggressively the network may change the motor speed. Stored per control tick "
+                 "(this ÷ 100 Hz = rad/s per tick). Lower = gentler, slower moves, fewer lost steps. "),
                 ("Weakest motor", "voltage_scale_min", 0.2, 1.0, 0.05, "× torque",
                  "Training also uses motors this much weaker than the model (supply / driver current headroom). "
                  "Lower = more careful network. ")):
@@ -69,9 +70,13 @@ class BenchRLGroup(QtWidgets.QGroupBox):
             sp.setSingleStep(stepv)
             sp.setDecimals(2 if attr == "voltage_scale_min" else 1)
             sp.setSuffix(" " + unit)
-            sp.setValue(float(getattr(rl, attr)))
+            per_tick = attr == "max_step_rads"            # shown as an acceleration [rad/s^2]
+            hz = float(self.mw.cfg.bench.control_hz)
+            sp.setDecimals(0 if per_tick else sp.decimals())
+            sp.setValue(float(getattr(rl, attr)) * (hz if per_tick else 1.0))
             sp.setToolTip(tip + lim_tip)
-            sp.valueChanged.connect(lambda val, a=attr: setattr(self.mw.cfg.bench_rl, a, float(val)))
+            sp.valueChanged.connect(lambda val, a=attr, k=(1.0 / hz if per_tick else 1.0):
+                                    setattr(self.mw.cfg.bench_rl, a, float(val) * k))
             f.addRow(label, sp)
         v.addLayout(f)
         row = QtWidgets.QHBoxLayout()

@@ -324,6 +324,7 @@ int main(int argc, char** argv) {
 
   const double hz = cfg.num("control_hz", 100), dt = 1.0 / hz;
   const double max_w = cfg.num("max_wheel_speed_rads", 45);
+  const double max_acc = cfg.num("max_wheel_accel_rads2", 0);     // rad/s^2, 0 = no limit
   const double steps_per_rad = cfg.num("full_steps_per_rev", 200) * cfg.num("microsteps", 16) / (2 * M_PI);
   const double cutoff = cfg.num("tilt_cutoff_deg", 35) * M_PI / 180.0;
   const double deadband = cfg.num("deadband_rads", 0), alpha = cfg.num("encoder_velocity_lpf_alpha", 0.5);
@@ -462,6 +463,12 @@ int main(int argc, char** argv) {
                                   &sr[0], &sr[1], &sr[2], &w[0], &w[1], &w[2]);
     for (int i = 0; i < 3; ++i) a[i] = (float)(w[i] / max_w);
 #endif
+    if (max_acc > 0)                       // acceleration limit (as in the simulator it was trained in)
+      for (int i = 0; i < 3; ++i) {
+        const float da = (float)(max_acc * dt / max_w);
+        a[i] = prev_cmd[i] + std::fmax(-da, std::fmin(da, a[i] - prev_cmd[i]));
+        w[i] = a[i] * (float)max_w;
+      }
     const double tilt = std::acos(std::fmax(-1.0, std::fmin(1.0, cos(imu.rpy[0]) * cos(imu.rpy[1]))));
     for (int i = 0; i < 3; ++i) if (std::fabs(w[i]) < deadband) w[i] = 0;
     if (tilt > cutoff || !imu.ok || !sensors_ok || !std::isfinite(tilt)) {

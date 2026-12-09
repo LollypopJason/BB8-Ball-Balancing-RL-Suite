@@ -185,6 +185,17 @@ shows the project name and `*` for unsaved changes; closing or opening another p
 remember which project they belong to (shown in the start window). The app no longer restores "the last
 configuration" by itself: it opens the start window.
 
+### Motor acceleration limit
+*Robot tab → Max wheel acceleration* (rad/s², default *no limit*): how aggressively a wheel's speed command may
+change. Every control tick each command moves at most *limit × tick time* towards what the policy or classical
+controller asks. The simulator, the Python and C++ Jetson runners (`max_wheel_accel_rads2` in
+`robot_hw_config.json`, written by the Jetson package export) all apply the same rule, and the policy sees the
+limited command as its previous command, so a network trained with a limit gets exactly that limit on the robot.
+Lower = gentler and fewer lost steps, but slower reactions; retrain after changing it. In the simulator with full
+randomisation and pushes the classical controller uses up to ~280 rad/s², balances with a 250 rad/s² limit, falls
+in 1 of 3 runs at 120 and cannot balance at 60 (20 s runs). The stepper bench has the same setting as *Max acceleration* in *Train this bench* (and
+`--max-accel` on the bench runner).
+
 ### Inputs & Outputs tab
 *Telemetry & Training dock → Inputs & Outputs*: one graph for every value the policy gets (all 20 observation
 channels in physical units; inputs masked off in the Training tab are marked *not used*) and every value it
@@ -564,7 +575,7 @@ grid view are used; results go to `workspace/stepper_bench_rl/` and never overwr
 * **Stalls on the real bench** (e.g. right after the first target): the network was trained on a motor that
   follows up to 60 rad/s and ~2000 rad/s² changes; a weaker real setup (driver current, supply, wheel) loses steps.
   `sudo ./bench_policy_runner --mode test-limits` measures what yours follows and prints caps to use at once
-  (`--max-speed`, `--max-accel`) and the values for *Max speed* / *Max speed change* in *Train this bench* to
+  (`--max-speed`, `--max-accel`) and the values for *Max speed* / *Max acceleration* in *Train this bench* to
   retrain with. See [`deployment_jetson/bench_jetson/README.md`](deployment_jetson/bench_jetson/README.md) §4.
 * **On the Jetson Nano** (no Arduino): **Export for the Jetson (C)…** writes the network as plain C
   (`bench_policy.c/.h`, checked against Python to 1e-6) plus `bench_policy_runner.c`, one program that drives

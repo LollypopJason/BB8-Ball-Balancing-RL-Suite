@@ -374,8 +374,7 @@ static void test_limits(shaft_t *s, int sign)
     printf("Use it now (the network is limited, no retraining):\n"
            "  sudo ./bench_policy_runner --max-speed %.0f --max-accel %.0f\n", sp, acc);
     printf("Better: retrain in the app (Bench tab -> Train this bench) with\n"
-           "  Max speed %.0f rad/s, Max speed change %.1f rad/s per tick (= %.0f rad/s^2 at %d Hz)\n",
-           sp, acc * DT, acc, HZ);
+           "  Max speed %.0f rad/s, Max acceleration %.0f rad/s^2\n", sp, acc);
 }
 
 /* ------------------------------------------------------------------ goals (like in training) */

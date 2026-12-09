@@ -86,7 +86,7 @@ can still work and a later one fail: the next move usually reverses direction, s
    what the encoder saw. It prints the safe limits and two ways to use them:
 3. **Right away:** cap the network, e.g. `sudo ./bench_policy_runner --max-speed 16 --max-accel 2400`. The network
    sees the capped command as its previous command, so it keeps working, but it was trained for a faster motor.
-4. **Properly:** in the app, *Bench tab → Train this bench*: set *Max speed* and *Max speed change* to the printed
+4. **Properly:** in the app, *Bench tab → Train this bench*: set *Max speed* and *Max acceleration* to the printed
    values (and *Weakest motor* lower if you want more margin), train, export again. The limits go into the exported
    C code with the network.
 

@@ -60,6 +60,15 @@ TOOLTIPS: Dict[str, str] = {
     "RobotGeometryConfig.head_mass_kg": "Total head mass incl. motors, wheels, Jetson, battery [kg]. A constant: "
                                         "weigh it. Builds the model (inertia, wheel preload) and is the mass the "
                                         "simulator uses; it is not randomised (parameter uncertainty can shift it).",
+    "RobotGeometryConfig.max_wheel_accel_rads2": "How aggressively a wheel's speed command may change [rad/s²] "
+                                                 "(0 = no limit). Every control tick the command moves at most "
+                                                 "this × tick time towards what the controller asks. The same limit "
+                                                 "is used in training and by the Jetson runners (robot_hw_config."
+                                                 "json), and the policy sees the limited command as its previous "
+                                                 "command. Lower = gentler, fewer lost steps, but slower reactions. "
+                                                 "Simulator, full randomisation + pushes: the classical controller uses "
+                                                 "up to ~280 rad/s², still balances at 250, falls sometimes at 120 "
+                                                 "and cannot balance at 60. Retrain after changing.",
     "RobotGeometryConfig.ball_mass_kg": "Ball mass [kg]. A constant: weigh it. Not randomised (parameter "
                                         "uncertainty can shift it). Inertia = k·m·R².",
     "RobotGeometryConfig.head_cog_height_m": "Height of the head's centre of gravity above the TOP of the ball. "

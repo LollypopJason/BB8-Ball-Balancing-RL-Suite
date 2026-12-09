@@ -1078,6 +1078,29 @@ def test_masses_lagrange_reward_and_encoders():
         assert "0x36" in str(ex)
 
 
+
+def test_wheel_acceleration_limit():
+    """Max wheel acceleration: the command never changes faster than the limit; the policy sees the limited
+    command; the Jetson package carries the setting."""
+    from classical_controller import controller_from_config
+    from deployment_package import hw_config_from_app
+    c = default_config()
+    c.robot.max_wheel_accel_rads2 = 300.0
+    env = BB8BalanceEnv(c, seed=1, training=False)
+    env.set_difficulty(1.0)
+    _o, info = env.reset(seed=1)
+    ctrl, o, prev = controller_from_config(c), info["obs_full"], np.zeros(3)
+    da = 300.0 * env.dt_ctrl / c.robot.stepper_max_speed_rads
+    for _ in range(300):
+        _o, _r, term, _t, info = env.step(np.ones(3) if _ < 20 else ctrl(o))    # a jump the limit must soften
+        o = info["obs_full"]
+        assert np.all(np.abs(env.prev_action - prev) <= da + 1e-12)
+        assert np.allclose(o[17:20], env.prev_action)                      # the policy reads the limited command
+        prev = env.prev_action.copy()
+        assert not term
+    assert hw_config_from_app(c)["max_wheel_accel_rads2"] == 300.0
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

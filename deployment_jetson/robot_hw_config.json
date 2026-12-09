@@ -12,6 +12,7 @@
   "encoder_direction_sign": [1, 1, 1],
   "encoder_velocity_lpf_alpha": 0.5,
   "deadband_rads": 0.0,
+  "max_wheel_accel_rads2": 0.0,
   "tilt_cutoff_deg": 35.0,
   "target_enabled": false,
   "hold_start_position": true,

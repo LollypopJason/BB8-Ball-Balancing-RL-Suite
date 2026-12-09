@@ -67,6 +67,7 @@ def hw_config_from_app(cfg: AppConfig, base: Optional[dict] = None) -> dict:
         "target_y_m": float(ep.target_y_m.nominal()),
         "policy_onnx": "policy/best_policy.onnx",
         "encoder_interface": str(getattr(rc, "encoder_interface", "i2c")),
+        "max_wheel_accel_rads2": float(getattr(rc, "max_wheel_accel_rads2", 0.0) or 0.0),
     })
     if out["encoder_interface"] == "analog":           # MCP3208 = 12 bit, MCP3008 = 10 bit
         out["encoder_adc_chip"] = "mcp3008" if int(getattr(rc, "encoder_adc_bits", 12)) <= 10 else "mcp3208"

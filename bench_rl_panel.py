@@ -53,6 +53,26 @@ class BenchRLGroup(QtWidgets.QGroupBox):
         self.steps.setToolTip("~1 million steps (a few minutes on 4-8 cores) already beats the hand-tuned ramp. "
                               "Shared with Network & Training -> total timesteps.")
         f.addRow("Training steps", self.steps)
+        # what the real motor can follow: measure it on the Jetson with  bench_policy_runner --mode test-limits
+        lim_tip = ("Measure your motor on the Jetson: sudo ./bench_policy_runner --mode test-limits. It prints the "
+                   "values to put here. A network trained with more than the motor can follow accelerates too hard "
+                   "on the real bench and loses steps (stall).")
+        for label, attr, lo, hi, stepv, unit, tip in (
+                ("Max speed", "max_cmd_rads", 5.0, 120.0, 5.0, "rad/s", "Fastest command the network may give. "),
+                ("Max speed change", "max_step_rads", 0.5, 60.0, 1.0, "rad/s per tick",
+                 "How much the network may change the speed every 10 ms (× 100 = acceleration in rad/s²). "),
+                ("Weakest motor", "voltage_scale_min", 0.2, 1.0, 0.05, "× torque",
+                 "Training also uses motors this much weaker than the model (supply / driver current headroom). "
+                 "Lower = more careful network. ")):
+            sp = QtWidgets.QDoubleSpinBox()
+            sp.setRange(lo, hi)
+            sp.setSingleStep(stepv)
+            sp.setDecimals(2 if attr == "voltage_scale_min" else 1)
+            sp.setSuffix(" " + unit)
+            sp.setValue(float(getattr(rl, attr)))
+            sp.setToolTip(tip + lim_tip)
+            sp.valueChanged.connect(lambda val, a=attr: setattr(self.mw.cfg.bench_rl, a, float(val)))
+            f.addRow(label, sp)
         v.addLayout(f)
         row = QtWidgets.QHBoxLayout()
         self.btn_train = QtWidgets.QPushButton("▶ Train (PPO)")

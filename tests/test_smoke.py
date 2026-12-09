@@ -631,6 +631,18 @@ def test_bench_policy_c_export_and_jetson_runner():
         assert abs(float(at(tt)["enc_pos_rad"]) / (2 * np.pi) - goal) < 0.03, (tt, at(tt))
     trace = SB_load(log, c)
     assert len(trace["t"]) > 400
+    # a weaker motor (the mock loses steps above 25 rad/s): test-limits finds its limit, the caps hold
+    weak = dict(os.environ, JETGPIO_MOCK_MAX_RADS="25")
+    r = subprocess.run([exe, "--mode", "test-limits"], capture_output=True, text=True, timeout=240, env=weak)
+    assert r.returncode == 0 and "Safe: up to 16 rad/s" in r.stdout and "--max-speed 16" in r.stdout, r.stdout + r.stderr
+    # (the mock motor only caps the speed, it cannot lose synchronisation like a real one: check the capped run)
+    log2 = os.path.join(out, "capped.csv")
+    r = subprocess.run([exe, "--controller", "ramp", "--targets", "2,-2", "--hold", "2", "--seconds", "4",
+                        "--max-speed", "16", "--max-accel", "2400", "--log", log2],
+                       capture_output=True, text=True, timeout=60, env=weak)
+    assert "STALL" not in r.stderr and "finished after 4.0 s" in r.stdout, r.stdout + r.stderr
+    cmds = [abs(float(row["cmd_rads"])) for row in _csv.DictReader(open(log2))]
+    assert max(cmds) <= 16.0 + 1e-6, max(cmds)
 
 
 def SB_load(path, cfg):

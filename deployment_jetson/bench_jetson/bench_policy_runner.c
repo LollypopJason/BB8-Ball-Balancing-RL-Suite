@@ -54,7 +54,9 @@ static struct {
     unsigned seed;
     char encoder[8], spi_dev[32], adc[8];   /* encoder "i2c" | "analog" (AS5600 OUT -> MCP3208/MCP3008 on SPI) */
     int adc_ch;
-} S = {38, 40, 7, 36, 37, 35, 1, "run", "policy", "", "", 30.0, 0.0, 1, "i2c", "/dev/spidev0.0", "mcp3208", 0};
+    double max_speed, max_accel;            /* optional caps on the command [rad/s], [rad/s^2]; 0 = off */
+} S = {38, 40, 7, 36, 37, 35, 1, "run", "policy", "", "", 30.0, 0.0, 1, "i2c", "/dev/spidev0.0", "mcp3208", 0,
+       0.0, 0.0};
 
 static int analog(void) { return !strcmp(S.encoder, "analog"); }
 static int adc_bits(void) { return !strcmp(S.adc, "mcp3008") ? 10 : 12; }
@@ -93,6 +95,7 @@ static void realtime(int prio, int cpu)
  * and gives one STEP pulse per whole step - smooth at any speed, unlike usleep() loops. */
 static atomic_long g_rate_mhz;          /* signed step rate [milli-steps/s], written by the control loop */
 static atomic_int g_motor_on;
+static atomic_long g_steps_out;         /* microsteps actually sent (signed): what the shaft should have turned */
 static pthread_t g_thread;
 static const double kStepsPerRad = 200.0 * BENCH_POLICY_MICROSTEPS / TWO_PI;
 
@@ -124,6 +127,7 @@ static void *step_thread(void *arg)
         } else if (settle == 0 && phase >= 1.0) {
             phase -= 1.0;
             gpioWrite((unsigned)S.step, 1);                /* the TMC2208 steps on the rising edge */
+            atomic_fetch_add(&g_steps_out, dir);
             high = 1;
         }
         while (now_ns() - t < 2000) {                      /* 2 us per pass */
@@ -306,6 +310,74 @@ static double spin(double rads, double secs, shaft_t *s, int sign)
     return s->pos - start;
 }
 
+/* Ramp to `top` [rad/s] with `accel` [rad/s^2], hold, ramp down; then the same backwards. Returns how far the
+ * shaft fell behind (or ran ahead of) the step pulses [rad]: a stepper that loses synchronisation misses steps. */
+static double limits_move(double top, double accel, shaft_t *s, int sign)
+{
+    double worst = 0.0;
+    for (int d = 1; d >= -1 && g_run; d -= 2) {
+        long out0 = atomic_load(&g_steps_out);
+        double pos0 = s->pos, v = 0.0, t_hold = 0.3;
+        int phase = 0;                                     /* 0 up, 1 hold, 2 down, 3 settle */
+        long long next = now_ns();
+        for (int k = 0; k < 6 * HZ && g_run && phase < 4; ++k) {
+            if (phase == 0 && (v += accel * DT) >= top) { v = top; phase = 1; }
+            else if (phase == 1 && (t_hold -= DT) <= 0) phase = 2;
+            else if (phase == 2 && (v -= accel * DT) <= 0) { v = 0; phase = 3; t_hold = 0.15; }
+            else if (phase == 3 && (t_hold -= DT) <= 0) phase = 4;
+            set_speed(d * v);                              /* positive command = positive shaft position */
+            next += (long long)(1e9 * DT);
+            sleep_until(next);
+            if (shaft_update(s, sign) != 0) return 1e9;
+        }
+        double sent = (atomic_load(&g_steps_out) - out0) / kStepsPerRad;
+        double slip = fabs((s->pos - pos0) - sent);
+        if (slip > worst) worst = slip;
+    }
+    return worst;
+}
+
+/* --mode test-limits: which top speeds and accelerations this motor + driver + load follows without losing steps.
+ * Prints the training settings (Bench tab) and runner caps that keep the network inside them. */
+static void test_limits(shaft_t *s, int sign)
+{
+    const double speeds[] = {10, 20, 30, 40, 50, 60}, accels[] = {250, 500, 1000, 2000, 4000};
+    const double tol = 4.0 * TWO_PI / 200.0;               /* 4 full steps behind = lost synchronisation */
+    double best_speed = 0.0, min_ok_accel = 1e9;
+    printf("speed [rad/s] | highest acceleration it followed [rad/s^2]\n");
+    for (int i = 0; i < 6 && g_run; ++i) {
+        double ok_acc = 0.0;
+        for (int j = 0; j < 5 && g_run; ++j) {
+            double slip = limits_move(speeds[i], accels[j], s, sign);
+            if (slip > tol) {
+                set_speed(0.0);
+                usleep(300000);
+                shaft_update(s, sign);
+                break;
+            }
+            ok_acc = accels[j];
+        }
+        if (ok_acc > 0) printf("%13.0f | %.0f\n", speeds[i], ok_acc);
+        else printf("%13.0f | none (loses steps even at 250 rad/s^2)\n", speeds[i]);
+        if (ok_acc <= 0) break;
+        best_speed = speeds[i];
+        if (ok_acc < min_ok_accel) min_ok_accel = ok_acc;
+    }
+    set_speed(0.0);
+    if (best_speed <= 0) {
+        printf("The motor does not follow even 10 rad/s at 250 rad/s^2: check the supply (12-24 V), the TMC2208 "
+               "current (Vref) and that nothing blocks the shaft.\n");
+        return;
+    }
+    double sp = 0.8 * best_speed, acc = 0.6 * min_ok_accel;   /* keep a margin */
+    printf("\nSafe: up to %.0f rad/s at up to %.0f rad/s^2 (80 %% / 60 %% of what worked).\n", sp, acc);
+    printf("Use it now (the network is limited, no retraining):\n"
+           "  sudo ./bench_policy_runner --max-speed %.0f --max-accel %.0f\n", sp, acc);
+    printf("Better: retrain in the app (Bench tab -> Train this bench) with\n"
+           "  Max speed %.0f rad/s, Max speed change %.1f rad/s per tick (= %.0f rad/s^2 at %d Hz)\n",
+           sp, acc * DT, acc, HZ);
+}
+
 /* ------------------------------------------------------------------ goals (like in training) */
 typedef struct { double t_next, target, ref, next_ref, list[64]; int n, i; uint32_t rng; } goals_t;
 
@@ -383,7 +455,9 @@ static double ramp(const float *o, double prev)
 static void usage(void)
 {
     printf("sudo ./bench_policy_runner [options]\n"
-           "  --mode run|test-encoder|test-motor   (default run)\n"
+           "  --mode run|test-encoder|test-motor|test-limits   (default run)\n"
+           "         test-limits: the top speed / acceleration your motor follows without losing steps\n"
+           "  --max-speed R  --max-accel A   cap the command at R rad/s and A rad/s^2 (default: no cap)\n"
            "  --controller policy|ramp   trained network (default) or the hand-written controller\n"
            "  --seconds S    run time (default 30)\n"
            "  --targets a,b  fixed targets: turns (position task) or rad/s (speed task); default random\n"
@@ -406,7 +480,8 @@ static void parse(int argc, char **argv)
         {"hold", 1, 0, 'H'}, {"log", 1, 0, 'L'}, {"seed", 1, 0, 'S'}, {"step", 1, 0, 's'}, {"dir", 1, 0, 'd'},
         {"en", 1, 0, 'e'}, {"ms1", 1, 0, '1'}, {"ms2", 1, 0, '2'}, {"as5600-dir", 1, 0, 'a'},
         {"i2c-bus", 1, 0, 'b'}, {"encoder", 1, 0, 'E'}, {"spi-dev", 1, 0, 'P'}, {"adc", 1, 0, 'A'},
-        {"adc-ch", 1, 0, 'c'}, {"help", 0, 0, 'h'}, {0, 0, 0, 0}};
+        {"adc-ch", 1, 0, 'c'}, {"max-speed", 1, 0, 'V'}, {"max-accel", 1, 0, 'X'}, {"help", 0, 0, 'h'},
+        {0, 0, 0, 0}};
     for (int c; (c = getopt_long(argc, argv, "h", o, NULL)) != -1;) {
         switch (c) {
         case 'M': snprintf(S.mode, sizeof S.mode, "%s", optarg); break;
@@ -427,6 +502,8 @@ static void parse(int argc, char **argv)
         case 'P': snprintf(S.spi_dev, sizeof S.spi_dev, "%s", optarg); break;
         case 'A': snprintf(S.adc, sizeof S.adc, "%s", optarg); break;
         case 'c': S.adc_ch = atoi(optarg); break;
+        case 'V': S.max_speed = atof(optarg); break;
+        case 'X': S.max_accel = atof(optarg); break;
         default: usage(); exit(c == 'h' ? 0 : 2);
         }
     }
@@ -503,6 +580,13 @@ int main(int argc, char **argv)
         goto end;
     }
 
+    if (!strcmp(S.mode, "test-limits")) {
+        printf("Measuring the motor limits (about 1 minute, the shaft turns both ways; Ctrl-C stops).\n");
+        test_limits(&sh, sign);
+        ok = 1;
+        goto end;
+    }
+
     /* ---- the trained network (or the ramp controller) */
     int use_ramp = !strcmp(S.controller, "ramp");
     if (S.log[0] && (log = fopen(S.log, "w")))
@@ -527,7 +611,11 @@ int main(int argc, char **argv)
         if (t >= g.t_next) goal_next(&g, t);
         float o[BENCH_POLICY_N_OBS];
         observe(&g, &sh, t, cmd, o);
-        cmd = use_ramp ? ramp(o, cmd) : bench_policy_command(bench_policy_forward(o), (float)cmd);
+        double want = use_ramp ? ramp(o, cmd) : bench_policy_command(bench_policy_forward(o), (float)cmd);
+        if (S.max_accel > 0)                               /* optional caps; the network sees the capped command */
+            want = cmd + fmax(-S.max_accel * DT, fmin(S.max_accel * DT, want - cmd));
+        if (S.max_speed > 0) want = fmax(-S.max_speed, fmin(S.max_speed, want));
+        cmd = want;
         set_speed(cmd);
         double goal = BENCH_POLICY_TASK_SPEED ? g.ref : g.target;
         double err = BENCH_POLICY_TASK_SPEED ? g.ref - sh.vel : (g.target - sh.pos) * 180.0 / M_PI;

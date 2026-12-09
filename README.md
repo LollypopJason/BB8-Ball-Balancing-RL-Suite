@@ -561,6 +561,11 @@ grid view are used; results go to `workspace/stepper_bench_rl/` and never overwr
   vs. naive on the same random benches) and **Run on the real bench** - the network runs on the PC and drives the
   Arduino closed loop at 100 Hz (`V <rad/s>` commands from the encoder samples; the encoder direction is checked
   first).
+* **Stalls on the real bench** (e.g. right after the first target): the network was trained on a motor that
+  follows up to 60 rad/s and ~2000 rad/s² changes; a weaker real setup (driver current, supply, wheel) loses steps.
+  `sudo ./bench_policy_runner --mode test-limits` measures what yours follows and prints caps to use at once
+  (`--max-speed`, `--max-accel`) and the values for *Max speed* / *Max speed change* in *Train this bench* to
+  retrain with. See [`deployment_jetson/bench_jetson/README.md`](deployment_jetson/bench_jetson/README.md) §4.
 * **On the Jetson Nano** (no Arduino): **Export for the Jetson (C)…** writes the network as plain C
   (`bench_policy.c/.h`, checked against Python to 1e-6) plus `bench_policy_runner.c`, one program that drives
   the TMC2208 through JETGPIO (STEP 38 / DIR 40 / EN 7, microsteps set on MS1/MS2 36/37 to the trained value,

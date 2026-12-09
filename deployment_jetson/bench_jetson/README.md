@@ -65,3 +65,30 @@ Useful options: `--targets 1,-1,0.5 --hold 3` (fixed targets in turns), `--secon
 
 The motor stops by itself on Ctrl-C, when it stalls, when the AS5600 stops answering and when the shaft gets more
 than 10 turns away from its target. On exit the driver is switched off (EN high).
+
+## 4. It stalls (often right after the first target)
+
+The network only knows the motor it was trained on: the simulated JK42HS40 with full torque, commands up to
+60 rad/s and speed changes of up to 40 rad/s every 10 ms (4000 rad/s²; in practice it uses 1000–2300 rad/s²
+and goes to 60 rad/s on every move). If your driver current (TMC2208 Vref), supply voltage or wheel make the
+real motor weaker, it loses steps when the network accelerates, and the stall guard stops it. The first move
+can still work and a later one fail: the next move usually reverses direction, starting from a hold.
+
+1. Compare with the hand-written controller (gentler: 300 rad/s², max 40 rad/s):
+   `sudo ./bench_policy_runner --controller ramp`. If that runs and the network does not, it is this.
+2. Measure what your motor follows (about a minute, the shaft turns both ways):
+
+   ```bash
+   sudo ./bench_policy_runner --mode test-limits
+   ```
+
+   It ramps to 10…60 rad/s with 250…4000 rad/s² in both directions and counts the steps that were sent against
+   what the encoder saw. It prints the safe limits and two ways to use them:
+3. **Right away:** cap the network, e.g. `sudo ./bench_policy_runner --max-speed 16 --max-accel 2400`. The network
+   sees the capped command as its previous command, so it keeps working, but it was trained for a faster motor.
+4. **Properly:** in the app, *Bench tab → Train this bench*: set *Max speed* and *Max speed change* to the printed
+   values (and *Weakest motor* lower if you want more margin), train, export again. The limits go into the exported
+   C code with the network.
+
+Also check the obvious: 12–24 V supply that does not sag, TMC2208 Vref set for the motor current, and the
+`--log run.csv` of the failing run (*Stepper Bench → Import real log* shows command vs. shaft).

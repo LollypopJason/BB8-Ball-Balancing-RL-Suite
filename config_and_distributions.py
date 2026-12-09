@@ -509,8 +509,8 @@ class StepperBenchConfig:
 
 # randomisation groups that can be ramped in one after another (key, label)
 RAMP_GROUPS = [("imu", "IMU noise / drift / mounting"), ("actuators", "Motors: voltage, latency, deadband"),
-               ("ball", "Ball: mass, grip, shape"), ("wheels", "Omniwheels: grip, wear"),
-               ("head", "Head: mass, CoM"), ("terrain", "Ground: slope, grip, roughness"),
+               ("ball", "Ball: grip, friction, shape"), ("wheels", "Omniwheels: grip, wear"),
+               ("head", "Head: CoM offset"), ("terrain", "Ground: slope, grip, roughness"),
                ("pushes", "Pushes")]
 
 

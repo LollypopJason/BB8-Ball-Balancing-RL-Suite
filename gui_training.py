@@ -43,6 +43,8 @@ class TrainingMixin:
         for lb in (self.tb_numbers, self.tb_detail):     # wrap instead of widening the window
             lb.setWordWrap(True)
             lb.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
+        self.tb_numbers.setMinimumWidth(120)                # never squeezed to one word per line (and the
+        #                                                    window still fits a 1600 px screen)
         self.tb_bar = QtWidgets.QProgressBar()
         self.tb_bar.setRange(0, 1000)
         self.tb_bar.setTextVisible(False)

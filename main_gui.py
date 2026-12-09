@@ -1204,6 +1204,7 @@ class MainWindow(ProjectMixin, TrainingMixin, ExportMixin, SettingsHistoryMixin,
         f.addRow("Reward", self._bind(rw, "mode", mode, "live"))
         v.addWidget(g)
         lag_fields = ("lagrange_v", "lagrange_t", "lagrange_drift", "lagrange_odometry_obs")
+        lag_slot = v.count()                       # the Lagrange group goes right under the drop-down
         gs = QtWidgets.QGroupBox("Standard reward weights")
         fs = QtWidgets.QFormLayout(gs)
         for k in rw.__dataclass_fields__:
@@ -1232,7 +1233,7 @@ class MainWindow(ProjectMixin, TrainingMixin, ExportMixin, SettingsHistoryMixin,
         odo.setToolTip("The 'back to the start' inputs (target_dx/dy without a waypoint) come from the wheel "
                        "encoders + gyro, as on the real robot, instead of the simulator's true position.")
         fl.addRow(self._bind(rw, "lagrange_odometry_obs", odo, "live"))
-        v.addWidget(gl)
+        v.insertWidget(lag_slot, gl)
 
         def show_mode(*_):
             lag = mode.currentData() == "lagrange"

@@ -643,6 +643,10 @@ def test_bench_policy_c_export_and_jetson_runner():
     assert "STALL" not in r.stderr and "finished after 4.0 s" in r.stdout, r.stdout + r.stderr
     cmds = [abs(float(row["cmd_rads"])) for row in _csv.DictReader(open(log2))]
     assert max(cmds) <= 16.0 + 1e-6, max(cmds)
+    # a safety stop ends the program with exit code 1 (here: the stall guard on a motor stuck at 8 rad/s)
+    r = subprocess.run([exe, "--controller", "ramp", "--targets", "3", "--seconds", "3"], capture_output=True,
+                       text=True, timeout=60, env=dict(os.environ, JETGPIO_MOCK_MAX_RADS="8"))
+    assert r.returncode == 1 and "STALL" in r.stderr, (r.returncode, r.stdout + r.stderr)
 
 
 def SB_load(path, cfg):

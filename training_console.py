@@ -6,7 +6,7 @@ training_console.py
 
 * a summary line (speed, episodes, falls and survival over the last 100 episodes, difficulty, uncertainty)
 * one card per training environment: episode number, time in the episode, live tilt bar, return so far,
-  the random values drawn for this episode (ball / head mass, slope, latency, supply voltage), whether the
+  the values of this episode (ball / head mass - shifted only by parameter uncertainty -, slope, latency, supply), whether the
   robot is a "shifted" one (parameter uncertainty), and how its previous episode ended
 * a live tilt chart of all agents (last 20 s)
 * an event feed: falls, evaluations, new best models, randomisation groups switching on, uncertainty changes

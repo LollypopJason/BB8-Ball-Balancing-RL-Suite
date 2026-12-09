@@ -597,6 +597,7 @@ int main(int argc, char **argv)
     memset(&sh, 0, sizeof sh);                             /* positions count from here, like in training */
     shaft_update(&sh, sign);
     double cmd = 0.0, t = 0.0, stall = 0.0, sq = 0.0;
+    int fault = 0;                                         /* stopped by a safety check -> exit code 1 */
     long n = 0;
     long long next = now_ns();
     while (g_run && t < S.seconds) {
@@ -604,6 +605,7 @@ int main(int argc, char **argv)
         sleep_until(next);
         if (shaft_update(&sh, sign) != 0) {
             fprintf(stderr, "lost the AS5600 - stopping\n");
+            fault = 1;
             break;
         }
         t += DT;
@@ -624,10 +626,12 @@ int main(int argc, char **argv)
         stall = (fabs(cmd) > 3.0 && sh.vel * cmd < 0.25 * cmd * cmd) ? stall + DT : 0.0;
         if (stall > 0.3) {
             fprintf(stderr, "STALL at %.1f s (command %.1f rad/s, shaft %.1f rad/s) - stopping\n", t, cmd, sh.vel);
+            fault = 1;
             break;
         }
         if (!BENCH_POLICY_TASK_SPEED && fabs(g.target - sh.pos) > BENCH_POLICY_ERR_CLIP_RAD) {
             fprintf(stderr, "run-away (%.1f turns from the target) - stopping\n", (g.target - sh.pos) / TWO_PI);
+            fault = 1;
             break;
         }
         if (log)
@@ -642,7 +646,7 @@ int main(int argc, char **argv)
     }
     printf("finished after %.1f s, error %.1f %s rms\n", t, n ? sqrt(sq / n) : 0.0,
            BENCH_POLICY_TASK_SPEED ? "rad/s" : "deg");
-    ok = 1;
+    ok = !fault;
 end:
     if (motor) motor_stop();
     if (log) fclose(log);

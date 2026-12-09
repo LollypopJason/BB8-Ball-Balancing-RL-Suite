@@ -636,6 +636,7 @@ class TrainingPlots(QtWidgets.QWidget):
                                  labelOpts={"position": 0.9 if difficulty is not None else 0.75, "color": color})
             p.addItem(ln)
             self.markers.append((p, ln))
+        self._thin_marker_labels(float(max(self.steps)) if self.steps else float(timesteps))
 
     def add(self, msg: dict):
         self.steps.append(msg.get("timesteps", 0))
@@ -689,7 +690,25 @@ class TrainingPlots(QtWidgets.QWidget):
                 kern = np.ones(n) / n
                 m = np.convolve(np.nan_to_num(y), kern, mode="valid")
                 ma.setData(x[n - 1:], m)
+        self._thin_marker_labels(float(x.max()) if len(x) else 0.0)
         self._dirty = False
+
+    def _thin_marker_labels(self, x_max: float) -> None:
+        """Hide marker labels that would sit on top of each other (difficulty raised in many small steps); the
+        dashed lines all stay."""
+        top = self.plots[0]
+        labelled = sorted(((ln.value(), ln) for p, ln in self.markers if p is top and getattr(ln, "label", None)),
+                          key=lambda t: t[0])
+        vb = top.getViewBox()
+        x0, x1 = vb.viewRange()[0]
+        span = max(x1 - x0, x_max * 1.02, 1.0)
+        gap = 60.0 * span / max(vb.width(), 100.0)          # at least 60 px between two labels
+        last = -1e18
+        for v, ln in labelled:
+            keep = v - last >= gap
+            ln.label.setVisible(keep)
+            if keep:
+                last = v
 
     def clear(self):
         self.steps = []

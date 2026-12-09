@@ -8,7 +8,16 @@ live in the head that balances on top of the ball), and **deploying** them on an
 No web server, no browser, no TensorBoard: everything (3D viewport, plots, editors, exporters) is a
 native Qt widget.
 
-![Parallel grid mode](docs/screenshot_grid.png)
+![The app: settings, the robot balancing in the 3D view (classical controller), live telemetry](docs/img/app/main_3d_view.png)
+
+<table>
+<tr>
+<td width="50%"><img src="docs/img/app/training_banner.png" alt="Training running: banner with progress, curves with the randomisation timeline"><br><sub>A training run: banner with progress and time left, the settings it uses outlined, curves with the randomisation timeline.</sub></td>
+<td width="50%"><img src="docs/img/app/training_console.png" alt="Training console: one card per training agent, live tilt chart, event feed"><br><sub>Training console: what every training agent is doing, without 3D rendering.</sub></td>
+</tr>
+</table>
+
+Screenshots are taken from the app itself (Linux, software OpenGL, dark theme); see the sections below for more.
 
 ---
 
@@ -25,6 +34,7 @@ native Qt widget.
 8. [Export suite](#8-export-suite)
 9. [Jetson Nano deployment guide](#9-jetson-nano-deployment-guide)
    - [9b. Stepper bench: one motor + encoder](#9b-stepper-bench-one-motor--encoder)
+     - [Bench runner command line](#bench-runner-command-line-bench_policy_runner-on-the-jetson)
    - [9c. Controlling the robot from the app (agent + Robot tab)](#9c-controlling-the-robot-from-the-app)
    - [9d. Hardware bring-up wizard](#9d-hardware-bring-up-wizard)
 10. [Real-world verification examples](#10-real-world-verification-examples)
@@ -161,6 +171,8 @@ short multi-process training run).
 ## 3. Using the desktop app
 
 ### Start window
+<img src="docs/img/app/start_window.png" alt="Start window with the session browser" width="760">
+
 Shown when the app opens (checkbox *Show this window when the app starts*; *File → Start window…*, Ctrl+Shift+N,
 brings it back; `--no-start-window` skips it once).
 
@@ -186,6 +198,8 @@ remember which project they belong to (shown in the start window). The app no lo
 configuration" by itself: it opens the start window.
 
 ### Motor acceleration limit
+<img src="docs/img/app/robot_settings.png" alt="Robot tab: masses, wheel encoders, motor data and the max wheel acceleration (changed values in blue)" width="330" align="right">
+
 *Robot tab → Max wheel acceleration* (rad/s², default *no limit*): how aggressively a wheel's speed command may
 change. Every control tick each command moves at most *limit × tick time* towards what the policy or classical
 controller asks. The simulator, the Python and C++ Jetson runners (`max_wheel_accel_rads2` in
@@ -196,10 +210,15 @@ randomisation and pushes the classical controller uses up to ~280 rad/s², balan
 in 1 of 3 runs at 120 and cannot balance at 60 (20 s runs). The stepper bench has the same setting as *Max acceleration* in *Train this bench* (and
 `--max-accel` on the bench runner).
 
+<br clear="right">
+
 ### Inputs & Outputs tab
+<img src="docs/img/app/inputs_outputs.png" alt="Inputs and Outputs tab: one graph per policy input and output" width="330" align="right">
+
 *Telemetry & Training dock → Inputs & Outputs*: one graph for every value the policy gets (all 20 observation
 channels in physical units; inputs masked off in the Training tab are marked *not used*) and every value it
 gives (the three motor commands), over the last 10 s of the 3D view. It only redraws while it is open.
+<br clear="right">
 
 ### Settings: undo / redo and changed markers
 Values change only by typing or clicking the arrows: the **mouse wheel never changes a value** (it scrolls the
@@ -221,10 +240,23 @@ dismissed. Exports of a trained model are only enabled once a training run has p
 yet* otherwise); the viewport badge says what drives the robot (*Classical controller (built in, not trained)*
 by default).
 
+<table>
+<tr>
+<td width="60%"><img src="docs/img/app/training_banner.png" alt="Training banner"></td>
+<td width="40%"><img src="docs/img/app/training_progress.png" alt="Training progress plots with curriculum markers and the randomisation timeline"></td>
+</tr>
+<tr>
+<td><sub>The banner above the 3D view while a run trains; the Training tab's groups are outlined in its colour.</sub></td>
+<td><sub><i>Training Progress</i>: return, survival, tilt, difficulty (dashed lines: difficulty steps), and when each randomisation group switched on.</sub></td>
+</tr>
+</table>
+
 **Training queue** (*Training tab → + Add to queue* / *Queue…*, *Tools → Training queue*): line up runs with
 different settings or project files; they train one after another (e.g. overnight), each with the settings it
 was queued with and its own session folder (incl. its own `best_policy.onnx`). *Stop training* pauses the queue;
 the queue survives a restart of the app.
+
+<img src="docs/img/app/training_queue.png" alt="Training queue dialog" width="640">
 
 ### Execution modes (toolbar)
 | Mode | What happens |
@@ -387,6 +419,8 @@ contact actually uses.
 
 ### Robustness schedule (when each randomisation switches on)
 
+<img src="docs/img/app/robustness_schedule.png" alt="Robustness schedule in the Randomization tab" width="330" align="right">
+
 *Randomization tab → Robustness schedule.* Instead of every randomisation following the curriculum difficulty
 together, each group (IMU / encoders, actuators, ball, omniwheels, head, terrain, pushes) has a **Start** (the
 difficulty where it begins), a **Full** (where it reaches its strength) and a **Strength** (the share of its
@@ -522,6 +556,10 @@ reach bonus; − fall penalty. **Progressive shaping**: *Tilt progress* pays per
 penalty for every step the tilt stays (|Δ| < 0.02°) at the same value outside a dead zone (default 2°: a robot
 balancing under randomisation holds ~1–1.5° of lean, which must not be punished).
 
+<br clear="right">
+
+<img src="docs/img/app/lagrange_reward.png" alt="Reward function drop-down with the Lagrange settings" width="330" align="right">
+
 **Lagrange reward** (*Episode tab → Reward function → Lagrange*): `reward = weight_V·V_n − weight_T·T_n −
 weight_drift·drift` every control step, instead of the standard terms.
 * `V_n`: potential energy of the head's centre of mass above the ball centre (joules), normalised: 1 = upright,
@@ -535,6 +573,8 @@ weight_drift·drift` every control step, instead of the standard terms.
   without a waypoint) also come from that odometry instead of the simulator's true position, as on the robot.
 * With a waypoint the standard target terms replace the drift term; the fall penalty always applies. The
   weights are adjustable live.
+
+<br clear="right">
 
 **Measured results** (simulator, 4-core CPU at ~1.4 k steps/s, full randomisation + random pushes,
 evaluated on fresh seeds; default settings):
@@ -553,6 +593,8 @@ use it for the first hardware tests and as the reference every RL policy has to 
 ---
 
 ## 7b. Training the stepper bench
+
+<img src="docs/img/app/bench_training.png" alt="Bench tab: Train this bench with max speed, max acceleration and weakest motor" width="330" align="right">
 
 Not only the robot can be trained: select **Stepper Bench** in the model switcher, open the *Bench* tab and
 press **Train (PPO)** in *Train this bench*. The same training worker, plots, curriculum, best-model selection and
@@ -577,6 +619,8 @@ grid view are used; results go to `workspace/stepper_bench_rl/` and never overwr
   `sudo ./bench_policy_runner --mode test-limits` measures what yours follows and prints caps to use at once
   (`--max-speed`, `--max-accel`) and the values for *Max speed* / *Max acceleration* in *Train this bench* to
   retrain with. See [`deployment_jetson/bench_jetson/README.md`](deployment_jetson/bench_jetson/README.md) §4.
+<br clear="right">
+
 * **On the Jetson Nano** (no Arduino): **Export for the Jetson (C)…** writes the network as plain C
   (`bench_policy.c/.h`, checked against Python to 1e-6) plus `bench_policy_runner.c`, one program that drives
   the TMC2208 through JETGPIO (STEP 38 / DIR 40 / EN 7, microsteps set on MS1/MS2 36/37 to the trained value,
@@ -884,6 +928,85 @@ prints a virtual port to connect to. On the robot, `jetson_control_loop.py --tes
 
 ---
 
+### Bench runner command line (`bench_policy_runner` on the Jetson)
+
+`bench_policy_runner` is the program from *Bench tab → Export for the Jetson (C)…*
+([`deployment_jetson/bench_jetson/`](deployment_jetson/bench_jetson/README.md)). It runs the trained network (or
+the hand-written ramp controller) on the real motor at the network's control rate (100 Hz): AS5600 angle →
+position and speed → network → speed command → step pulses (own real-time thread) → TMC2208. Build it with
+`make`; run it with `sudo` (JETGPIO needs it). `--help` prints the options and which network is built in.
+
+```bash
+sudo ./bench_policy_runner [options]
+```
+
+**Modes**
+
+| `--mode` | What it does | Motor |
+|---|---|---|
+| `run` *(default)* | The network (or `--controller ramp`) drives the shaft to targets (position task) or follows speeds (speed task) for `--seconds`, printing goal and shaft once a second and the RMS error at the end. | on |
+| `test-encoder` | Prints angle, turns, speed and magnet status 10× a second for `--seconds`: turn the shaft by hand and check they follow. | **off** |
+| `test-motor` | Turns +5, −5, +15, −15 rad/s for 1 s each and prints the ratio of encoder turns to commanded turns: about **1.00** each. ~2 or ~0.5 = microsteps differ (MS1/MS2 wiring). | on |
+| `test-limits` | Ramps to 10…60 rad/s with 250…4000 rad/s² in both directions, compares the step pulses sent with the turns the encoder saw, and prints the fastest speed / acceleration that work, safe values (80 % / 60 %), the `--max-speed` / `--max-accel` to use now and the *Max speed* / *Max acceleration* to retrain with. About a minute. | on |
+
+Every mode except `test-encoder` first turns the motor at 3 rad/s for 0.4 s to learn which way the encoder counts.
+
+**Options**
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--mode M` | `run` | `run`, `test-encoder`, `test-motor` or `test-limits` (above). |
+| `--controller C` | `policy` | `policy` = the trained network; `ramp` = the hand-written controller (300 rad/s², ≤ 40 rad/s), to compare with. |
+| `--seconds S` | `30` | Run time of `run` and `test-encoder`. |
+| `--targets a,b,…` | random | Fixed goals, used in turn and repeated: **turns** (position task, from where the shaft was at the start) or **rad/s** (speed task). Without it: random like in training (±3 turns; speed task ±55 rad/s, 20 % zero). |
+| `--hold S` | random | Seconds per goal. Without it: random between the training values (1.5–3 s). |
+| `--seed N` | `1` | Seed of the random goals (same seed = same sequence). |
+| `--log FILE` | none | CSV log, one row per tick: `t_s, cmd_rads, step_hz, enc_raw, magnet, goal, enc_pos_rad, enc_vel_rads`. Import it in the app: *Stepper Bench → Import real log*. |
+| `--max-speed R` | no cap | Caps the command at ±R rad/s. |
+| `--max-accel A` | no cap | Caps how fast the command may change, A rad/s². The network sees the capped command as its previous command. Use the values `test-limits` prints; better: retrain with them. |
+| `--encoder E` | `i2c` | `i2c` = AS5600 registers on `--i2c-bus`; `analog` = the AS5600 OUT pin through an SPI ADC (the Jetson has no analog inputs; uses no I²C bus). |
+| `--i2c-bus N` | `1` | I²C bus of the AS5600 (`1` = header pins 3 SDA / 5 SCL). |
+| `--spi-dev DEV` | `/dev/spidev0.0` | SPI device of the ADC (`analog`). Enable SPI1 with `jetson-io` (pins 19/21/23/24). |
+| `--adc CHIP` | `mcp3208` | `mcp3208` (12 bit) or `mcp3008` (10 bit). |
+| `--adc-ch N` | `0` | ADC channel the AS5600 OUT pin is wired to. |
+| `--step P` `--dir P` `--en P` | `38` `40` `7` | TMC2208 STEP / DIR / EN pins (board numbering, = `TMC2208_Driver.h`). EN is active low. |
+| `--ms1 P` `--ms2 P` | `36` `37` | TMC2208 microstep pins; set automatically to the microsteps the network was trained with (2/4/8/16). |
+| `--as5600-dir P` | `35` | Pin holding the AS5600 DIR input low (fixed counting direction); `-1` = not connected. |
+| `--help` | | Options, plus the task and microsteps of the built-in network. |
+
+**Safety stops** (the motor stops and the driver is switched off, EN high): Ctrl-C; a stall (the command is above
+3 rad/s but the shaft turns at less than a quarter of it in that direction for 0.3 s); a run-away (position task,
+more than 10 turns from the goal); the encoder not answering more than 5 times in a row.
+
+**Exit code**: `0` = finished (or Ctrl-C), `1` = stopped by a safety check, or a start-up problem (no encoder,
+motor not turning, JETGPIO not available).
+
+**Examples**
+
+```bash
+sudo ./bench_policy_runner --mode test-encoder --seconds 10
+```
+
+```bash
+sudo ./bench_policy_runner --mode test-limits
+```
+
+```bash
+sudo ./bench_policy_runner --targets 1,-1,0.5 --hold 3 --seconds 60 --log run.csv
+```
+
+```bash
+sudo ./bench_policy_runner --controller ramp --log ramp.csv
+```
+
+```bash
+sudo ./bench_policy_runner --max-speed 30 --max-accel 800
+```
+
+```bash
+sudo ./bench_policy_runner --encoder analog --adc mcp3208 --adc-ch 0
+```
+
 ## 9c. Controlling the robot from the app
 
 The Jetson package contains **`jetson_agent.py`** (standard library only, Python 3.6+). On the Jetson:
@@ -965,6 +1088,8 @@ driven with exactly the wheel commands the robot got; the plots overlay the real
 better (a hint which value to re-measure, not a full identification). *Make a test log from the simulator*
 writes a log in the same format to try it without a robot. Moments where the robot was about to fall are
 naturally hard to predict.
+
+<img src="docs/img/app/log_replay.png" alt="Robot log versus simulator: real tilt in grey, simulator predictions in orange" width="720">
 
 ## 11. Plugins (add-ons)
 

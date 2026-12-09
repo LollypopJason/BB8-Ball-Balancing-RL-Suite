@@ -59,9 +59,9 @@ sudo ./bench_policy_runner
 2. **test-motor** - turns ±5 and ±15 rad/s for 1 s each; every ratio must be about **1.00**.
 3. **run** - the trained network for 30 s with random targets, like in training.
 
-Useful options: `--targets 1,-1,0.5 --hold 3` (fixed targets in turns), `--seconds 60`,
-`--controller ramp` (the hand-written controller, to compare), `--log run.csv` (load it in the app:
-*Stepper Bench → Import real log*). `--help` lists everything.
+4. **test-limits** - how fast and how hard your motor can accelerate without losing steps (see section 4).
+
+All options, defaults, safety stops and exit codes: section 5 below (`--help` prints them too).
 
 The motor stops by itself on Ctrl-C, when it stalls, when the AS5600 stops answering and when the shaft gets more
 than 10 turns away from its target. On exit the driver is switched off (EN high).
@@ -92,3 +92,81 @@ can still work and a later one fail: the next move usually reverses direction, s
 
 Also check the obvious: 12–24 V supply that does not sag, TMC2208 Vref set for the motor current, and the
 `--log run.csv` of the failing run (*Stepper Bench → Import real log* shows command vs. shaft).
+
+## 5. Command line reference
+
+`bench_policy_runner` (this folder, from *Bench tab → Export for the Jetson (C)…*) runs the trained network (or
+the hand-written ramp controller) on the real motor at the network's control rate (100 Hz): AS5600 angle →
+position and speed → network → speed command → step pulses (own real-time thread) → TMC2208. Build it with
+`make`; run it with `sudo` (JETGPIO needs it). `--help` prints the options and which network is built in.
+
+```bash
+sudo ./bench_policy_runner [options]
+```
+
+**Modes**
+
+| `--mode` | What it does | Motor |
+|---|---|---|
+| `run` *(default)* | The network (or `--controller ramp`) drives the shaft to targets (position task) or follows speeds (speed task) for `--seconds`, printing goal and shaft once a second and the RMS error at the end. | on |
+| `test-encoder` | Prints angle, turns, speed and magnet status 10× a second for `--seconds`: turn the shaft by hand and check they follow. | **off** |
+| `test-motor` | Turns +5, −5, +15, −15 rad/s for 1 s each and prints the ratio of encoder turns to commanded turns: about **1.00** each. ~2 or ~0.5 = microsteps differ (MS1/MS2 wiring). | on |
+| `test-limits` | Ramps to 10…60 rad/s with 250…4000 rad/s² in both directions, compares the step pulses sent with the turns the encoder saw, and prints the fastest speed / acceleration that work, safe values (80 % / 60 %), the `--max-speed` / `--max-accel` to use now and the *Max speed* / *Max acceleration* to retrain with. About a minute. | on |
+
+Every mode except `test-encoder` first turns the motor at 3 rad/s for 0.4 s to learn which way the encoder counts.
+
+**Options**
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--mode M` | `run` | `run`, `test-encoder`, `test-motor` or `test-limits` (above). |
+| `--controller C` | `policy` | `policy` = the trained network; `ramp` = the hand-written controller (300 rad/s², ≤ 40 rad/s), to compare with. |
+| `--seconds S` | `30` | Run time of `run` and `test-encoder`. |
+| `--targets a,b,…` | random | Fixed goals, used in turn and repeated: **turns** (position task, from where the shaft was at the start) or **rad/s** (speed task). Without it: random like in training (±3 turns; speed task ±55 rad/s, 20 % zero). |
+| `--hold S` | random | Seconds per goal. Without it: random between the training values (1.5–3 s). |
+| `--seed N` | `1` | Seed of the random goals (same seed = same sequence). |
+| `--log FILE` | none | CSV log, one row per tick: `t_s, cmd_rads, step_hz, enc_raw, magnet, goal, enc_pos_rad, enc_vel_rads`. Import it in the app: *Stepper Bench → Import real log*. |
+| `--max-speed R` | no cap | Caps the command at ±R rad/s. |
+| `--max-accel A` | no cap | Caps how fast the command may change, A rad/s². The network sees the capped command as its previous command. Use the values `test-limits` prints; better: retrain with them. |
+| `--encoder E` | `i2c` | `i2c` = AS5600 registers on `--i2c-bus`; `analog` = the AS5600 OUT pin through an SPI ADC (the Jetson has no analog inputs; uses no I²C bus). |
+| `--i2c-bus N` | `1` | I²C bus of the AS5600 (`1` = header pins 3 SDA / 5 SCL). |
+| `--spi-dev DEV` | `/dev/spidev0.0` | SPI device of the ADC (`analog`). Enable SPI1 with `jetson-io` (pins 19/21/23/24). |
+| `--adc CHIP` | `mcp3208` | `mcp3208` (12 bit) or `mcp3008` (10 bit). |
+| `--adc-ch N` | `0` | ADC channel the AS5600 OUT pin is wired to. |
+| `--step P` `--dir P` `--en P` | `38` `40` `7` | TMC2208 STEP / DIR / EN pins (board numbering, = `TMC2208_Driver.h`). EN is active low. |
+| `--ms1 P` `--ms2 P` | `36` `37` | TMC2208 microstep pins; set automatically to the microsteps the network was trained with (2/4/8/16). |
+| `--as5600-dir P` | `35` | Pin holding the AS5600 DIR input low (fixed counting direction); `-1` = not connected. |
+| `--help` | | Options, plus the task and microsteps of the built-in network. |
+
+**Safety stops** (the motor stops and the driver is switched off, EN high): Ctrl-C; a stall (the command is above
+3 rad/s but the shaft turns at less than a quarter of it in that direction for 0.3 s); a run-away (position task,
+more than 10 turns from the goal); the encoder not answering more than 5 times in a row.
+
+**Exit code**: `0` = finished (or Ctrl-C), `1` = stopped by a safety check, or a start-up problem (no encoder,
+motor not turning, JETGPIO not available).
+
+**Examples**
+
+```bash
+sudo ./bench_policy_runner --mode test-encoder --seconds 10
+```
+
+```bash
+sudo ./bench_policy_runner --mode test-limits
+```
+
+```bash
+sudo ./bench_policy_runner --targets 1,-1,0.5 --hold 3 --seconds 60 --log run.csv
+```
+
+```bash
+sudo ./bench_policy_runner --controller ramp --log ramp.csv
+```
+
+```bash
+sudo ./bench_policy_runner --max-speed 30 --max-accel 800
+```
+
+```bash
+sudo ./bench_policy_runner --encoder analog --adc mcp3208 --adc-ch 0
+```

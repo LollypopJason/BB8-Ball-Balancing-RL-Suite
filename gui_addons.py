@@ -45,7 +45,7 @@ TOOLTIPS: Dict[str, str] = {
     "RewardWeights.stagnation": "Small penalty per control step the robot hangs at the same tilt outside the dead "
                                 "zone (pushes it to actively return to upright). 0 = off.",
     "RewardWeights.stagnation_deadzone_deg": "Tilt below this counts as upright: no stagnation penalty. With "
-                                             "randomised head mass / CoM a correct robot leans 1-1.5 deg.",
+                                             "randomised head CoM a correct robot leans 1-1.5 deg.",
     # robot geometry
     "RobotGeometryConfig.wheel_diameter_m": "Outer diameter of the omniwheels (58 mm stock). Changes the transmission ratio R/r.",
     "RobotGeometryConfig.wheel_width_m": "Axial width of the omniwheel (two roller rows).",

@@ -656,14 +656,17 @@ in the model switcher, settings in the **Head test** tab, results in `workspace/
   and integrates with the IMU yaw. In the simulator this odometry stays within 2 cm of the truth while the head
   drives. **Its blind spot:** when the wheels *slip* (the board too steep for their grip), the head slides while
   the encoders read zero - it does not know it moved. The 3D view shows both distances.
-* **Board motion** as in the plan: ±30° roll and pitch, a 2 × 2 m board, per axis a tilt speed ~ N(0, σ = 15)
+* **Board motion** as in the plan, except the tilt: **±20°** roll and pitch by default (the plan says ±30°, see the
+  limits below; adjustable), a 2 × 2 m board, per axis a tilt speed ~ N(0, σ = 15)
   clipped to ±25, a new one every second and whenever an axis reaches its limit (then pointing back). The plan
   says rad/s; 15–25 rad/s would swing the board from −30° to +30° in about 0.04 s, so these are **°/s**
   (adjustable). The curriculum starts with 30 % of the tilt and speed.
 * **Physical limits of this head** (shown live in the tab): the wheels push only tangentially, so holding against
   a slope needs tan α ≤ μ/2 - about **24°** with grip μ = 0.9; the centre of mass (≈ 12 cm above the wheel
-  contacts with the default values) leaves the support triangle at about **28°**. ±30° on both axes is a slope of
-  up to 39°: no controller can keep the head in place there; the curriculum stops where it fails. In the simulator
+  contacts with the default values) leaves the support triangle at about **28°**. The plan's ±30° on both axes is
+  a slope of up to 39°: no controller can keep the head in place there, hence the default of ±20° (a slope of up
+  to 27° when both axes are at their limit at once - still past the grip limit in that corner, which the tab
+  flags; the curriculum stops where it fails). In the simulator
   held wheels keep the head within 1 cm on 15° (2 s), it starts sliding around 20–24°.
 * **Wheel model**: the steppers follow their command (with *Max wheel acceleration*); each wheel's traction is
   solved so it does not slip, capped at grip × its normal force; the rollers slide freely sideways.

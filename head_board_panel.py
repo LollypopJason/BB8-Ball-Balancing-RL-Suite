@@ -141,8 +141,9 @@ class HeadBoardPanel(QtWidgets.QWidget):
             f"This head on a slope (worst direction): the wheels can hold it up to <b>{grip:.0f}°</b> (grip μ = "
             f"{self.mw.cfg.head_board.wheel_grip:g}), it tips over at <b>{tip:.0f}°</b> (centre of mass "
             f"height vs. wheel spacing). Max tilt {mx:g}° on both axes is a slope of up to {combined:.0f}°"
-            + (" - <span style='color:#e5484d'>beyond that: no controller can keep it in place there; the "
-               "curriculum stops where it fails.</span>" if warn else "."))
+            + (f" - <span style='color:#e5484d'>past the {'grip' if grip <= tip else 'tip-over'} limit when both "
+               "axes are near their limit at once: the head slides or tips there, whatever the controller does "
+               "(the curriculum stops where it fails).</span>" if warn else "."))
 
     def controller(self):
         """The policy for the 3D view."""

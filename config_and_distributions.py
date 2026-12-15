@@ -578,7 +578,8 @@ class HeadBoardConfig:
     design plan (Olivier)."""
     task: str = "hold"                      # "hold" = stay at the start position (encoder odometry) | "climb" = uphill
     board_size_m: float = 2.0               # square board
-    max_tilt_deg: float = 30.0              # roll and pitch range +-
+    max_tilt_deg: float = 20.0              # roll and pitch range +- (the plan: 30; this head holds ~24 deg, tips
+                                            # at ~28 deg - see the Head test tab; 20 per axis is up to 27 combined)
     rate_sigma_degs: float = 15.0           # tilt rate ~ N(0, sigma), per axis   (the plan says rad/s: that would
     rate_clip_degs: float = 25.0            # clipped to +-this                    swing +-30 deg in 0.04 s -> deg/s)
     rate_change_s: float = 1.0              # new rates every this long, and whenever an axis reaches its limit

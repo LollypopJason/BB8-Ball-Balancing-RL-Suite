@@ -532,6 +532,36 @@ def main():
     assert len(win.io_panel.curves) == 23 and win.io_panel.curves[0].getData()[0] is not None, \
         (win.io_panel.isVisible(), len(win.io_panel.buf))
 
+    # reward functions over time: every function, from the 3D view's timeline (robot first)
+    import csv as _csv
+    win.model_combo.setCurrentIndex(1)
+    win._model_changed(1)
+    win.set_mode("single")
+    if not win.sim_running:
+        win.toggle_sim()
+    assert wait_until(app, lambda: len(win.recorder) > 20, 20)
+    win.toggle_sim()
+    patch_dialogs([os.path.join(TMP, "rewards_robot.csv")])
+    win.export_rewards_csv()
+    head = next(_csv.reader(open(os.path.join(TMP, "rewards_robot.csv"))))
+    assert {"reward_standard", "reward_lagrange", "return_standard"} <= set(head), head
+    # head only on a tilting board: own model, tab, controller; its reward CSV has both of its functions
+    i = win.model_combo.findText("Head only on tilting board")
+    win.model_combo.setCurrentIndex(i)
+    win._model_changed(i)
+    assert type(win.sim).__name__ == "HeadBoardEnv" and win.cfg_tabs.currentWidget() is win._head_tab
+    win.toggle_sim()
+    assert wait_until(app, lambda: len(win.recorder) > 30, 30)
+    win.toggle_sim()
+    assert "from start" in win.viewport.overlay
+    patch_dialogs([os.path.join(TMP, "rewards_head.csv")])
+    win.export_rewards_csv()
+    head = next(_csv.reader(open(os.path.join(TMP, "rewards_head.csv"))))
+    assert {"reward_hold", "reward_climb", "hold.close", "climb.climb"} <= set(head), head
+    win.model_combo.setCurrentIndex(1)
+    win._model_changed(1)
+    assert win.cfg.model_type == "bb8"
+
     # undo / redo of settings + changed-from-default markers
     spin = next(w for o, at, w in win._bound if at == "ball_inertia_factor")
     v0 = win.cfg.robot.ball_inertia_factor

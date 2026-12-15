@@ -40,7 +40,8 @@ from typing import Any, Dict, List, Optional, Sequence
 import numpy as np
 
 from config_and_distributions import (ACTION_CHANNELS, ALL_OBS_CHANNELS, ALL_OBS_SCALES, OBS_GROUPS, AppConfig,
-                                      active_action_indices, active_obs_indices, ensure_workspace, is_bench_task,
+                                      active_action_indices, active_obs_indices, ensure_workspace, is_bench_task, is_custom_task,
+                                      is_head_board_task,
                                       timestamp)
 
 # ============================================================================
@@ -107,6 +108,10 @@ def _io_spec(cfg: AppConfig):
         from bench_rl_env import ACTION_NAMES, obs_spec
         names, scale = obs_spec(cfg)
         return names, scale, list(ACTION_NAMES)
+    if is_head_board_task(cfg):                  # head on a tilting board (head_board_env.py)
+        from head_board_env import ACTION_NAMES as HB_ACTIONS, obs_spec as hb_obs_spec
+        names, scale = hb_obs_spec(cfg)
+        return names, scale, list(HB_ACTIONS)
     idx = active_obs_indices(cfg.network.obs_mask)
     names = [ALL_OBS_CHANNELS[i] for i in idx]
     scale = [float(ALL_OBS_SCALES[i]) for i in idx]
@@ -148,8 +153,24 @@ class _History:
         return np.concatenate(list(self.buf))
 
 
+def reward_function_names(cfg: AppConfig) -> List[str]:
+    """Every reward function of a task: each episode's return under all of them goes to training_progress.csv
+    (one column each), not only the one being trained with."""
+    if is_head_board_task(cfg):
+        return ["hold", "climb"]
+    if is_bench_task(cfg):
+        return []
+    return ["standard", "lagrange"]
+
+
 def _task_meta(cfg: AppConfig) -> dict:
     """How to use a policy outside the app (stored in the .json / ONNX metadata)."""
+    if is_head_board_task(cfg):
+        return {"task": f"head_board_{cfg.head_board.task}", "control_hz": float(cfg.robot.control_hz),
+                "max_cmd_rads": float(cfg.head_board.max_wheel_speed_rads),
+                "max_wheel_accel_rads2": float(getattr(cfg.robot, "max_wheel_accel_rads2", 0.0) or 0.0),
+                "usage": "wheel_cmd_rads = action * max_cmd_rads; inputs: IMU gyro, accel, roll/pitch/yaw"
+                         + ("" if cfg.head_board.task == "climb" else ", position - start from encoder odometry")}
     if not is_bench_task(cfg):
         k = max(1, int(getattr(cfg.network, "obs_history", 1) or 1))
         return {
@@ -166,6 +187,8 @@ def _task_meta(cfg: AppConfig) -> dict:
 
 
 def _action_scale(cfg: AppConfig) -> float:
+    if is_head_board_task(cfg):
+        return cfg.head_board.max_wheel_speed_rads
     if is_bench_task(cfg):
         return cfg.bench_rl.max_cmd_rads
     return cfg.robot.stepper_holding_torque_nm if cfg.network.action_mode == "torque" else cfg.robot.stepper_max_speed_rads
@@ -323,9 +346,10 @@ class PolicyRunner:
             raise ValueError("No policy snapshot available")
         self.snap = snap
         frame = frame_names(snap)
-        if all(n in ALL_OBS_CHANNELS for n in frame):
+        task = str((snap.meta or {}).get("task", ""))
+        if not task.startswith(("stepper_bench", "head_board")) and all(n in ALL_OBS_CHANNELS for n in frame):
             self.idx = np.array([ALL_OBS_CHANNELS.index(n) for n in frame], dtype=np.int64)
-        else:                                    # task with its own observation layout (stepper bench)
+        else:                                    # task with its own observation layout (bench, head on board)
             self.idx = np.arange(len(frame), dtype=np.int64)
         self.hist = _History(obs_history(snap))
         self.source = onnx_path or snap.meta.get("source", "snapshot")
@@ -822,6 +846,9 @@ def evaluate_policy(policy_fn, cfg: AppConfig, episodes: int = 5, seed: int = 12
     if is_bench_task(cfg):
         import bench_rl_env
         return bench_rl_env.evaluate(policy_fn, cfg, episodes=episodes, seed=seed, difficulty=difficulty)
+    if is_head_board_task(cfg):
+        import head_board_env
+        return head_board_env.evaluate(policy_fn, cfg, episodes=episodes, seed=seed, difficulty=difficulty)
     from bb8_gym_env import BB8BalanceEnv
     c = cfg.copy()
     if max_seconds:
@@ -859,7 +886,7 @@ class SB3PolicyFn:
 
     def __init__(self, model, cfg: AppConfig):
         self.model = model
-        if is_bench_task(cfg):
+        if is_custom_task(cfg):
             names, scale, _ = _io_spec(cfg)
             self.idx = np.arange(len(names))
             self.scale = np.asarray(scale, np.float32)
@@ -989,6 +1016,8 @@ def _training_loop(cfg: AppConfig, msg_q, cmd_q, pause_ev, stop_ev, resume_path,
 
     if is_bench_task(cfg):
         from bench_rl_env import make_bench_env as make_env
+    elif is_head_board_task(cfg):
+        from head_board_env import make_head_board_env as make_env
     else:
         from bb8_gym_env import make_env
 
@@ -1011,7 +1040,10 @@ def _training_loop(cfg: AppConfig, msg_q, cmd_q, pause_ev, stop_ev, resume_path,
     hidden = list(cfg.network.hidden_layers)
     resumed = bool(resume_path and os.path.isfile(resume_path))
     warm = tc.warm_start == "bc_classical" and not resumed \
-        and not is_bench_task(cfg)               # the bench task is learned from scratch (no teacher needed)
+        and not is_custom_task(cfg)              # the bench / head tasks are learned from scratch (no teacher)
+    if is_head_board_task(cfg):
+        _send(msg_q, {"type": "log", "text": f"Head on tilting board, task '{cfg.head_board.task}': PPO from "
+                                             f"scratch, results in {ws}"})
     if is_bench_task(cfg):
         _send(msg_q, {"type": "log", "text": f"Stepper bench task '{cfg.bench_rl.task}': PPO from scratch, "
                                              f"results in {ws}"})
@@ -1060,7 +1092,8 @@ def _training_loop(cfg: AppConfig, msg_q, cmd_q, pause_ev, stop_ev, resume_path,
             self.progress_w = csv.writer(self.progress_f)
             if new:
                 self.progress_w.writerow(["timesteps", "wall_s", "episode_return", "survival_s", "mean_tilt_deg",
-                                          "max_tilt_deg", "final_target_dist", "fallen", "missed_steps", "difficulty"])
+                                          "max_tilt_deg", "final_target_dist", "fallen", "missed_steps", "difficulty"]
+                                         + [f"return_{k}" for k in reward_function_names(cfg)])
             self.t0 = time.time()
             self.fps_steps, self.fps_t = 0, time.time()
             self.difficulty = tc.curriculum_start if tc.curriculum else 1.0
@@ -1124,7 +1157,7 @@ def _training_loop(cfg: AppConfig, msg_q, cmd_q, pause_ev, stop_ev, resume_path,
             ev = evaluate_policy(policy_fn, nominal, episodes=n_eval, seed=777,
                                  difficulty=self.difficulty, max_seconds=tc.eval_seconds)
             score, extra = self._score(ev), {}
-            if getattr(tc, "select_on_worst", True) and cfg.uncertainty.percent > 0 and not is_bench_task(cfg):
+            if getattr(tc, "select_on_worst", True) and cfg.uncertainty.percent > 0 and not is_custom_task(cfg):
                 pert = cfg.copy()
                 pert.uncertainty.episode_fraction = 1.0           # every evaluation episode on a shifted robot
                 if hasattr(policy_fn, "reset"):
@@ -1140,7 +1173,7 @@ def _training_loop(cfg: AppConfig, msg_q, cmd_q, pause_ev, stop_ev, resume_path,
         def auto_uncertainty(self, ev) -> None:
             """Automatic uncertainty ramp: up while the robot copes, down when it does not."""
             u = cfg.uncertainty
-            if not getattr(u, "auto", False) or is_bench_task(cfg) or self.num_timesteps < self.unc["start_after"]:
+            if not getattr(u, "auto", False) or is_custom_task(cfg) or self.num_timesteps < self.unc["start_after"]:
                 return
             frac = ev["mean_survival_s"] / max(ev["max_episode_s"], 1e-6)
             pct = self.unc["percent"]
@@ -1202,7 +1235,8 @@ def _training_loop(cfg: AppConfig, msg_q, cmd_q, pause_ev, stop_ev, resume_path,
                 return                                       # difficulty follows the training steps instead
             if not tc.curriculum or self.difficulty >= 1.0 or self.eps_at_level < w:
                 return
-            ep_len = cfg.bench_rl.episode_s if is_bench_task(cfg) else cfg.episode.max_episode_s
+            ep_len = (cfg.bench_rl.episode_s if is_bench_task(cfg) else cfg.head_board.episode_s
+                      if is_head_board_task(cfg) else cfg.episode.max_episode_s)
             frac = float(np.mean(self.surv[-w:])) / max(ep_len, 1e-6)
             if frac >= tc.curriculum_threshold:
                 self.difficulty = min(1.0, self.difficulty + tc.curriculum_step)
@@ -1313,7 +1347,9 @@ def _training_loop(cfg: AppConfig, msg_q, cmd_q, pause_ev, stop_ev, resume_path,
                     row = [self.num_timesteps, round(now - self.t0, 2), st["return"], st["survival_s"],
                            st["mean_tilt_deg"], st["max_tilt_deg"], st["final_target_dist"], int(st["fallen"]),
                            st["missed_steps"]]
-                    self.progress_w.writerow(row + [round(self.difficulty, 3)])
+                    self.progress_w.writerow(row + [round(self.difficulty, 3)]
+                                             + [round(float(st.get(f"return_{k}", float("nan"))), 3)
+                                                for k in reward_function_names(cfg)])
                     _send(msg_q, {"type": "episode", "timesteps": self.num_timesteps, "difficulty": self.difficulty, **st})
                     self.curriculum_update(st["survival_s"])
             if self.unc["percent"] > 0 and not (self.unc_active or (False,))[0] and \

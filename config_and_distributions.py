@@ -572,6 +572,39 @@ class UncertaintyConfig:
 
 
 @dataclass
+class HeadBoardConfig:
+    """Physical test 'head only': the BB-8 head on its three omniwheels on a flat board that tilts in roll and
+    pitch (people tilt a table / board by hand). Model 'Head only on tilting board'. Requirements: Flat surface
+    design plan (Olivier)."""
+    task: str = "hold"                      # "hold" = stay at the start position (encoder odometry) | "climb" = uphill
+    board_size_m: float = 2.0               # square board
+    max_tilt_deg: float = 30.0              # roll and pitch range +-
+    rate_sigma_degs: float = 15.0           # tilt rate ~ N(0, sigma), per axis   (the plan says rad/s: that would
+    rate_clip_degs: float = 25.0            # clipped to +-this                    swing +-30 deg in 0.04 s -> deg/s)
+    rate_change_s: float = 1.0              # new rates every this long, and whenever an axis reaches its limit
+    episode_s: float = 20.0
+    wheel_grip: float = 0.9                 # omniwheel roller grip on the board (friction coefficient)
+    max_wheel_speed_rads: float = 12.0      # |action| = 1 -> this wheel speed (12 rad/s ~ 0.35 m/s at the rim; the
+                                            # plan's speeds are 0.05-0.15 m/s; the robot's 45 rad/s made PPO's
+                                            # exploration throw the head around the board)
+    # climb reward: + for climbing, - for going down; halved below slow_speed; exponential penalty above fast_speed
+    climb_weight: float = 20.0              # per m/s of height gained by driving (not by the board tilting)
+    slow_speed_ms: float = 0.05
+    fast_speed_ms: float = 0.15
+    fast_penalty: float = 0.05              # x (exp(growth * (v - fast) / 0.01) - 1), at most fall_penalty a step
+    fast_growth: float = 0.5                # per 0.01 m/s above fast_speed
+    # hold reward: closeness first; slight penalty for overshooting the start; exponential penalty with distance
+    hold_weight: float = 1.0                # x exp(-d / hold_scale)
+    hold_scale_m: float = 0.10
+    progress_weight: float = 20.0           # per metre the distance shrinks (potential difference: no farming)
+    overshoot_weight: float = 0.5           # per m/s moving away from the start while within overshoot_radius
+    overshoot_radius_m: float = 0.05
+    far_penalty: float = 0.2                # x (exp(d / far_scale) - 1)
+    far_scale_m: float = 0.25
+    fall_penalty: float = 50.0              # tipped over or off the board
+
+
+@dataclass
 class BenchRLConfig:
     """Reinforcement-learning task on the stepper bench (model 'Stepper Bench' -> Start training)."""
     task: str = "position"                  # "position": turn the shaft to target angles | "speed": track speeds
@@ -607,7 +640,7 @@ class PluginConfig:
 @dataclass
 class AppConfig:
     schema_version: int = CONFIG_SCHEMA_VERSION
-    model_type: str = "bb8"                 # "bb8" | "validation_rig" | "stepper_bench" | "custom"
+    model_type: str = "bb8"                 # "bb8" | "validation_rig" | "stepper_bench" | "head_board" | "custom"
     robot: RobotGeometryConfig = field(default_factory=RobotGeometryConfig)
     randomization: DomainRandomizationConfig = field(default_factory=DomainRandomizationConfig)
     terrain: TerrainConfig = field(default_factory=TerrainConfig)
@@ -621,6 +654,7 @@ class AppConfig:
     plugins: PluginConfig = field(default_factory=PluginConfig)
     bench: StepperBenchConfig = field(default_factory=StepperBenchConfig)
     bench_rl: BenchRLConfig = field(default_factory=BenchRLConfig)
+    head_board: HeadBoardConfig = field(default_factory=HeadBoardConfig)
     uncertainty: UncertaintyConfig = field(default_factory=UncertaintyConfig)
     robustness: RobustnessSchedule = field(default_factory=RobustnessSchedule)
     workspace_dir: str = "workspace"
@@ -972,10 +1006,24 @@ def is_bench_task(cfg: AppConfig) -> bool:
     return cfg.model_type == "stepper_bench"
 
 
+def is_head_board_task(cfg: AppConfig) -> bool:
+    """Training / policies for the head-only test on a tilting board."""
+    return cfg.model_type == "head_board"
+
+
+def is_custom_task(cfg: AppConfig) -> bool:
+    """A task with its own observation layout (not the BB-8 robot's OBS_GROUPS): bench or head on board."""
+    return is_bench_task(cfg) or is_head_board_task(cfg)
+
+
 def task_workspace(cfg: AppConfig) -> str:
-    """Where a task's policies, checkpoints and sessions live (bench results never overwrite the robot's)."""
+    """Where a task's policies, checkpoints and sessions live (task results never overwrite the robot's)."""
     ws = os.path.abspath(cfg.workspace_dir)
-    return os.path.join(ws, "stepper_bench_rl") if is_bench_task(cfg) else ws
+    if is_bench_task(cfg):
+        return os.path.join(ws, "stepper_bench_rl")
+    if is_head_board_task(cfg):
+        return os.path.join(ws, "head_board_rl")
+    return ws
 
 
 def ensure_workspace(cfg: AppConfig, task: bool = False) -> str:

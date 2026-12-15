@@ -25,6 +25,9 @@ Backends
 * ``--stream``                           machine-readable live telemetry ("TEL {json}") and prompts
                                          ("PROMPT text", answered with a line on stdin) for jetson_agent.py
 * ``--stop-motors``                      just command zero speed on every driver and exit (emergency stop)
+* ``--head-board``                       physical test "head only" on a tilting board: inputs IMU gyro, accel,
+                                         roll/pitch/yaw (+ position offset from the start by encoder odometry);
+                                         chosen automatically for networks trained on the head-on-board task
 * ``--test <name>``                      real-world verification tests: signs, imu-noise, encoder-turns,
                                          motor-step, ratio, spin, straight, fall-time (JSON results ->
                                          desktop app: Tools -> Real-world verification examples)
@@ -366,6 +369,11 @@ class OnnxPolicy:
         self.obs_names = json.loads(md["obs_names"])
         self.action_names = json.loads(md["action_names"])
         self.action_mode = md.get("action_mode", "velocity")
+        try:
+            self.meta = json.loads(md.get("meta", "{}")) or {}
+        except ValueError:
+            self.meta = {}
+        self.task = str(self.meta.get("task", ""))
         prov = [p for p in ("CUDAExecutionProvider", "CPUExecutionProvider") if p in ort.get_available_providers()]
         so = ort.SessionOptions()
         so.intra_op_num_threads = 1
@@ -674,6 +682,95 @@ def run_test(name, hw, cfg, args, here):
 # ============================================================================
 # Main loop
 # ============================================================================
+def head_board_odometry_matrix(cfg: dict) -> np.ndarray:
+    """Head standing on its wheels on a flat surface: wheel surface speeds = A @ (vx, vy, wz) (head frame).
+    Each omniwheel spins about its axis m and so drives tangentially at radius L = R_ball * sin(zenith) - a
+    three-wheel holonomic drive (same model as head_board_env.py in the desktop app)."""
+    th = math.radians(cfg["zenith_angle_deg"])
+    L = cfg["ball_radius_m"] * math.sin(th)
+    return np.array([[-math.sin(math.radians(a)), math.cos(math.radians(a)), L] for a in cfg["wheel_azimuths_deg"]])
+
+
+def run_head_board(policy, cfg: dict, args, here: str) -> None:
+    """Physical test 'head only': the head on its wheels on a board people tilt by hand. Inputs by name, as the
+    network lists them: imu_gx_rads.. (gyro), imu_ax_ms2.. (accel), imu_roll_rad.. (angles), pos_dx_m/pos_dy_m
+    (position - start, start frame, from the wheel encoders; blind to wheels that slip)."""
+    if args.sil:
+        raise SystemExit("--head-board has no software-in-the-loop mode: test the network in the desktop app "
+                         "(model 'Head only on tilting board')")
+    A_inv = np.linalg.inv(head_board_odometry_matrix(cfg))
+    rw = float(cfg["wheel_radius_m"])
+    # the wheel speed at |action| = 1 the network was trained with (head task: its own, lower scale)
+    max_w = float((getattr(policy, "meta", None) or {}).get("max_cmd_rads", cfg["max_wheel_speed_rads"]))
+    max_acc = float(cfg.get("max_wheel_accel_rads2", 0.0) or 0.0)
+    cutoff = math.radians(max(40.0, float(cfg.get("tilt_cutoff_deg", 35.0))))    # the board itself tilts ~30 deg
+    print(f"Head on tilting board. Policy inputs: {policy.obs_names}\nPolicy outputs: {policy.action_names}")
+    hw = RealHardware(cfg, args.dry_run)
+    hw.startup()
+    dt = 1.0 / cfg["control_hz"]
+    enc_est = EncoderEstimator(cfg["encoder_velocity_lpf_alpha"])
+    odo, yaw0, prev_cmd = np.zeros(2), None, np.zeros(3)
+    running = True
+
+    def _sig(*_):
+        nonlocal running
+        running = False
+    signal.signal(signal.SIGINT, _sig)
+    signal.signal(signal.SIGTERM, _sig)
+    log_p = cfg.get("log_csv", "jetson_run_log.csv")
+    log_f = open(log_p if os.path.isabs(log_p) else os.path.join(here, log_p), "w", newline="")
+    log = csv.writer(log_f)
+    log.writerow(["t", "loop_ms"] + list(policy.obs_names) + ["cmd1_rads", "cmd2_rads", "cmd3_rads"])
+    t0 = time.perf_counter()
+    next_t, k = t0, 0
+    try:
+        while running:
+            t_loop = time.perf_counter()
+            imu, angles = hw.read()
+            enc_v, _enc_p = enc_est.update(angles, dt)
+            rpy, gyro, acc = imu["rpy"], imu["gyro"], imu["acc"]
+            if yaw0 is None:
+                yaw0 = float(rpy[2])
+            else:
+                v = A_inv @ (np.asarray(enc_v, float) * rw)
+                a_ = float(rpy[2]) - yaw0
+                odo += dt * np.array([math.cos(a_) * v[0] - math.sin(a_) * v[1],
+                                      math.sin(a_) * v[0] + math.cos(a_) * v[1]])
+            val = {"imu_gx_rads": gyro[0], "imu_gy_rads": gyro[1], "imu_gz_rads": gyro[2],
+                   "imu_ax_ms2": acc[0], "imu_ay_ms2": acc[1], "imu_az_ms2": acc[2],
+                   "imu_roll_rad": rpy[0], "imu_pitch_rad": rpy[1], "imu_yaw_rad": rpy[2],
+                   "pos_dx_m": odo[0], "pos_dy_m": odo[1]}
+            x = np.array([val[n] for n in policy.obs_names], np.float32)
+            act = np.clip(np.asarray(policy(x), float)[:3], -1.0, 1.0)
+            if max_acc > 0:
+                act = prev_cmd + np.clip(act - prev_cmd, -max_acc * dt / max_w, max_acc * dt / max_w)
+            wheel_cmd = act * max_w
+            tilt = math.acos(max(-1.0, min(1.0, math.cos(rpy[0]) * math.cos(rpy[1]))))
+            if tilt > cutoff or not imu["ok"]:
+                hw.command(np.zeros(3))
+                print(f"SAFETY STOP: tilt {math.degrees(tilt):.1f} deg (tipped over?) / imu_ok={imu['ok']}")
+                break
+            hw.command(wheel_cmd)
+            prev_cmd = act
+            loop_ms = (time.perf_counter() - t_loop) * 1e3
+            stream_tel(t_loop - t0, rpy, gyro, enc_v, wheel_cmd, {"odo": [round(float(odo[0]), 4),
+                                                                         round(float(odo[1]), 4)]})
+            log.writerow([f"{t_loop - t0:.4f}", f"{loop_ms:.3f}"] + [f"{float(x_):.5g}" for x_ in x]
+                         + [f"{w_:.4f}" for w_ in wheel_cmd])
+            k += 1
+            if k % int(cfg["control_hz"]) == 0:
+                print(f"t={t_loop - t0:6.1f}s roll={math.degrees(rpy[0]):+5.1f} pitch={math.degrees(rpy[1]):+5.1f} "
+                      f"odo=({odo[0]:+.3f},{odo[1]:+.3f}) m loop={loop_ms:5.2f}ms")
+            if args.seconds and t_loop - t0 > args.seconds:
+                break
+            next_t += dt
+            time.sleep(max(0.0, next_t - time.perf_counter()))
+    finally:
+        hw.command(np.zeros(3))
+        hw.stop()
+        log_f.close()
+
+
 def main():
     here = os.path.dirname(os.path.abspath(__file__))
     ap = argparse.ArgumentParser(description="BB-8 Jetson Nano policy runner")
@@ -701,6 +798,8 @@ def main():
     ap.add_argument("--stream-hz", type=float, default=25.0, help="telemetry rate for --stream")
     ap.add_argument("--realtime", action="store_true", help="--sil: run at wall-clock speed instead of max speed")
     ap.add_argument("--stop-motors", action="store_true", help="command zero speed on all drivers and exit")
+    ap.add_argument("--head-board", action="store_true",
+                    help="head only on a tilting board (automatic for networks trained on that task)")
     args = ap.parse_args()
 
     cfg = json.load(open(args.config))
@@ -727,6 +826,9 @@ def main():
     else:
         p = args.policy or cfg["policy_onnx"]
         policy = OnnxPolicy(p if os.path.isabs(p) or os.path.exists(p) else os.path.join(here, p))
+    if args.head_board or str(getattr(policy, "task", "")).startswith("head_board"):
+        run_head_board(policy, cfg, args, here)
+        return
     # policies with memory list older readings as name@t-1, name@t-2 ...: build them from a history here
     frame = [n for n in policy.obs_names if "@t-" not in n]
     hist_k = max(1, len(policy.obs_names) // max(1, len(frame)))

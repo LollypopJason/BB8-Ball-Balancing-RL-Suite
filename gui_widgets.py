@@ -954,7 +954,7 @@ def scroll(widget: QtWidgets.QWidget) -> QtWidgets.QScrollArea:
 # ============================================================================
 # Main window
 # ============================================================================
-MODEL_INDEX = {"validation_rig": 0, "bb8": 1, "custom": 2, "stepper_bench": 3}
+MODEL_INDEX = {"validation_rig": 0, "bb8": 1, "custom": 2, "stepper_bench": 3, "head_board": 4}
 HELP_DEFAULT = ("<span>Point at or click a field to see what it does here. Search finds a setting in any tab.</span>")
 
 

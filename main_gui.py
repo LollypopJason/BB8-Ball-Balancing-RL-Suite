@@ -264,7 +264,9 @@ class MainWindow(ProjectMixin, TrainingMixin, ExportMixin, SettingsHistoryMixin,
         m.addSeparator()
         ex = m.addMenu("&Export")
         for text, fn in (("Best policy (.onnx)", self.export_best_onnx), ("C++ policy (.cpp/.h)", self.export_cpp),
-                         ("Telemetry (.csv)", self.export_csv), ("Experiment bundle (.zip)", self.export_bundle),
+                         ("Telemetry (.csv)", self.export_csv),
+                         ("Reward functions over time (.csv)", self.export_rewards_csv),
+                         ("Experiment bundle (.zip)", self.export_bundle),
                          ("Jetson deployment package (.zip)", self.export_jetson_package),
                          ("Bench RL kit: XML + env + PPO scripts (.zip)", self.export_bench_kit),
                          ("Bench policy for the Jetson (C + JETGPIO runner)", self.export_bench_jetson_c),
@@ -456,7 +458,7 @@ class MainWindow(ProjectMixin, TrainingMixin, ExportMixin, SettingsHistoryMixin,
         tb.addWidget(QtWidgets.QLabel(" Model: "))
         self.model_combo = QtWidgets.QComboBox()
         self.model_combo.addItems(["Validation Rig (1 motor)", "Parametric BB-8 Ballbot", "Custom Import…",
-                                   "Stepper Bench (motor + encoder)"])
+                                   "Stepper Bench (motor + encoder)", "Head only on tilting board"])
         self.model_combo.setCurrentIndex(MODEL_INDEX.get(self.cfg.model_type, 1))
         self.model_combo.activated.connect(self._model_changed)
         tb.addWidget(self.model_combo)
@@ -660,6 +662,10 @@ class MainWindow(ProjectMixin, TrainingMixin, ExportMixin, SettingsHistoryMixin,
         self.bench_panel = BenchPanel(self)
         self._bench_tab = self._resettable(self.bench_panel, ["bench"])
         self.cfg_tabs.addTab(self._bench_tab, "Bench")
+        from head_board_panel import HeadBoardPanel
+        self.head_panel = HeadBoardPanel(self)
+        self._head_tab = self._resettable(self.head_panel, ["head_board"])
+        self.cfg_tabs.addTab(self._head_tab, "Head test")
         self.cfg_tabs.addTab(self._tab_inspector(), "Inspector")
         for i, tip in enumerate(("Robot geometry, head and motors", "Domain randomisation of every physical value",
                                  "Terrain, slopes and external pushes", "Episode control, waypoint target and rewards",
@@ -1557,6 +1563,11 @@ class MainWindow(ProjectMixin, TrainingMixin, ExportMixin, SettingsHistoryMixin,
                 self.sim = ValidationRigSim(self.cfg)
             elif mt == "stepper_bench":
                 self.sim = StepperBenchSim(self.cfg)
+            elif mt == "head_board":
+                from head_board_env import HeadBoardEnv
+                self.sim = HeadBoardEnv(self.cfg, seed=int(time.time()) % 100000, training=False)
+                self._head_obs = self.sim._observe()
+                self._head_ctrl = self.head_panel.controller()
             elif mt == "custom" and self.cfg.custom.path:
                 xml = import_custom_model(self.cfg)
                 if self._is_bb8_xml(xml):
@@ -1601,6 +1612,8 @@ class MainWindow(ProjectMixin, TrainingMixin, ExportMixin, SettingsHistoryMixin,
     def _attach_viewport(self, keep_camera=False):
         if isinstance(self.sim, StepperBenchSim):
             bid = -1                                     # fixed close-up camera on the motor
+        elif self.cfg.model_type == "head_board":
+            bid = mujoco.mj_name2id(self.sim.model, mujoco.mjtObj.mjOBJ_BODY, "head")
         else:
             bid = mujoco.mj_name2id(self.sim.model, mujoco.mjtObj.mjOBJ_BODY,
                                     "test_ball" if isinstance(self.sim, ValidationRigSim) else "ball")
@@ -1737,6 +1750,8 @@ class MainWindow(ProjectMixin, TrainingMixin, ExportMixin, SettingsHistoryMixin,
                     "slip2": float(info["slip"][1]), "slip3": float(info["slip"][2]),
                     "push_n": float(np.linalg.norm(info["push_force"])),
                     "missed_steps": float(info["missed_steps"].sum())}
+            from reward_export import step_values
+            vals.update(step_values(r, info.get("reward_all", {}), info.get("reward_terms_all", {})))
             self.recorder.add(info["time"], s.data.qpos, s.data.mocap_pos, vals)
             self.overlays.record(info["ball_xy"])
             if term or trunc:
@@ -1765,10 +1780,47 @@ class MainWindow(ProjectMixin, TrainingMixin, ExportMixin, SettingsHistoryMixin,
                                          f"{' | LIVE HARDWARE' if self.bench_link else ''}")
             elif self.bench_link is not None:
                 self.viewport.overlay = "LIVE HARDWARE: shaft angle from the real AS5600 encoder"
+        elif self.cfg.model_type == "head_board" and hasattr(s, "pos_board"):
+            self._head_step(s)
         elif isinstance(s, GenericSim):
             a = self._policy_action(s.observe(), 3) if s.n_motor else np.zeros(3)
             s.step(a)
             self.recorder.add(s.data.time, s.data.qpos, s.data.mocap_pos, {"t_sim": s.data.time})
+
+    def _head_step(self, s):
+        """Head on a tilting board: one control step with the controller chosen in the Head test tab."""
+        from reward_export import step_values
+        try:
+            a = np.asarray(self._head_ctrl(self._head_obs), dtype=np.float64)
+        except Exception as e:                          # noqa: BLE001 - e.g. a network for the other task
+            self.log(f"Head controller error ({e}); the hand-written controller takes over")
+            import head_board_env as H
+            self._head_ctrl = H.baseline(self.cfg)
+            a = np.zeros(3)
+        o, r, term, trunc, info = s.step(a)
+        self._head_obs = info["obs_full"]
+        ob = info["obs_full"]
+        d = float(np.linalg.norm(np.array(info["pos_board"]) - s.start_board))
+        vals = {"tilt_deg": math.degrees(s.head_tilt_on_board()), "roll_deg": info["board_deg"][0],
+                "pitch_deg": info["board_deg"][1], "gx": ob[0], "gy": ob[1], "gz": ob[2],
+                "cmd1": info["wheel_cmd"][0], "cmd2": info["wheel_cmd"][1], "cmd3": info["wheel_cmd"][2],
+                "enc1": info["enc_vel"][0], "enc2": info["enc_vel"][1], "enc3": info["enc_vel"][2],
+                "target_dist": d, "speed_ms": info["speed"],
+                "odo_x": info["odometry"][0], "odo_y": info["odometry"][1]}
+        vals.update(step_values(r, info["reward_all"], info["reward_terms_all"]))
+        self.recorder.add(info["time"], s.data.qpos, s.data.mocap_pos, vals)
+        self.viewport.overlay = (f"board roll {info['board_deg'][0]:+5.1f}°  pitch {info['board_deg'][1]:+5.1f}° | "
+                                 f"{d * 100:5.1f} cm from start (odometry "
+                                 f"{np.linalg.norm(info['odometry']) * 100:5.1f} cm) | {info['speed']:.2f} m/s")
+        if term or trunc:
+            st = info.get("episode_stats", {})
+            self.log(f"Head episode end: {'FELL / off the board' if st.get('fallen') else 'time'} after "
+                     f"{st.get('survival_s', 0):.1f} s, mean distance {st.get('mean_dist_m', 0) * 100:.1f} cm, "
+                     f"return hold {st.get('return_hold', 0):.0f} / climb {st.get('return_climb', 0):.0f}")
+            _o, info = s.reset()
+            self._head_obs = info["obs_full"]
+            if hasattr(self._head_ctrl, "reset"):
+                self._head_ctrl.reset()
 
     def _tick(self):
         now = time.perf_counter()
@@ -2127,12 +2179,14 @@ class MainWindow(ProjectMixin, TrainingMixin, ExportMixin, SettingsHistoryMixin,
                 return
             self.cfg.model_type = "custom"
         else:
-            self.cfg.model_type = {0: "validation_rig", 1: "bb8", 3: "stepper_bench"}[idx]
+            self.cfg.model_type = {0: "validation_rig", 1: "bb8", 3: "stepper_bench", 4: "head_board"}[idx]
         if self.cfg.model_type != "bb8" and self.cfg.viewer.mode == "grid":
             self.set_mode("single")
         self.rebuild_sim()
         if self.cfg.model_type == "stepper_bench":
             self.cfg_tabs.setCurrentWidget(self._bench_tab)
+        if self.cfg.model_type == "head_board":
+            self.cfg_tabs.setCurrentWidget(self._head_tab)
 
     def import_model(self) -> bool:
         path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Import robot model", "",

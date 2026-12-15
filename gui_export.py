@@ -276,6 +276,27 @@ class ExportMixin:
             shutil.copy2(src, os.path.splitext(dst)[0] + "_training_progress.csv")
         self.log(f"Telemetry exported -> {dst} (+ training curves)")
 
+    def export_rewards_csv(self):
+        """Every reward function over time (not only the one being trained with), from the 3D view's timeline;
+        plus the training run's per-episode returns of every reward function when a session exists."""
+        from reward_export import write_reward_csv
+        if not any("reward_" in k for f in list(self.recorder.frames)[-1:] for k in f["vals"]):
+            QtWidgets.QMessageBox.information(
+                self, "Reward functions", "Nothing recorded yet: run the 3D view (▶ Run sim) for a while with the "
+                                          "BB-8 or the head-on-board model, then export.")
+            return
+        dst, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Export reward functions",
+                                                       f"rewards_{self.cfg.model_type}_{timestamp()}.csv", "CSV (*.csv)")
+        if not dst:
+            return
+        n = write_reward_csv(self.recorder.frames, dst)
+        extra = ""
+        src = os.path.join(self.trainer.session_dir or "", "training_progress.csv")
+        if self.trainer.session_dir and os.path.isfile(src):
+            shutil.copy2(src, os.path.splitext(dst)[0] + "_per_episode.csv")
+            extra = " (+ the training run's returns per episode, one column per reward function)"
+        self.log(f"Reward functions exported -> {dst}: {n} steps{extra}")
+
     def export_bundle(self):
         snap = self._current_snapshot()
         if snap is None:

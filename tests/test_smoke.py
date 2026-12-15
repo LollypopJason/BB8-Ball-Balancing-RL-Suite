@@ -1105,6 +1105,96 @@ def test_wheel_acceleration_limit():
     assert hw_config_from_app(c)["max_wheel_accel_rads2"] == 300.0
 
 
+
+def test_head_on_tilting_board():
+    """Physical test 'head only': wheels hold the head on a moderate slope, odometry follows driven motion,
+    both reward functions every step, the climb penalty stays bounded, the Jetson runner uses the same model."""
+    import math
+    import head_board_env as H
+    c = default_config()
+    c.model_type = "head_board"
+    env = H.HeadBoardEnv(c, seed=1, training=False)
+    # wheels held on a 15 deg slope (board tilting there smoothly): the head stays put
+    env.reset(seed=0)
+    env.tilt_max, env.next_change = 1.0, 1e9
+    env.rate[:] = [math.radians(10), 0.0]
+    while env.ang[0] < math.radians(15):
+        for _ in range(env.n_sub):
+            env._substep(np.zeros(3))
+    env.rate[:] = 0.0
+    p0 = env.pos_board().copy()
+    for _ in range(200):
+        for _ in range(env.n_sub):
+            env._substep(np.zeros(3))
+    assert np.linalg.norm(env.pos_board() - p0) < 0.01 and env.head_tilt_on_board() < 0.05
+    # driving on a level board: encoder odometry follows the real motion (no slip there)
+    c2 = c.copy()
+    c2.head_board.max_tilt_deg = 0.0
+    env2 = H.HeadBoardEnv(c2, seed=2, training=False)
+    _o, info = env2.reset(seed=2)
+    a = H.kiwi_matrix(c2) @ np.array([0.10, 0.05, 0.0]) / c2.robot.wheel_radius_m / H.max_cmd(c2)
+    for _ in range(150):
+        _o, _r, term, _t, info = env2.step(a)
+    true = np.array(info["pos_board"]) - env2.start_board
+    assert np.linalg.norm(true) > 0.15 and np.linalg.norm(np.array(info["odometry"]) - true) < 0.02, (true, info)
+    assert set(info["reward_all"]) == {"hold", "climb"} and "close" in info["reward_terms_all"]["hold"]
+    assert "too_fast" not in info["reward_terms_all"]["climb"]                     # 0.11 m/s: below 0.15
+    env2.data.qvel[env2.head_d:env2.head_d + 2] = [0.7, 0.0]                      # sliding at 0.7 m/s
+    terms = env2._rewards()["climb"][1]
+    assert -c2.head_board.fall_penalty <= terms["too_fast"] < -1.0                 # exponential, but capped
+    # inputs follow the plan: IMU (speed, acceleration, angle) [+ position offset for 'hold']
+    assert H.obs_spec(c)[0][-2:] == ["pos_dx_m", "pos_dy_m"] and len(H.obs_spec(c)[0]) == 11
+    c3 = c.copy()
+    c3.head_board.task = "climb"
+    assert len(H.obs_spec(c3)[0]) == 9
+    # physical limits shown in the app; the Jetson runner uses the same wheel model
+    from head_board_panel import physical_limits
+    grip, tip = physical_limits(c)
+    assert 20 < grip < 28 and 24 < tip < 32
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "deployment_jetson"))
+    import jetson_control_loop as J
+    rc = c.robot
+    hw = {"zenith_angle_deg": rc.zenith_angle_deg, "ball_radius_m": rc.ball_radius_m,
+          "wheel_azimuths_deg": rc.wheel_azimuths_deg}
+    assert np.allclose(J.head_board_odometry_matrix(hw), H.kiwi_matrix(c))
+    # an exported network carries its task, so the runner switches to the head loop by itself
+    tmp = tempfile.mkdtemp()
+    c.workspace_dir = tmp
+    p = export_onnx(build_cold_start_snapshot(c), os.path.join(tmp, "head.onnx"))
+    pol = J.OnnxPolicy(p)
+    assert pol.task == "head_board_hold" and pol.obs_names[-1] == "pos_dy_m"
+    r = PolicyRunner(onnx_path=p)
+    assert list(r.idx) == list(range(11))                       # task layout, not the robot's channel order
+
+
+def test_reward_functions_csv():
+    """Every reward function every step (not only the one trained with): CSV columns + per-episode returns."""
+    import csv as _csv
+    from classical_controller import controller_from_config
+    from reward_export import step_values, write_reward_csv
+    from rl_onnx_cpp_engine import reward_function_names
+    c = default_config()
+    c.episode.reward.mode = "lagrange"
+    env = BB8BalanceEnv(c, seed=1, training=False)
+    _o, info = env.reset(seed=1)
+    ctrl, o, frames = controller_from_config(c), info["obs_full"], []
+    for k in range(120):
+        _o, r, _te, _tr, info = env.step(ctrl(o))
+        o = info["obs_full"]
+        assert abs(r - info["reward_all"]["lagrange"]) < 1e-12
+        frames.append({"t": info["time"], "vals": step_values(r, info["reward_all"], info["reward_terms_all"])})
+    path = os.path.join(tempfile.mkdtemp(), "r.csv")
+    assert write_reward_csv(frames, path) == 120
+    rows = list(_csv.DictReader(open(path)))
+    assert {"reward_standard", "reward_lagrange", "return_standard", "return_lagrange", "standard.upright",
+            "lagrange.lagrange_V"} <= set(rows[0])
+    assert abs(float(rows[-1]["return_lagrange"]) - env.returns_all["lagrange"]) < 1e-3 * max(1, abs(env.returns_all["lagrange"]))
+    st = env.episode_stats()
+    assert "return_standard" in st and "return_lagrange" in st
+    c.model_type = "head_board"
+    assert reward_function_names(c) == ["hold", "climb"]
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

@@ -207,10 +207,11 @@ class TrainingMixin:
         cfg = cfg or self.cfg
         resume, sess = (None, None) if queue_item is not None else (self.resume_path, self.loaded_session_dir)
         bench = is_bench_task(cfg)
-        if cfg.model_type not in ("bb8", "stepper_bench"):
+        if cfg.model_type not in ("bb8", "stepper_bench", "head_board"):
             QtWidgets.QMessageBox.information(
-                self, "Training", "Training works with the 'Parametric BB-8 Ballbot' (balancing) and the "
-                                  "'Stepper Bench' (motor control) models. Switch the model selector to one of them.")
+                self, "Training", "Training works with the 'Parametric BB-8 Ballbot' (balancing), the 'Stepper "
+                                  "Bench' (motor control) and the 'Head only on tilting board' models. Switch the "
+                                  "model selector to one of them.")
             return
         snap_path = os.path.join(task_workspace(cfg), "initial_policy.json")
         need_new = True
@@ -227,6 +228,9 @@ class TrainingMixin:
         self.train_plots.set_task(cfg.bench_rl.task if bench else "")
         if bench:
             self.log(f"Training the STEPPER BENCH ({cfg.bench_rl.task} task) - results in "
+                     f"{task_workspace(cfg)}")
+        if cfg.model_type == "head_board":
+            self.log(f"Training the HEAD ON A TILTING BOARD ('{cfg.head_board.task}' task) - results in "
                      f"{task_workspace(cfg)}")
         self.console.reset(fall_deg=cfg.episode.fall_tilt_deg)
         self.trainer.start(cfg, resume_path=resume, session_dir=sess)

@@ -377,6 +377,9 @@ class BB8BalanceEnv(gym.Env):
         self.fallen = False
         self.contact_lost_t = 0.0
         self.episode_return = 0.0
+        self.returns_all: Dict[str, float] = {k: 0.0 for k in self.REWARD_FUNCTIONS}   # every reward function
+        self.step_rewards: Dict[str, float] = {}
+        self.reward_all: Dict[str, Tuple[float, Dict[str, float]]] = {}
         self.tilt_hist: List[float] = []
         self.push_next_t = math.inf
         self.push_end_t = -1.0
@@ -607,11 +610,16 @@ class BB8BalanceEnv(gym.Env):
             self.fallen = True
             reward -= self.cfg.episode.reward.fall_penalty
             terminated = bool(self.cfg.episode.auto_reset_on_fall or self.training)
+        fp = self.cfg.episode.reward.fall_penalty
+        self.step_rewards = {k: v[0] - (fp if fell else 0.0) for k, v in self.reward_all.items()}
         if not np.all(np.isfinite(d.qpos)):
-            terminated, reward = True, -self.cfg.episode.reward.fall_penalty
+            terminated, reward = True, -fp
+            self.step_rewards = {k: -fp for k in self.step_rewards}
             mujoco.mj_resetData(m, d)
         truncated = self.step_count >= self.max_steps and not terminated
         self.episode_return += reward
+        for k, v in self.step_rewards.items():
+            self.returns_all[k] = self.returns_all.get(k, 0.0) + v
         info = self._info(obs_full, reward, terms)
         if terminated or truncated:
             info["episode_stats"] = self.episode_stats()
@@ -844,30 +852,50 @@ class BB8BalanceEnv(gym.Env):
         return {"V_J": V, "T_J": T, "V_n": float(np.clip(V_n, -1.0, 1.0)), "T_n": T / max(e_ref, 1e-9),
                 "e_ref_J": e_ref}
 
-    def _reward_lagrange(self, a: np.ndarray) -> Tuple[float, Dict[str, float]]:
+    def _target_terms(self) -> Dict[str, float]:
+        """Waypoint terms shared by both reward functions (no state change; see _reward)."""
+        w = self.cfg.episode.reward
+        dist = self._target_dist()
+        t = {"target_distance": -w.target_distance * min(dist, 3.0),
+             "target_progress": w.target_progress * ((self.prev_dist or dist) - dist)}
+        if dist < self.cfg.episode.target_reach_radius_m:
+            t["target_reached"] = w.target_reached_bonus * self.dt_ctrl * 10
+        return t
+
+    def _reward_lagrange(self, a: np.ndarray, plugin_terms: Dict[str, float]) -> Tuple[float, Dict[str, float]]:
         w = self.cfg.episode.reward
         e = self.energies()
         t = {"lagrange_V": w.lagrange_v * e["V_n"], "lagrange_T": -w.lagrange_t * e["T_n"]}
-        if self.plugins.rewards:
-            t.update(self.plugins.reward_terms(self))
+        t.update(plugin_terms)
         if self.target_enabled:
-            dist = self._target_dist()
-            t["target_distance"] = -w.target_distance * min(dist, 3.0)
-            t["target_progress"] = w.target_progress * ((self.prev_dist or dist) - dist)
-            if dist < self.cfg.episode.target_reach_radius_m:
-                t["target_reached"] = w.target_reached_bonus * self.dt_ctrl * 10
-                self.target_reached = True
-            self.prev_dist = dist
+            t.update(self._target_terms())
         else:
             t["drift_odometry"] = -w.lagrange_drift * min(float(np.linalg.norm(self.odo_pos)), 5.0)
         self.last_energies = e
         return float(sum(t.values())), t
 
+    REWARD_FUNCTIONS = ("standard", "lagrange")
+
     def _reward(self, obs: np.ndarray, a: np.ndarray, tilt: float) -> Tuple[float, Dict[str, float]]:
+        """Every reward function is computed every step (for comparing them / the reward CSV export); the one
+        selected in the config is the one training uses."""
+        plugin_terms = self.plugins.reward_terms(self) if self.plugins.rewards else {}
+        std = self._reward_standard(a, tilt, plugin_terms)
+        lag = self._reward_lagrange(a, plugin_terms)
+        # state that both read, updated once
+        self.prev_tilt_deg = math.degrees(tilt)
+        if self.target_enabled:
+            dist = self._target_dist()
+            if dist < self.cfg.episode.target_reach_radius_m:
+                self.target_reached = True
+            self.prev_dist = dist
+        self.reward_all = {"standard": std, "lagrange": lag}
+        mode = getattr(self.cfg.episode.reward, "mode", "standard")
+        return lag if mode == "lagrange" else std
+
+    def _reward_standard(self, a: np.ndarray, tilt: float,
+                         plugin_terms: Dict[str, float]) -> Tuple[float, Dict[str, float]]:
         w = self.cfg.episode.reward
-        if getattr(w, "mode", "standard") == "lagrange":
-            self.prev_tilt_deg = math.degrees(tilt)
-            return self._reward_lagrange(a)
         fall = math.radians(self.cfg.episode.fall_tilt_deg)
         gyro = self.data.sensordata[self.s_gyro:self.s_gyro + 3]
         t = {
@@ -886,21 +914,13 @@ class BB8BalanceEnv(gym.Env):
             t["tilt_progress"] = w.tilt_progress * (prev - tdeg)
         if w.stagnation and tdeg > w.stagnation_deadzone_deg and abs(tdeg - prev) < 0.02:
             t["stagnation"] = -w.stagnation
-        self.prev_tilt_deg = tdeg
-        if self.plugins.rewards:
-            t.update(self.plugins.reward_terms(self))
+        t.update(plugin_terms)
         pos = self.ball_pos()[:2]
         v = self.data.qvel[self.ball_dadr:self.ball_dadr + 2]
         # linear in speed: cruising slowly must not be "almost free" (|v| instead of v^2)
         t["ball_velocity"] = -w.ball_velocity * float(np.linalg.norm(v)) * (0.2 if self.target_enabled else 1.0)
         if self.target_enabled:
-            dist = self._target_dist()
-            t["target_distance"] = -w.target_distance * min(dist, 3.0)
-            t["target_progress"] = w.target_progress * ((self.prev_dist or dist) - dist)
-            if dist < self.cfg.episode.target_reach_radius_m:
-                t["target_reached"] = w.target_reached_bonus * self.dt_ctrl * 10
-                self.target_reached = True
-            self.prev_dist = dist
+            t.update(self._target_terms())
         else:
             spawn = np.array([self.cfg.episode.spawn_x_m, self.cfg.episode.spawn_y_m])
             t["drift"] = -w.drift * min(float(np.linalg.norm(pos - spawn)), 5.0)
@@ -913,6 +933,8 @@ class BB8BalanceEnv(gym.Env):
             "time": float(self.data.time), "tilt_deg": math.degrees(self.head_tilt()),
             "ball_xy": self.ball_pos()[:2].copy(), "target_xy": self.target.copy(),
             "target_dist": self._target_dist(), "reward": reward, "reward_terms": terms or {},
+            "reward_all": dict(getattr(self, "step_rewards", {})),
+            "reward_terms_all": {k: dict(v[1]) for k, v in getattr(self, "reward_all", {}).items()},
             "obs_full": obs_full, "motor_cmd": self.motor_cmd.copy(), "motor_torque": self.motor_torque.copy(),
             "enc_vel": self.enc_vel.copy(), "slip": self.slip.copy(), "missed_steps": self.missed_steps.copy(),
             "push_force": self.push_force.copy(), "fallen": self.fallen,
@@ -921,6 +943,7 @@ class BB8BalanceEnv(gym.Env):
     def episode_stats(self) -> Dict[str, float]:
         tilt = np.degrees(np.array(self.tilt_hist)) if self.tilt_hist else np.zeros(1)
         return {"return": float(self.episode_return), "survival_s": float(self.step_count * self.dt_ctrl),
+                **{f"return_{k}": float(v) for k, v in getattr(self, "returns_all", {}).items()},
                 "mean_tilt_deg": float(tilt.mean()), "max_tilt_deg": float(tilt.max()),
                 "final_target_dist": self._target_dist(), "fallen": bool(self.fallen),
                 "missed_steps": float(self.missed_steps.sum())}

@@ -31,6 +31,7 @@ Screenshots are taken from the app itself (Linux, software OpenGL, dark theme); 
 6. [Observation / action interface (sim ⇄ hardware contract)](#6-observation--action-interface)
 7. [Training: classical teacher → behaviour cloning → PPO + curriculum](#7-training)
    - [7b. Training the stepper bench (and your own PPO)](#7b-training-the-stepper-bench)
+   - [7c. Head only on a tilting board (physical test)](#7c-head-only-on-a-tilting-board-physical-test)
 8. [Export suite](#8-export-suite)
 9. [Jetson Nano deployment guide](#9-jetson-nano-deployment-guide)
    - [9b. Stepper bench: one motor + encoder](#9b-stepper-bench-one-motor--encoder)
@@ -45,7 +46,8 @@ Screenshots are taken from the app itself (Linux, software OpenGL, dark theme); 
 Review of the Gemini branch and the improvement plan: [`docs/gemini_review.md`](docs/gemini_review.md).
 Visual review of the app (fixes, improvements, start window, training banner): [`docs/ui_visual_overview.md`](docs/ui_visual_overview.md).
 
-What is new in this version (details in the sections linked): **project files** (`.bb8proj`, the setup is saved
+What is new in this version (details in the sections linked): **head only on a tilting board** (§7c) ·
+**reward functions over time** as CSV, one column per function (§8) · **project files** (`.bb8proj`, the setup is saved
 per file, not per PC) · **undo / redo** of settings and **changed-from-default markers** · a **training queue** ·
 a **training console** view (live data of every training agent without 3D rendering) · **robustness schedule**
 (each randomisation switches on at its own time) with a timeline of when it happened · **progress reward** and a
@@ -118,6 +120,8 @@ term** · **sensitivity report** · **robot log vs. simulator** comparison · CI
 | `training_queue.py` | Training queue (stored in `workspace/training_queue.json`) and its dialog |
 | `training_console.py` | *Training console* view: one card per training agent, live tilt chart, event feed |
 | `sensitivity.py` | Sensitivity report: one value at a time ±x %, which measurements matter |
+| `head_board_env.py`, `head_board_panel.py` | Physical test "head only": the head on its omniwheels on a tilting board (simulation, both tasks and reward functions, encoder odometry, baselines, evaluation) and its *Head test* tab |
+| `reward_export.py` | Reward functions over time as CSV (every function, its running sum and its terms) |
 | `replay.py` | Robot run log vs. simulator: replay the logged wheel commands, measure the prediction error, find the value that explains the gap |
 | `wizard_logic.py`, `wizard_widgets.py` | The pure-Python part of the setup wizard (criteria, sessions) and its small widgets, split out of `setup_wizard.py` |
 | `deployment_jetson/` | Arduino firmware, Jetson Python & C++ runners, CMake, hardware config |
@@ -633,6 +637,55 @@ grid view are used; results go to `workspace/stepper_bench_rl/` and never overwr
   The same files are in [`diy_ppo/`](diy_ppo/README.md). The plain XML has no step loss (MuJoCo motors cannot stall);
   the step-loss physics is in `stepper_bench.py` / `bench_rl_env.py`.
 
+## 7c. Head only on a tilting board (physical test)
+
+<img src="docs/img/app/head_board.png" alt="The head on the tilting board in the 3D view, with the Head test tab" width="760">
+
+Before balancing on the ball, the head is tested on its own: it stands on its three omniwheels on a flat board
+that people tilt by hand (*Flat surface design plan*, "head only, test 1"). Model **Head only on tilting board**
+in the model switcher, settings in the **Head test** tab, results in `workspace/head_board_rl/`
+(`head_board_env.py`, `head_board_panel.py`).
+
+* **Two tasks** (the plan's two requirement paragraphs): **Stay at the start position** (default) and **Drive
+  uphill**. Inputs: the head's angular speed (gyro x/y/z), acceleration (x/y/z) and angle (roll/pitch/yaw); for
+  *stay* also the X/Y offset from the start (`pos_dx_m`, `pos_dy_m`, start frame). Outputs: three wheel speed
+  commands, as the main model.
+* **Is the position known?** Yes, from the wheel encoders. Each omniwheel spins about its axis *m*
+  (see the C++ guide), so on a flat surface it drives **tangentially** at radius R·sin(zenith) ≈ 0.13 m from the
+  head's axis: a standard three-wheel holonomic drive. (wheel speeds) · r = A · (vx, vy, ωz); the runner inverts A
+  and integrates with the IMU yaw. In the simulator this odometry stays within 2 cm of the truth while the head
+  drives. **Its blind spot:** when the wheels *slip* (the board too steep for their grip), the head slides while
+  the encoders read zero - it does not know it moved. The 3D view shows both distances.
+* **Board motion** as in the plan: ±30° roll and pitch, a 2 × 2 m board, per axis a tilt speed ~ N(0, σ = 15)
+  clipped to ±25, a new one every second and whenever an axis reaches its limit (then pointing back). The plan
+  says rad/s; 15–25 rad/s would swing the board from −30° to +30° in about 0.04 s, so these are **°/s**
+  (adjustable). The curriculum starts with 30 % of the tilt and speed.
+* **Physical limits of this head** (shown live in the tab): the wheels push only tangentially, so holding against
+  a slope needs tan α ≤ μ/2 - about **24°** with grip μ = 0.9; the centre of mass (≈ 12 cm above the wheel
+  contacts with the default values) leaves the support triangle at about **28°**. ±30° on both axes is a slope of
+  up to 39°: no controller can keep the head in place there; the curriculum stops where it fails. In the simulator
+  held wheels keep the head within 1 cm on 15° (2 s), it starts sliding around 20–24°.
+* **Wheel model**: the steppers follow their command (with *Max wheel acceleration*); each wheel's traction is
+  solved so it does not slip, capped at grip × its normal force; the rollers slide freely sideways.
+* **Wheel speed scale**: an action of 1 is *Max wheel speed* of this tab (12 rad/s ≈ 0.35 m/s at the rim), not the
+  robot's 45 rad/s: on the robot's scale PPO's exploration alone drove the head at ~0.5 m/s and off the board.
+  The exported network carries the scale and the Jetson runner uses it.
+* **Rewards** (both computed every step, see the reward CSV):
+  * *stay*: `w·e^(−d/0.1 m)` (closeness first) + progress towards the start (per m) − a slight overshoot
+    penalty (moving away from the start while within 5 cm) − `0.2·(e^(d/0.25 m) − 1)` (exponential with distance).
+  * *climb*: `20 · (height gained by driving, m/s)` - negative when going down; halved below 0.05 m/s;
+    − `0.05·(e^(0.5·Δv/0.01 m/s) − 1)` above 0.15 m/s, **capped at the fall penalty per step** (uncapped it
+    reached −10⁸ in one step when the head slid at 0.6 m/s).
+  * both: −50 and the episode ends when the head tips over (> 45° to the board) or leaves the board.
+* **What to expect from training**: with the board gently tilting, standing still with the wheels braked already
+  scores well (the hand-written controller and an untrained network score ~98 at the easiest level); the network
+  has to learn to keep that while the board gets steeper. Watch it in the 3D view: *Head test → 3D view driven
+  by → Trained network*.
+* **On the Jetson**: export the network (*File → Export → Best policy (.onnx)* with this model selected), copy
+  it to the robot and run `python3 jetson_control_loop.py --policy head_policy.onnx` - the runner sees in the
+  network that it was trained for the head task and uses the head loop (inputs by name, the same odometry, the
+  same acceleration limit, a 40° tip-over stop); `--head-board` forces it. Python runner only.
+
 ## 8. Export suite
 
 | Button | Output |
@@ -640,6 +693,7 @@ grid view are used; results go to `workspace/stepper_bench_rl/` and never overwr
 | **Best policy (.onnx)** | copy of `best_policy.onnx` (asks the worker to snapshot the current policy first). Inputs `obs_raw [batch, n]` in **physical units** (normalisation & clipping are inside the graph); outputs `action [batch, 3]` ∈ [−1, 1] and `motor_cmd_rads` (or `motor_cmd_torque_nm`). Metadata: `obs_names`, `obs_scale`, `action_names`, `action_mode`, `layer_sizes`… Opset 17 / IR 8 for older JetPack ONNX Runtime builds. |
 | **C++ policy (.cpp/.h)…** | `bb8_policy_inference.cpp/.h`: C++11 + `<cmath>` only, weights as `static const float`, no heap. API: `bb8::compute_commands(const SensorInput&)` → `MotorOutput` (recommended), `bb8::compute_stepper_commands(float imu_roll_rad, …, float* out_motor1_step_rate, …)` (positional, used by the Jetson runner; returns `false` on NaN/Inf), `bb8::policy_forward_safe()`, `bb8::policy_selftest()` and `extern "C" bb8_policy_forward_c()` (for ctypes). Option **Include an implementation guide** (on by default) adds `IMPLEMENTATION_GUIDE.md` (how to call it from your own code; every input with unit, frame, sign and where it comes from; the outputs; timing; safety; common mistakes), `example_main.cpp` (a complete fixed-rate control loop with four hardware functions to fill in; compiles as is) and `io_diagram.svg`. The same guide opens in the app, and *Help → Using the C++ policy in your own code* shows it for the current policy without exporting. |
 | **Telemetry (.csv)** | timeline buffer (all channels) + training curves (+ the session's `training_progress.csv`). |
+| **Reward functions over time (.csv)** | every reward function, not only the one being trained with, from the 3D view's timeline: `t`, `episode`, `reward_used`, `reward_<function>` per step, `return_<function>` (running sum per episode), and every term (`standard.upright`, `lagrange.lagrange_V`, `hold.close`, `climb.too_fast`, …). Robot: *standard* and *Lagrange*; head on a board: *hold* and *climb*. If a training run exists, its per-episode returns are copied next to it (`…_per_episode.csv`): `training_progress.csv` now has a `return_<function>` column for every reward function. |
 | **Experiment bundle (.zip)** | `bb8_experiment_<timestamp>.zip`: policy (.onnx + .json), C++ (.cpp/.h + implementation guide), telemetry CSVs, the exact MuJoCo `.xml`, `config_snapshot.json` (every randomisation & hyper-parameter), manifest. |
 | **Bench RL kit (.zip)** | `stepper_bench.xml`, `validation_rig.xml`, `bb8_robot.xml`, the stepper-bench RL environment and PPO scripts for training your own controller outside the app ([`diy_ppo/`](diy_ppo/README.md)) |
 | **Jetson package (.zip)** | everything the robot needs, ready to `scp`: runners, Arduino sketch, CMake, the RL policy (ONNX + C++ + implementation guide), the classical controller (Python + C++ with the *same* API), `DEPLOY.md` with the exact commands, and a **`robot_hw_config.json` generated from the simulator config** (geometry, rates, limits) — wiring fields of the template (I²C, UART, GPIO, signs, currents) are preserved, so geometry can no longer get out of sync by hand-copying. |

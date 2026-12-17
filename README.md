@@ -742,11 +742,26 @@ in the model switcher, settings in the **Head test** tab, results in `workspace/
 
   <img src="docs/img/app/head_compare.png" alt="Compare controllers: no controller, held wheels, hand-written, untrained and trained networks on the same board motions" width="760">
 
-  What this shows today (*stay at the start*, the network trained earlier): at the first level (±6°) braking the
-  wheels is already perfect (0.2 cm) and the trained network is *worse* (13 cm); at full tilt (±20°) every
-  controller survives ~15 of 20 s and 4–5 of 6 runs end in a slide or tip-over: the board passes this head's grip
-  limit (24°) when both axes are high, so nothing a controller does helps there. Without motors the head is off the
-  board within 3 s.
+  Measured (*go to the target*, full tilt ±15°, 8 episodes each, the same board motions; the screenshot above):
+
+  | Controller | Mean distance to target | Falls | Score |
+  |---|---|---|---|
+  | No controller (motors off) | 53.5 cm | 8 of 8 | −72.1 |
+  | Motors on, wheels held | 35.1 cm | 0 | 64.9 |
+  | Untrained network (0 steps) | 35.1 cm | 0 | 64.9 |
+  | Hand-written controller | 16.9 cm | 1 | 75.3 |
+  | Imitation only (warm start, before PPO) | 17.1 cm | 1 | 75.1 |
+  | **Trained, 600 k steps** | **15.1 cm** | 1 | **76.8** |
+
+  The untrained network scores exactly like held wheels: its outputs start tiny and the deadband makes them 0.
+  Most of what training gains comes from the warm start (it copies the hand-written controller); 600 k PPO steps
+  add a little on top (15.1 vs 17.1 cm). **PPO from random weights did not learn this task** in 1 million steps
+  (it stayed as far from the target as held wheels): its exploration throws the head around the board - hence the
+  warm start (*Head test → Training → First imitate the hand-written controller*, on by default).
+
+  With the old task (*stay at the start*, target 0 / 0) and ±20° no controller could do better than braked wheels:
+  standing still is already right until the wheels slip, and past the grip limit nothing helps. That is why the
+  target and the ±15° default were introduced.
 * **Contacts**: the wheel pads are stiff contacts on a 6 cm board (they stay within 0.5 mm of the surface) and the
   episode ends as soon as a wheel leaves the board, before the head can swing over the edge and under the board.
 * **Training plots** for this model: *Head tilt on the board* is how much the head rocks on its wheels (episode

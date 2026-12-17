@@ -448,7 +448,7 @@ class CompareDialog(QtWidgets.QDialog):
 
     COLS = [("Survives", lambda r, c: f"{r['mean_survival_s']:.1f} of {c.head_board.episode_s:g} s"),
             ("Falls / off", lambda r, c: f"{r['falls']} of {r['episodes']}"),
-            ("Mean distance from start", lambda r, c: f"{100 * r['mean_drift_m']:.1f} cm"),
+            ("Mean distance to target", lambda r, c: f"{100 * r['mean_drift_m']:.1f} cm"),
             ("Distance at the end", lambda r, c: f"{100 * r['final_dist_m']:.1f} cm"),
             ("Climb speed", lambda r, c: f"{100 * r['mean_climb_ms']:+.1f} cm/s"),
             ("Head tilt (max)", lambda r, c: f"{r['mean_max_tilt_deg']:.1f}°"),
@@ -458,7 +458,7 @@ class CompareDialog(QtWidgets.QDialog):
     # bold = best in that column; only columns that say "better" for this task (a controller that falls at once
     # collects the fewest penalties, so the return is not one of them)
     BEST_BOTH = {"Survives": ("mean_survival_s", max), "Falls / off": ("falls", min), "Score": ("score", max)}
-    BEST_TASK = {"hold": {"Mean distance from start": ("mean_drift_m", min),
+    BEST_TASK = {"hold": {"Mean distance to target": ("mean_drift_m", min),
                           "Distance at the end": ("final_dist_m", min)},
                  "climb": {"Climb speed": ("mean_climb_ms", max)}}
 
@@ -468,7 +468,8 @@ class CompareDialog(QtWidgets.QDialog):
         self.rows, self.cfg = rows, cfg
         v = QtWidgets.QVBoxLayout(self)
         hb = cfg.head_board
-        task = "drive uphill" if hb.task == "climb" else "stay at the start"
+        task = "drive uphill" if hb.task == "climb" else (
+            "go to the target and hold it" if hb.target_max_m > 0 else "stay at the start")
         k = hb.curriculum_start_frac + (1 - hb.curriculum_start_frac) * level
         lbl = QtWidgets.QLabel(
             f"Task <b>{task}</b>, {n} episodes each with the <b>same board motions</b> (board level {level:.2f}: up "

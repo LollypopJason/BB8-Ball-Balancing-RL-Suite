@@ -1227,6 +1227,18 @@ def make_stylesheet(theme: str = "dark") -> str:
     QLabel#badgeOk {{ background: {t['panel2']}; border: 1px solid {t['ok']}; border-radius: 10px;
                       padding: 2px 9px; font-size: 11px; font-weight: 600; color: {t['ok']}; }}
     QFrame#card {{ background: {t['panel']}; border: 1px solid {t['border']}; border-radius: 8px; }}
+    /* project + trained model card (top of the settings panel) */
+    QFrame#modelCard {{ background: {t['panel']}; border: 1px solid {t['border']}; border-left: 5px solid {t['border']};
+                        border-radius: 6px; }}
+    QFrame#modelCard[state="ok"] {{ border-left-color: {t['ok']}; }}
+    QFrame#modelCard[state="other"] {{ border-left-color: {t['warn']}; }}
+    QFrame#modelCard[state="run"] {{ border-left-color: {t['accent']}; }}
+    QLabel#modelCardTitle {{ font-size: 13px; }}
+    QLabel#modelCardState {{ font-size: 13px; font-weight: 700; color: {t['muted']}; }}
+    QLabel#modelCardState[state="ok"] {{ color: {t['ok']}; }}
+    QLabel#modelCardState[state="other"] {{ color: {t['warn']}; }}
+    QLabel#modelCardState[state="run"] {{ color: {t['accent']}; }}
+    QComboBox#modelCombo {{ font-weight: 700; border: 1px solid {t['accent2']}; }}
     QScrollArea {{ border: none; }}
     QScrollBar:vertical {{ background: {t['bg']}; width: 10px; margin: 0; }}
     QScrollBar::handle:vertical {{ background: {t['border']}; min-height: 24px; border-radius: 5px; margin: 2px; }}

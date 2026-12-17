@@ -225,7 +225,8 @@ class TrainingMixin:
             ensure_initial_policy(cfg, force=True)
             self.log("Generated new initial_policy.onnx for the current architecture")
         self.train_plots.clear()
-        self.train_plots.set_task(cfg.bench_rl.task if bench else "")
+        self.train_plots.set_task(cfg.bench_rl.task if bench else
+                                  "head_board" if cfg.model_type == "head_board" else "")
         if bench:
             self.log(f"Training the STEPPER BENCH ({cfg.bench_rl.task} task) - results in "
                      f"{task_workspace(cfg)}")
@@ -279,6 +280,11 @@ class TrainingMixin:
         run = self.trainer.running
         self.btn_start.setEnabled(not run)
         self.btn_stop.setEnabled(run)
+        if run != getattr(self, "_card_running", None):    # the model card: training now / trained / not yet
+            self._card_running = run
+            card = getattr(self, "model_card", None)
+            if card is not None and _alive(card):
+                card.refresh()
 
     def _request_worker(self, cmd: str, ack_types, callback: Callable[[bool], None], timeout_s: float = 20.0):
         """Send a command to the training worker and call ``callback(acked)`` once it confirms
@@ -523,4 +529,5 @@ class TrainingMixin:
         self.project_path = None              # a session is opened like an unsaved project; Save makes it one
         self.project_meta = {"name": os.path.basename(d.rstrip('/\\'))}
         self.mark_dirty(False)
+        self.refresh_model_state()
         return True

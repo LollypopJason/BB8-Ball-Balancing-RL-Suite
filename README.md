@@ -201,6 +201,22 @@ shows the project name and `*` for unsaved changes; closing or opening another p
 remember which project they belong to (shown in the start window). The app no longer restores "the last
 configuration" by itself: it opens the start window.
 
+**Does this project have a trained model?** The card at the top of the settings panel always says it:
+
+* **✔ Trained model in this project** (green): the newest training session of this project for the selected
+  model, when it was trained, how far (steps, finished or stopped), how long it lately survives, and whether the
+  settings **changed since that training** (by tab, e.g. "Head test, Robot") or are exactly the ones it was
+  trained on. Buttons: **▶ Simulate it** (the trained network drives the 3D view), **⟳ Continue training** (same
+  session folder, from its last checkpoint, with the settings as they are now), **Train new**, **Export…**
+  (`.onnx` + `.json`).
+* **◐ No model saved with this project** (amber): this project has none, but the last network trained for this
+  model type (another project, or before the first save) can still be simulated or trained further.
+* **○ Not trained yet** (grey) and **● Training now** (orange, with *Stop training*).
+
+Opening a project that has a trained model also asks right away: *Simulate it / Continue training / Just
+open*. The start window marks projects with *✔ trained model* or *not trained yet*. A run started before the
+project was first saved belongs to it once it is saved.
+
 ### Motor acceleration limit
 <img src="docs/img/app/robot_settings.png" alt="Robot tab: masses, wheel encoders, motor data and the max wheel acceleration (changed values in blue)" width="330" align="right">
 
@@ -262,8 +278,8 @@ the queue survives a restart of the app.
 
 <img src="docs/img/app/training_queue.png" alt="Training queue dialog" width="640">
 
-### Execution modes (toolbar)
-| Mode | What happens |
+### Execution modes (toolbar → *View*)
+| View | What happens |
 |---|---|
 | **3D view** | One environment rendered at up to 60 FPS. Left-drag rotate, right-drag pan, wheel/middle zoom, **double-click** selects a part (emissive magenta highlight + inspector), **Ctrl+click / Ctrl+drag** moves the live waypoint target. Space = pause/run. |
 | **Agent grid (1–8)** | Up to 8 viewports showing the *actual training environments* streamed from the worker (~25 Hz, including each env's randomised geometry). Without a training run it says so (no demo robots that look like training). |
@@ -287,6 +303,15 @@ Immediately stops the simulation timer, **kills the whole training process tree*
   Command line: `--software-gl` / `--hardware-gl`. Everything except the 3D view works without OpenGL.
 
 ### Model switcher
+The model selected in the toolbar decides what the settings panel shows: its title says the model
+(*Settings - Head only on tilting board*) and only that model's tabs are visible, its own tab first selected.
+
+| Model | Tabs |
+|---|---|
+| BB-8, validation rig, custom import | Robot, Randomization, Terrain, Episode, Training, Inspector |
+| Stepper bench | Bench (incl. its training), Inspector |
+| Head only on tilting board | Head test (incl. training steps / parallel simulations), Robot (head geometry, motors), Inspector |
+
 1. **Validation Rig** – one JK42HS40 + 58 mm multi-roller omniwheel spring-preloaded (default preload = head weight / 3 / cos θ) against a bearing-mounted test sphere. Use the *Motor command* slider (Robot tab) and watch encoder speed, torque vs. the speed-dependent torque limit, measured vs. predicted sphere speed and slip ratio.
 2. **Parametric BB-8** – the main procedurally generated robot. Dragging the **zenith slider** (15°–60°) rebuilds wheel positions, axles, contact normals, motor mounts and the Jacobian instantly.
 3. **Custom Import** – `.xml` (MJCF), `.urdf` (converted by MuJoCo, `package://` paths resolved), `.stl`/`.obj` (ASCII STL auto-converted; as a **visual head shell on the parametric robot** or a free body; mm or m units). In the *Inspector* tab bind **IMU body, ball body and up to 3 wheel joints**: an `imu` site + gyro/accelerometer/framequat sensors and `motor1..3` velocity actuators are injected, and the standard observation vector is built so any exported policy can drive it. Imported MJCF that contains the BB-8 names (e.g. a model exported by this app) runs with the full RL environment.
@@ -682,9 +707,13 @@ in the model switcher, settings in the **Head test** tab, results in `workspace/
   * both: −50 and the episode ends when the head tips over (> 45° to the board) or leaves the board.
 * **What to expect from training**: with the board gently tilting, standing still with the wheels braked already
   scores well (the hand-written controller and an untrained network score ~98 at the easiest level); the network
-  has to learn to keep that while the board gets steeper. Watch it in the 3D view: *Head test → 3D view driven
-  by → Trained network*.
-* **On the Jetson**: export the network (*File → Export → Best policy (.onnx)* with this model selected), copy
+  has to learn to keep that while the board gets steeper. Watch it in the 3D view: **▶ Simulate it** on the model
+  card (or *Head test → 3D view driven by → Trained network*).
+* **Training plots** for this model: *Head tilt on the board* is how much the head rocks on its wheels (episode
+  mean), not the board angle; *Distance from the start position* at the episode end. The first point appears when
+  the first 20 s episode ends.
+* **On the Jetson**: export the network (**Export…** on the model card, or *File → Export → Best policy (.onnx)*
+  with this model selected - both take this project's trained head network), copy
   it to the robot and run `python3 jetson_control_loop.py --policy head_policy.onnx` - the runner sees in the
   network that it was trained for the head task and uses the head loop (inputs by name, the same odometry, the
   same acceleration limit, a 40° tip-over stop); `--head-board` forces it. Python runner only.

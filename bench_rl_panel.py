@@ -160,7 +160,7 @@ class BenchRLGroup(QtWidgets.QGroupBox):
             return B.RampController(cfg)
         if key == "naive":
             return B.NaiveController(cfg)
-        path = os.path.join(task_workspace(cfg), "best_policy.onnx")
+        path = getattr(self, "model_path", None) or os.path.join(task_workspace(cfg), "best_policy.onnx")
         if not os.path.isfile(path):
             raise FileNotFoundError(2, "No trained bench network yet - press 'Train (PPO)' first", path)
         from rl_onnx_cpp_engine import PolicyRunner

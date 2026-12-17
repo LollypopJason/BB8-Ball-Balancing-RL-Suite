@@ -615,10 +615,14 @@ class TrainingPlots(QtWidgets.QWidget):
         self._dirty = False
 
     def set_task(self, bench_task: str = ""):
-        """Relabel the plots for the stepper-bench task (same message keys, different meaning)."""
+        """Relabel the plots for the stepper-bench / head-on-board tasks (same message keys, different meaning)."""
         unit = "rad/s" if bench_task == "speed" else "deg"
         titles = dict(self.KEYS)
-        if bench_task:
+        if bench_task == "head_board":
+            titles.update(survival_s="Survival time [s] (full episode = did not fall / slide off)",
+                          mean_tilt_deg="Head tilt on the board, episode mean [deg] (not the board angle)",
+                          final_target_dist="Distance from the start position at episode end [m]")
+        elif bench_task:
             titles.update(survival_s="Time until stall [s] (full episode = no lost steps)",
                           mean_tilt_deg=f"Mean tracking error [{unit}]",
                           final_target_dist=f"Final error [{unit}]")

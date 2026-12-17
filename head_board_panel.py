@@ -57,13 +57,14 @@ class HeadBoardPanel(QtWidgets.QWidget):
     def __init__(self, mw):
         super().__init__()
         self.mw = mw
+        self.model_path = None                    # set by the model card's 'Simulate it' (else workspace best)
         hb = mw.cfg.head_board
         v = QtWidgets.QVBoxLayout(self)
         info = QtWidgets.QLabel(
             "Physical test <b>head only</b>: the BB-8 head on its three omniwheels on a flat board that people tilt "
             "by hand (roll and pitch). On a flat surface the wheels drive tangentially, like a three-wheel omni "
-            "robot, so the encoders give the head's position (as long as the wheels do not slip). Select "
-            "<b>Head only on tilting board</b> in the model switcher to see it in 3D. Results go to "
+            "robot, so the encoders give the head's position (as long as the wheels do not slip). Everything this "
+            "model needs is on this tab (head geometry and motors: Robot tab). Results go to "
             "<i>workspace/head_board_rl/</i>.")
         info.setWordWrap(True)
         info.setObjectName("muted")
@@ -103,11 +104,25 @@ class HeadBoardPanel(QtWidgets.QWidget):
         self.driver.addItem("Trained network (best_policy.onnx)", "best")
         self.driver.addItem("Wheels held still", "zero")
         self.driver.setToolTip("What drives the head in the 3D view (only for watching; training is separate)")
-        self.driver.currentIndexChanged.connect(lambda _i: self.mw.rebuild_sim()
-                                                if self.mw.cfg.model_type == "head_board" else None)
+        self.driver.currentIndexChanged.connect(self._driver_changed)
         f.addRow("3D view driven by", self.driver)
+        tc = mw.cfg.training
+        self.steps = QtWidgets.QSpinBox()
+        self.steps.setRange(20_000, 100_000_000)
+        self.steps.setSingleStep(250_000)
+        self.steps.setGroupSeparatorShown(True)
+        self.steps.setValue(int(tc.total_timesteps))
+        self.steps.valueChanged.connect(lambda n: self._set_training("total_timesteps", int(n)))
+        self.steps.setToolTip("How long one training run lasts. 'Continue training' adds a run of this length.")
+        f.addRow("Training steps", self.steps)
+        self.envs = QtWidgets.QSpinBox()
+        self.envs.setRange(1, 64)
+        self.envs.setValue(int(tc.n_envs))
+        self.envs.valueChanged.connect(lambda n: self._set_training("n_envs", int(n)))
+        self.envs.setToolTip("Simulations that run at the same time (about one per CPU core)")
+        f.addRow("Parallel simulations", self.envs)
         row = QtWidgets.QHBoxLayout()
-        b = QtWidgets.QPushButton("▶ Train (PPO)")
+        b = QtWidgets.QPushButton("▶ Train new (PPO)")
         b.setObjectName("accent")
         b.clicked.connect(self.train)
         row.addWidget(b)
@@ -125,6 +140,16 @@ class HeadBoardPanel(QtWidgets.QWidget):
         self._update_limits()
         if self.mw.cfg.model_type == "head_board" and attr in ("board_size_m", "wheel_grip"):
             self.mw.rebuild_sim()
+
+    def _driver_changed(self, _i):
+        if self.mw.cfg.model_type == "head_board":
+            self.mw.rebuild_sim()
+        if hasattr(self.mw, "lbl_policy_badge"):
+            self.mw.update_viewport_badges()
+
+    def _set_training(self, attr, val):
+        setattr(self.mw.cfg.training, attr, val)
+        self.mw.mark_dirty()
 
     def _task_changed(self, i):
         self.mw.cfg.head_board.task = self.task.itemData(i)
@@ -150,7 +175,7 @@ class HeadBoardPanel(QtWidgets.QWidget):
         import head_board_env as H
         key = self.driver.currentData()
         if key == "best":
-            p = os.path.join(task_workspace(self.mw.cfg), "best_policy.onnx")
+            p = self.model_path or os.path.join(task_workspace(self.mw.cfg), "best_policy.onnx")
             if os.path.isfile(p):
                 from rl_onnx_cpp_engine import PolicyRunner
                 return PolicyRunner(onnx_path=p)
@@ -166,6 +191,7 @@ class HeadBoardPanel(QtWidgets.QWidget):
             i = mw.model_combo.findText("Head only on tilting board")
             mw.model_combo.setCurrentIndex(i)
             mw._model_changed(i)
+        mw.resume_path = mw.loaded_session_dir = None          # a new network (continue: the card at the top)
         mw.start_training()
         mw.right_tabs.setCurrentWidget(mw.train_plots)
 

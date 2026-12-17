@@ -558,9 +558,38 @@ def main():
     win.export_rewards_csv()
     head = next(_csv.reader(open(os.path.join(TMP, "rewards_head.csv"))))
     assert {"reward_hold", "reward_climb", "hold.close", "climb.climb"} <= set(head), head
+    # only the head model's tabs are shown; the card says whether this project has a trained network
+    shown = [win.cfg_tabs.tabText(k) for k in range(win.cfg_tabs.count()) if win.cfg_tabs.isTabVisible(k)]
+    assert shown == ["Robot", "Head test", "Inspector"], shown
+    assert "Head only on tilting board" in win.left_dock.windowTitle()
+    import json as _json
+    import shutil as _sh
+    from config_and_distributions import task_workspace as _tw
+    from rl_onnx_cpp_engine import ensure_initial_policy as _eip
+    old_proj = win.project_path
+    win.project_path = os.path.join(TMP, "head_card.bb8proj")
+    win.refresh_model_state()
+    assert "NOT TRAINED" in win.model_card.state.text() or "NO MODEL" in win.model_card.state.text()
+    sd = os.path.join(_tw(win.cfg), "sessions", "session_20261217_120000")
+    os.makedirs(sd, exist_ok=True)
+    _json.dump(win.cfg.to_dict(), open(os.path.join(sd, "config.json"), "w"))
+    _sh.copy2(_eip(win.cfg, force=True), os.path.join(sd, "best_policy.onnx"))
+    _json.dump({"project": win.project_path}, open(os.path.join(sd, "session.json"), "w"))
+    win.refresh_model_state()
+    assert "TRAINED MODEL IN THIS PROJECT" in win.model_card.state.text(), win.model_card.state.text()
+    assert "settings you see now" in win.model_card.detail.text()
+    win.model_card.simulate()
+    assert win.head_panel.driver.currentData() == "best" and "TRAINED" in win.lbl_policy_badge.text()
+    assert win.trained_model_path() == os.path.join(sd, "best_policy.onnx")
+    if win.sim_running:
+        win.toggle_sim()
+    win.project_path = old_proj
+    win.head_panel.model_path = None
     win.model_combo.setCurrentIndex(1)
     win._model_changed(1)
     assert win.cfg.model_type == "bb8"
+    assert not any(win.cfg_tabs.isTabVisible(k) for k in range(win.cfg_tabs.count())
+                   if win.cfg_tabs.tabText(k) in ("Bench", "Head test"))
 
     # undo / redo of settings + changed-from-default markers
     spin = next(w for o, at, w in win._bound if at == "ball_inertia_factor")

@@ -1138,6 +1138,10 @@ def test_head_on_tilting_board():
     true = np.array(info["pos_board"]) - env2.start_board
     assert np.linalg.norm(true) > 0.15 and np.linalg.norm(np.array(info["odometry"]) - true) < 0.02, (true, info)
     assert set(info["reward_all"]) == {"hold", "climb"} and "close" in info["reward_terms_all"]["hold"]
+    # the training plot's "tilt" is the head's tilt on the board (it rocks a little while driving), not the
+    # board angle (that is board_limit_deg); a level board -> board limit 0
+    st = env2.episode_stats()
+    assert 0.0 <= st["mean_tilt_deg"] <= st["max_tilt_deg"] < 5.0 and st["board_limit_deg"] == 0.0, st
     assert "too_fast" not in info["reward_terms_all"]["climb"]                     # 0.11 m/s: below 0.15
     env2.data.qvel[env2.head_d:env2.head_d + 2] = [0.7, 0.0]                      # sliding at 0.7 m/s
     terms = env2._rewards()["climb"][1]
@@ -1201,3 +1205,29 @@ if __name__ == "__main__":
             t = time.time()
             fn()
             print(f"{name}: OK ({time.time() - t:.1f}s)")
+
+
+def test_project_trained_model_status():
+    """A project knows its trained networks: sessions name the project (also after a later first save), the
+    newest of the project's model type is found, and settings changed since training are listed by tab."""
+    import json as _json
+    from model_status import changed_tabs, find_model, link_session, project_models
+    tmp = tempfile.mkdtemp()
+    c = default_config()
+    c.workspace_dir = tmp
+    c.model_type = "head_board"
+    proj = os.path.join(tmp, "projects", "head.bb8proj")
+    sd = os.path.join(tmp, "head_board_rl", "sessions", "session_20261217_120000")
+    os.makedirs(sd)
+    _json.dump(c.to_dict(), open(os.path.join(sd, "config.json"), "w"))
+    open(os.path.join(sd, "latest_model.zip"), "w").write("x")
+    _json.dump({"project": None}, open(os.path.join(sd, "session.json"), "w"))
+    assert find_model(c, proj) is None                         # trained before the project was saved
+    link_session(sd, proj, "head")
+    m = find_model(c, proj)
+    assert m is not None and m.linked and m.resume.endswith("latest_model.zip") and m.onnx is None
+    assert m.changed == [] and changed_tabs(c, sd) == []
+    c.head_board.max_tilt_deg = 12.0
+    c.training.total_timesteps *= 2                            # a longer run does not change the task
+    assert changed_tabs(c, sd) == ["Head test"]
+    assert project_models(tmp, proj, "bb8") == []              # another model type of the same project

@@ -67,6 +67,8 @@ def project_summary(path: str) -> dict:
     rc = cfg.robot
     return {"name": meta.get("name", ""), "notes": meta.get("notes", ""),
             "model": (f"Stepper bench, {cfg.bench_rl.task} task" if cfg.model_type == "stepper_bench" else
+                      "Head on tilting board, " + ("drive uphill" if cfg.head_board.task == "climb" else
+                                                   "stay at start") if cfg.model_type == "head_board" else
                       f"BB-8, ball Ø {rc.ball_radius_m * 200:.0f} cm, zenith {rc.zenith_angle_deg:g}°"),
             "steps": cfg.training.total_timesteps,
             "uncertainty": cfg.uncertainty.percent}

@@ -165,10 +165,21 @@ class ExportMixin:
             f"'Robot (Jetson)'. The access key is already filled in.")
 
     # --------------------------------------------------------------- export
+    def trained_model_path(self) -> Optional[str]:
+        """The trained network of what is open (the model card's one), else the newest of this model type."""
+        from model_status import find_model
+        try:
+            m = find_model(self.cfg, self.project_path, self.loaded_session_dir)
+        except Exception:                      # noqa: BLE001 - a broken session folder: use the workspace copy
+            m = None
+        if m is not None and m.onnx:
+            return m.onnx
+        p = os.path.join(task_workspace(self.cfg), "best_policy.onnx")
+        return p if os.path.isfile(p) else None
+
     def _best_or_initial(self) -> Optional[str]:
-        ws = os.path.abspath(self.cfg.workspace_dir)
-        p = os.path.join(ws, "best_policy.onnx")
-        if os.path.isfile(p):
+        p = self.trained_model_path()
+        if p:
             return p
         QtWidgets.QMessageBox.information(
             self, "No trained model yet",
@@ -189,7 +200,7 @@ class ExportMixin:
         src = self._best_or_initial()
         if not src:
             return
-        dst, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Export best policy", f"bb8_policy_{timestamp()}.onnx",
+        dst, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Export best policy", f"{self.cfg.model_type}_policy_{timestamp()}.onnx",
                                                        "ONNX (*.onnx)")
         if dst:
             shutil.copy2(src, dst)

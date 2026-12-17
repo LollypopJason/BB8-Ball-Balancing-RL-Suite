@@ -43,6 +43,17 @@ class ProjectMixin:
             return
         self.project_dirty = dirty
         self._update_title()
+        self.schedule_card_refresh()
+
+    def schedule_card_refresh(self, ms: int = 400) -> None:
+        """Refresh the project / trained-model card a moment after the last change (it reads session folders)."""
+        from PySide6.QtCore import QTimer
+        t = getattr(self, "_card_timer", None)
+        if t is None:
+            t = self._card_timer = QTimer(self)
+            t.setSingleShot(True)
+            t.timeout.connect(self.refresh_model_state)
+        t.start(ms)
 
     def _update_title(self) -> None:
         base = f"{self.project_name()}{' *' if getattr(self, 'project_dirty', False) else ''}  -  {APP_NAME}"
@@ -75,6 +86,9 @@ class ProjectMixin:
             self.error(e, "saving the project")
             return False
         self._add_recent(self.project_path)
+        from model_status import link_session        # runs trained before the first save belong to it now
+        for d in {getattr(self.trainer, "session_dir", None), self.loaded_session_dir}:
+            link_session(d, self.project_path, self.project_name())
         self._save_thumbnail(os.path.dirname(os.path.abspath(self.project_path)),
                              os.path.basename(self.project_path) + ".png")      # picture for the start window
         self.mark_dirty(False)
@@ -142,6 +156,39 @@ class ProjectMixin:
         self.resume_path = self.loaded_session_dir = None
         self._add_recent(p)
         self.mark_dirty(False)
+        self.refresh_model_state()
+        self._offer_trained_model()
+
+    def _offer_trained_model(self) -> None:
+        """Opening a project that has a trained network: say so, and offer what one does with it."""
+        from model_status import find_model, MODEL_NAMES
+        try:
+            m = find_model(self.cfg, self.project_path, None)
+        except Exception:                                  # noqa: BLE001
+            m = None
+        if m is None or QtGui.QGuiApplication.platformName() == "offscreen":
+            return
+        box = QtWidgets.QMessageBox(self)
+        box.setWindowTitle("Trained model in this project")
+        box.setIcon(QtWidgets.QMessageBox.Information)
+        changed = (f"<p style='color:#e8a33d'>⚠ Settings changed since then: {', '.join(m.changed)}.</p>"
+                   if m.changed else "<p>It was trained on exactly these settings.</p>")
+        box.setText(f"<b>{self.project_name()}</b> has a trained network for the "
+                    f"<b>{MODEL_NAMES.get(self.cfg.model_type, self.cfg.model_type)}</b>.")
+        box.setInformativeText(f"<p>{m.name} ({m.when})<br>{m.summary()}</p>{changed}"
+                               "<p>What do you want to do with it? (Also later: the card at the top of the "
+                               "settings panel.)</p>")
+        b_sim = box.addButton("▶ Simulate it", QtWidgets.QMessageBox.AcceptRole) if m.onnx else None
+        b_cont = box.addButton("⟳ Continue training", QtWidgets.QMessageBox.AcceptRole) if m.resume else None
+        box.addButton("Just open", QtWidgets.QMessageBox.RejectRole)
+        box.exec()
+        card = getattr(self, "model_card", None)
+        if card is None:
+            return
+        if b_sim is not None and box.clickedButton() is b_sim:
+            card.simulate()
+        elif b_cont is not None and box.clickedButton() is b_cont:
+            card.continue_training()
 
     def _recent_projects(self) -> List[str]:
         v = self.settings.value("recent_projects") or []

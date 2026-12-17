@@ -256,6 +256,7 @@ class HeadBoardEnv(gym.Env):
         self.step_rewards: Dict[str, float] = {}
         self.dists: List[float] = []
         self.climb_rates: List[float] = []
+        self.head_tilts: List[float] = []         # head axis vs. board normal [rad], every step
         self._apply_board(0.0)
         mujoco.mj_forward(self.model, self.data)
         self.next_change = 1e9                    # the board stays level while the head settles on its pads
@@ -436,7 +437,9 @@ class HeadBoardEnv(gym.Env):
         rw = self._rewards()
         hb = self.cfg.head_board
         off = bool(np.any(np.abs(self.pos_board()) > hb.board_size_m / 2 - 0.05))
-        tipped = self.head_tilt_on_board() > math.radians(45.0)
+        tilt = self.head_tilt_on_board()
+        self.head_tilts.append(tilt)
+        tipped = tilt > math.radians(45.0)
         bad = not np.all(np.isfinite(self.data.qpos))
         fell = off or tipped or bad
         self.fallen = self.fallen or fell
@@ -465,10 +468,12 @@ class HeadBoardEnv(gym.Env):
     def episode_stats(self) -> Dict[str, float]:
         dist = np.asarray(self.dists or [0.0])
         cr = np.asarray(self.climb_rates or [0.0])
-        # keys shared with the robot env so the training plots / CSV work unchanged
+        ht = np.degrees(np.asarray(self.head_tilts or [0.0]))
+        # keys shared with the robot env so the training plots / CSV work unchanged. The tilt is the HEAD's
+        # tilt on the board (how much it rocks on its wheels), not the board angle
         return {"return": float(self.episode_return), "survival_s": float(self.step_count * self.dt_ctrl),
-                "mean_tilt_deg": float(math.degrees(max(abs(self.ang[0]), abs(self.ang[1])))),
-                "max_tilt_deg": float(math.degrees(self.tilt_max)),
+                "mean_tilt_deg": float(ht.mean()), "max_tilt_deg": float(ht.max()),
+                "board_limit_deg": float(math.degrees(self.tilt_max)),
                 "final_target_dist": float(dist[-1]), "fallen": bool(self.fallen), "missed_steps": 0.0,
                 "mean_dist_m": float(dist.mean()), "max_dist_m": float(dist.max()),
                 "mean_climb_ms": float(cr.mean()),
@@ -549,7 +554,7 @@ def evaluate(policy: Callable, cfg: AppConfig, episodes: int = 8, seed: int = 77
         c.head_board.episode_s = max_seconds
     env = HeadBoardEnv(c, seed=seed, training=False)
     env.set_difficulty(difficulty)
-    surv, falls, dist, climb = [], 0, [], []
+    surv, falls, dist, climb, tilt = [], 0, [], [], []
     for ep in range(episodes):
         _o, info = env.reset(seed=seed + ep)
         if hasattr(policy, "reset"):
@@ -565,13 +570,14 @@ def evaluate(policy: Callable, cfg: AppConfig, episodes: int = 8, seed: int = 77
         falls += int(st["fallen"])
         dist.append(st["mean_dist_m"])
         climb.append(st["mean_climb_ms"])
+        tilt.append(st["max_tilt_deg"])
     frac = float(np.mean(surv)) / c.head_board.episode_s
     if c.head_board.task == "climb":
         score = 100.0 * frac - 30.0 * falls / episodes + 400.0 * float(np.mean(climb))
     else:
         score = 100.0 * frac - 30.0 * falls / episodes - 100.0 * float(np.mean(dist))
     return {"mean_survival_s": float(np.mean(surv)), "max_episode_s": c.head_board.episode_s, "falls": falls,
-            "episodes": episodes, "mean_max_tilt_deg": 0.0, "mean_drift_m": float(np.mean(dist)),
+            "episodes": episodes, "mean_max_tilt_deg": float(np.mean(tilt)), "mean_drift_m": float(np.mean(dist)),
             "mean_climb_ms": float(np.mean(climb)), "score": float(score)}
 
 

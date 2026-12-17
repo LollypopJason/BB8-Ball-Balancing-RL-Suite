@@ -438,7 +438,7 @@ class MainWindow(ProjectMixin, TrainingMixin, ExportMixin, SettingsHistoryMixin,
         tb = self.addToolBar("Main")
         tb.setObjectName("MainToolbar")
         tb.setMovable(False)
-        tb.addWidget(QtWidgets.QLabel(" Mode: "))
+        tb.addWidget(QtWidgets.QLabel(" View: "))
         self.mode_group = QtGui.QActionGroup(self)
         self.mode_actions = {}
         for key, text, tip in (("single", "3D view", "One robot at up to 60 FPS: mouse camera, picking, inspector"),
@@ -455,8 +455,13 @@ class MainWindow(ProjectMixin, TrainingMixin, ExportMixin, SettingsHistoryMixin,
         self.grid_count.valueChanged.connect(self._grid_count_changed)
         tb.addWidget(self.grid_count)
         tb.addSeparator()
-        tb.addWidget(QtWidgets.QLabel(" Model: "))
+        ml = QtWidgets.QLabel(" Model: ")
+        ml.setStyleSheet("font-weight: 700;")
+        tb.addWidget(ml)
         self.model_combo = QtWidgets.QComboBox()
+        self.model_combo.setObjectName("modelCombo")
+        self.model_combo.setToolTip("What you simulate and train. The settings panel on the left only shows the "
+                                    "tabs of this model.")
         self.model_combo.addItems(["Validation Rig (1 motor)", "Parametric BB-8 Ballbot", "Custom Import…",
                                    "Stepper Bench (motor + encoder)", "Head only on tilting board"])
         self.model_combo.setCurrentIndex(MODEL_INDEX.get(self.cfg.model_type, 1))
@@ -580,6 +585,9 @@ class MainWindow(ProjectMixin, TrainingMixin, ExportMixin, SettingsHistoryMixin,
             w_.setEnabled(ok)
             w_.setToolTip(tip) if hasattr(w_, "setToolTip") else None
         self._model_exports = alive
+        card = getattr(self, "model_card", None)
+        if card is not None and _alive(card):
+            card.refresh()
         i = self.policy_combo.findData("best") if hasattr(self, "policy_combo") else -1
         if i >= 0:
             item = self.policy_combo.model().item(i)
@@ -600,8 +608,18 @@ class MainWindow(ProjectMixin, TrainingMixin, ExportMixin, SettingsHistoryMixin,
         if hasattr(self, "lbl_policy_badge"):
             src = getattr(self, "policy_source", "classical")
             names = {"classical": "classical controller (not trained)", "best": "trained model",
-                     "bc": "warm-start copy", "file": "loaded .onnx", "zero": "nothing", "initial": "untrained network"}
-            self.lbl_policy_badge.setText("Driving: " + names.get(src, src.replace("plugin:", "plugin ")))
+                     "bc": "warm-start copy", "file": "loaded .onnx",
+                     "trained": "TRAINED MODEL of this project", "zero": "nothing", "initial": "untrained network"}
+            text = names.get(src, src.replace("plugin:", "plugin "))
+            mt = self.cfg.model_type
+            if mt == "head_board" and hasattr(self, "head_panel"):
+                key = self.head_panel.driver.currentData()
+                text = {"best": "TRAINED MODEL", "zero": "nothing (wheels held)"}.get(key, "hand-written controller")
+            elif mt == "stepper_bench":
+                text = "Bench tab"
+            self.lbl_policy_badge.setText("Driving: " + text)
+        if hasattr(self, "lbl_com_badge"):
+            self.lbl_com_badge.setVisible(self.cfg.model_type in ("bb8", "custom"))
 
     def _build_timeline(self) -> QtWidgets.QWidget:
         w = QtWidgets.QWidget()
@@ -642,6 +660,9 @@ class MainWindow(ProjectMixin, TrainingMixin, ExportMixin, SettingsHistoryMixin,
         clay.setContentsMargins(4, 4, 4, 4)
         clay.setSpacing(4)
 
+        from model_status import ModelStatusCard
+        self.model_card = ModelStatusCard(self)
+        clay.addWidget(self.model_card)
         sbar = QtWidgets.QHBoxLayout()
         self.cfg_search = QtWidgets.QLineEdit()
         self.cfg_search.setPlaceholderText("Find a setting in any tab (e.g. CoM, slope, latency, torque)")
@@ -671,9 +692,11 @@ class MainWindow(ProjectMixin, TrainingMixin, ExportMixin, SettingsHistoryMixin,
                                  "Terrain, slopes and external pushes", "Episode control, waypoint target and rewards",
                                  "Network, training, curriculum, parameter uncertainty and exports",
                                  "Stepper bench: one motor + encoder, tests and motor-control training",
+                                 "Head only on a tilting board: task, board motion, rewards and training",
                                  "Select parts, edit properties and the model XML")):
             self.cfg_tabs.setTabToolTip(i, tip)
         clay.addWidget(self.cfg_tabs, 1)
+        self._apply_model_tabs(select=False)
         self.help_panel = QtWidgets.QLabel(HELP_DEFAULT)
         self.help_panel.setObjectName("helpPanel")
         self.help_panel.setWordWrap(True)
@@ -698,6 +721,8 @@ class MainWindow(ProjectMixin, TrainingMixin, ExportMixin, SettingsHistoryMixin,
             return
         first_tab, matches = None, 0
         for i in range(self.cfg_tabs.count()):
+            if not self.cfg_tabs.isTabVisible(i):           # tabs of the other models
+                continue
             tab_w = self.cfg_tabs.widget(i)
             tab_hit = False
             for gb in tab_w.findChildren(QtWidgets.QGroupBox):
@@ -2183,10 +2208,65 @@ class MainWindow(ProjectMixin, TrainingMixin, ExportMixin, SettingsHistoryMixin,
         if self.cfg.model_type != "bb8" and self.cfg.viewer.mode == "grid":
             self.set_mode("single")
         self.rebuild_sim()
-        if self.cfg.model_type == "stepper_bench":
+        self._apply_model_tabs(select=True)
+        self.mark_dirty()
+        self.refresh_model_state()
+
+    # tabs per model: only what the selected model uses is shown (its own tab first)
+    MODEL_TABS = {"robot": ("Robot", "Randomization", "Terrain", "Episode", "Training", "Inspector"),
+                  "stepper_bench": ("Bench", "Inspector"),
+                  "head_board": ("Head test", "Robot", "Inspector")}
+
+    def _apply_model_tabs(self, select: bool = True) -> None:
+        mt = self.cfg.model_type
+        names = self.MODEL_TABS.get(mt, self.MODEL_TABS["robot"])
+        cur = self.cfg_tabs.currentIndex()
+        first = None
+        for i in range(self.cfg_tabs.count()):
+            on = self.cfg_tabs.tabText(i) in names
+            self.cfg_tabs.setTabVisible(i, on)
+            if on and self.cfg_tabs.tabText(i) == names[0]:
+                first = i
+        if select or not self.cfg_tabs.isTabVisible(cur):
+            self.cfg_tabs.setCurrentIndex(first if first is not None else 0)
+        if hasattr(self, "model_combo"):
+            self.model_combo.setCurrentIndex(MODEL_INDEX.get(mt, 1))
+        from model_status import MODEL_NAMES
+        self.left_dock.setWindowTitle(f"Settings  -  {MODEL_NAMES.get(mt, mt)}")
+        self.update_viewport_badges()
+
+    def use_trained_model(self, onnx: str) -> None:
+        """'Simulate it' on the model card: the trained network drives the 3D view (watching only)."""
+        mt = self.cfg.model_type
+        if mt == "head_board":
+            self.head_panel.model_path = onnx
+            self.head_panel.driver.setCurrentIndex(self.head_panel.driver.findData("best"))
+            self.rebuild_sim()
+        elif mt == "stepper_bench":
+            g = self.bench_panel.rl_group
+            g.model_path = onnx
+            g.policy.setCurrentIndex(g.policy.findData("best"))
             self.cfg_tabs.setCurrentWidget(self._bench_tab)
-        if self.cfg.model_type == "head_board":
-            self.cfg_tabs.setCurrentWidget(self._head_tab)
+            g.simulate()
+            return
+        else:
+            try:
+                self.policy = PolicyRunner(onnx_path=onnx)
+            except Exception as e:                     # noqa: BLE001 - e.g. a network for another robot
+                self.error(e, "loading the trained model")
+                return
+            self.policy_source = "trained"
+            if hasattr(self.policy, "reset"):
+                self.policy.reset()
+            i = self.policy_combo.findData("best")
+            if i >= 0:
+                self.policy_combo.setCurrentIndex(i)
+            self.update_viewport_badges()
+        if self.cfg.viewer.mode != "single":
+            self.set_mode("single")
+        if not self.sim_running:
+            self.toggle_sim()
+        self.log(f"3D view driven by the trained model {onnx}")
 
     def import_model(self) -> bool:
         path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Import robot model", "",

@@ -55,6 +55,8 @@ class SessionInfo:
 
     @property
     def status(self) -> str:
+        if self.kind == "project" and "Trained model" in self.details:
+            return "✔ trained model" if (self.has_best or self.has_latest) else "not trained yet"
         if self.kind not in ("session", "bench_session"):
             return ""
         if not self.steps:
@@ -123,6 +125,9 @@ def read_training_session(path: str, kind: str = "session") -> Optional[SessionI
     if bench:
         info.kind = "bench_session"
         info.model = f"Stepper bench, {cfg.get('bench_rl', {}).get('task', '')} task"
+    elif cfg.get("model_type") == "head_board":
+        task = cfg.get("head_board", {}).get("task", "hold")
+        info.model = "Head on tilting board, " + ("drive uphill" if task == "climb" else "stay at start")
     else:
         info.model = (f"BB-8, ball Ø {rb.get('ball_radius_m', 0) * 200:.0f} cm, zenith {rb.get('zenith_angle_deg', 0):g}°")
     net = cfg.get("network", {})
@@ -165,8 +170,8 @@ def read_wizard_session(path: str) -> Optional[SessionInfo]:
     return info
 
 
-def read_project(path: str) -> Optional[SessionInfo]:
-    """A .bb8proj project file (robot + training setup)."""
+def read_project(path: str, workspace: Optional[str] = None) -> Optional[SessionInfo]:
+    """A .bb8proj project file (robot + training setup), and whether a network was trained with it."""
     if not os.path.isfile(path):
         return None
     from project import project_summary
@@ -179,14 +184,25 @@ def read_project(path: str) -> Optional[SessionInfo]:
     info.details = {"Training steps": f"{sm.get('steps', 0):,}",
                     "Uncertainty": f"±{sm['uncertainty']:g} %" if sm.get("uncertainty") else "off",
                     "Notes": (sm.get("notes") or "")[:120]}
+    if workspace:
+        from model_status import project_models
+        ms = project_models(workspace, path)
+        if ms:
+            m = ms[0]
+            info.has_best = bool(m.onnx)
+            info.has_latest = m.resume is not None
+            info.steps, info.total, info.recent_survival_s = m.steps, m.total, m.survival_s
+            info.details = {"Trained model": f"YES - {m.summary()} ({m.when})", **info.details}
+        else:
+            info.details = {"Trained model": "not trained yet", **info.details}
     return info
 
 
-def read_preset(path: str) -> Optional[SessionInfo]:
+def read_preset(path: str, workspace: Optional[str] = None) -> Optional[SessionInfo]:
     if not os.path.isfile(path):
         return None
     if path.endswith(".bb8proj"):
-        return read_project(path)
+        return read_project(path, workspace)
     info = SessionInfo(path=path, kind="preset", name=os.path.basename(path), modified=os.path.getmtime(path))
     try:
         cfg = json.load(open(path))
@@ -201,7 +217,8 @@ def scan_sessions(workspace: str, extra_folders: Sequence[str] = (), presets: Se
     """All sessions the start window can show, newest first."""
     out: List[SessionInfo] = []
     seen = set()
-    roots = [os.path.join(workspace, "sessions"), os.path.join(workspace, "stepper_bench_rl", "sessions")]
+    roots = [os.path.join(workspace, "sessions"), os.path.join(workspace, "stepper_bench_rl", "sessions"),
+             os.path.join(workspace, "head_board_rl", "sessions")]
     roots += list(extra_folders)
     for root in roots:
         if not os.path.isdir(root):
@@ -229,7 +246,7 @@ def scan_sessions(workspace: str, extra_folders: Sequence[str] = (), presets: Se
     for p in list(proj) + list(presets):
         if os.path.abspath(p) in seen:
             continue
-        s = read_preset(p)
+        s = read_preset(p, workspace)
         if s and os.path.abspath(p) not in seen:
             seen.add(os.path.abspath(p))
             out.append(s)

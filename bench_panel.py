@@ -51,7 +51,7 @@ class BenchPanel(QtWidgets.QWidget):
         v = QtWidgets.QVBoxLayout(self)
         intro = QtWidgets.QLabel("Bare stepper + encoder on the bench: <b>train a controller for it</b> (below), "
                                  "simulate a test, run the same test on the real motor (Arduino bench sketch) and "
-                                 "compare. Select <b>Stepper Bench</b> in the model switcher to see it in 3D.")
+                                 "compare.")
         intro.setWordWrap(True)
         intro.setObjectName("muted")
         v.addWidget(intro)

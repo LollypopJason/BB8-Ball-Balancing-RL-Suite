@@ -70,6 +70,7 @@ def project_summary(path: str) -> dict:
                       "Head on tilting board, " + ("drive uphill" if cfg.head_board.task == "climb" else
                                                    "stay at start") if cfg.model_type == "head_board" else
                       f"BB-8, ball Ø {rc.ball_radius_m * 200:.0f} cm, zenith {rc.zenith_angle_deg:g}°"),
+            "model_type": cfg.model_type,
             "steps": cfg.training.total_timesteps,
             "uncertainty": cfg.uncertainty.percent}
 

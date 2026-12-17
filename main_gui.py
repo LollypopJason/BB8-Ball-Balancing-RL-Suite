@@ -1578,8 +1578,9 @@ class MainWindow(ProjectMixin, TrainingMixin, ExportMixin, SettingsHistoryMixin,
 
     def rebuild_sim(self):
         """(Re)create the interactive simulation from the current configuration."""
+        same_model = getattr(self, "_last_model_type", None) == self.cfg.model_type
         old_cam = (self.viewport.cam.distance, self.viewport.cam.azimuth, self.viewport.cam.elevation) \
-            if self.viewport.model is not None else None
+            if self.viewport.model is not None and same_model else None    # another model: its own camera
         try:
             if self.sim is not None and hasattr(self.sim, "close"):
                 self.sim.close()

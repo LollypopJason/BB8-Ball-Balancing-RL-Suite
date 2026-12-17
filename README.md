@@ -201,6 +201,8 @@ shows the project name and `*` for unsaved changes; closing or opening another p
 remember which project they belong to (shown in the start window). The app no longer restores "the last
 configuration" by itself: it opens the start window.
 
+<img src="docs/img/app/project_card.png" alt="Settings panel with the project card: trained model in this project, Simulate it / Continue training / Train new / Export" width="330" align="right">
+
 **Does this project have a trained model?** The card at the top of the settings panel always says it:
 
 * **✔ Trained model in this project** (green): the newest training session of this project for the selected
@@ -216,6 +218,8 @@ configuration" by itself: it opens the start window.
 Opening a project that has a trained model also asks right away: *Simulate it / Continue training / Just
 open*. The start window marks projects with *✔ trained model* or *not trained yet*. A run started before the
 project was first saved belongs to it once it is saved.
+
+<br clear="right">
 
 ### Motor acceleration limit
 <img src="docs/img/app/robot_settings.png" alt="Robot tab: masses, wheel encoders, motor data and the max wheel acceleration (changed values in blue)" width="330" align="right">

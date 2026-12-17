@@ -186,7 +186,7 @@ def read_project(path: str, workspace: Optional[str] = None) -> Optional[Session
                     "Notes": (sm.get("notes") or "")[:120]}
     if workspace:
         from model_status import project_models
-        ms = project_models(workspace, path)
+        ms = project_models(workspace, path, sm.get("model_type"))
         if ms:
             m = ms[0]
             info.has_best = bool(m.onnx)

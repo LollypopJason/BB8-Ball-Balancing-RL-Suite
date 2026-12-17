@@ -980,13 +980,19 @@ def _warm_start(model, cfg: AppConfig, msg_q, n_workers: int, ws: str) -> None:
     c = cfg.copy()
     if tc.curriculum:  # demonstrations at the curriculum's starting difficulty are cleaner
         c.disturbance.enabled = c.disturbance.enabled and tc.curriculum_start > 0
-    data = collect_teacher_dataset(c, tc.bc_samples, tc.bc_action_noise, workers=max(1, min(n_workers, 8)),
-                                   seed=tc.seed)
+    head = is_head_board_task(cfg)
+    if head:                                 # head on the board: its hand-written controller is the teacher
+        import head_board_env as H
+        data = H.teacher_dataset(c, min(tc.bc_samples, 60_000), tc.bc_action_noise, seed=tc.seed,
+                                 difficulty=tc.curriculum_start if tc.curriculum else 1.0)
+    else:
+        data = collect_teacher_dataset(c, tc.bc_samples, tc.bc_action_noise, workers=max(1, min(n_workers, 8)),
+                                       seed=tc.seed)
     log(f"Warm start: {len(data['X']):,} teacher samples from {int(data['E'].max()) + 1} episodes "
         f"in {time.time() - t0:.0f}s")
     _send(msg_q, {"type": "status", "state": "warm-start: behaviour cloning", "timesteps": 0})
     behaviour_clone(model, data, epochs=tc.bc_epochs, log_std=tc.bc_log_std, value_epochs=0, gamma=tc.gamma, log=log)
-    for rnd in range(tc.bc_dagger_rounds):
+    for rnd in range(0 if head else tc.bc_dagger_rounds):
         _send(msg_q, {"type": "status", "state": f"warm-start: DAgger round {rnd + 1}/{tc.bc_dagger_rounds}",
                       "timesteps": 0})
         extra = collect_teacher_dataset(c, max(1000, tc.bc_samples // 2), tc.bc_action_noise,
@@ -998,7 +1004,7 @@ def _warm_start(model, cfg: AppConfig, msg_q, n_workers: int, ws: str) -> None:
                         value_epochs=tc.value_warmup_epochs if rnd == tc.bc_dagger_rounds - 1 else 0,
                         gamma=tc.gamma, log=log)
         log(f"DAgger round {rnd + 1}: dataset {len(data['X']):,} samples")
-    if tc.bc_dagger_rounds == 0 and tc.value_warmup_epochs > 0:
+    if (head or tc.bc_dagger_rounds == 0) and tc.value_warmup_epochs > 0:
         behaviour_clone(model, data, epochs=0, log_std=tc.bc_log_std, value_epochs=tc.value_warmup_epochs,
                         gamma=tc.gamma, log=log)
     ev = evaluate_policy(SB3PolicyFn(model, cfg), cfg, episodes=3, difficulty=tc.curriculum_start if tc.curriculum else 1.0)
@@ -1043,10 +1049,11 @@ def _training_loop(cfg: AppConfig, msg_q, cmd_q, pause_ev, stop_ev, resume_path,
     hidden = list(cfg.network.hidden_layers)
     resumed = bool(resume_path and os.path.isfile(resume_path))
     warm = tc.warm_start == "bc_classical" and not resumed \
-        and not is_custom_task(cfg)              # the bench / head tasks are learned from scratch (no teacher)
+        and not is_bench_task(cfg)               # the bench is learned from scratch (no teacher)
     if is_head_board_task(cfg):
-        _send(msg_q, {"type": "log", "text": f"Head on tilting board, task '{cfg.head_board.task}': PPO from "
-                                             f"scratch, results in {ws}"})
+        _send(msg_q, {"type": "log", "text": f"Head on tilting board, task '{cfg.head_board.task}': "
+                                             + ("imitate the hand-written controller first, then PPO"
+                                                if warm else "PPO from scratch") + f", results in {ws}"})
     if is_bench_task(cfg):
         _send(msg_q, {"type": "log", "text": f"Stepper bench task '{cfg.bench_rl.task}': PPO from scratch, "
                                              f"results in {ws}"})

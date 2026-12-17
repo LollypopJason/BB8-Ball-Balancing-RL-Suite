@@ -201,6 +201,13 @@ class HeadBoardPanel(QtWidgets.QWidget):
         self.envs.valueChanged.connect(lambda n: self._set_training("n_envs", int(n)))
         self.envs.setToolTip("Simulations that run at the same time (about one per CPU core)")
         f.addRow("Parallel simulations", self.envs)
+        self.warm = QtWidgets.QCheckBox("First imitate the hand-written controller (warm start), then PPO")
+        self.warm.setChecked(tc.warm_start == "bc_classical")
+        self.warm.setToolTip("On: training first copies the hand-written controller (about a minute), then PPO "
+                             "improves on it. Off: PPO from random weights - on this task that did not learn in "
+                             "1 million steps (exploration throws the head around the board).")
+        self.warm.toggled.connect(lambda on: self._set_training("warm_start", "bc_classical" if on else "none"))
+        f.addRow(self.warm)
         self.curr = QtWidgets.QCheckBox("Start gentle (curriculum)")
         self.curr.setChecked(bool(tc.curriculum))
         self.curr.setToolTip("On: training starts with a smaller, slower board tilt and raises it each time the "
@@ -377,6 +384,9 @@ class HeadBoardPanel(QtWidgets.QWidget):
             else:
                 mw.log(f"Compare: {label} skipped (a network for another task)")
         net("Untrained network (0 steps)", self.untrained_path())
+        bc = os.path.join(task_workspace(cfg), "bc_policy.onnx")
+        if os.path.isfile(bc):
+            net("Imitation only (warm start, before PPO)", bc)
         seen = set()
         for m in sorted(project_models(os.path.abspath(cfg.workspace_dir), mw.project_path, "head_board"),
                         key=lambda m: m.steps):

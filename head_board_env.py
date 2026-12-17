@@ -44,6 +44,7 @@ POS_SCALES = [2.0, 2.0]
 ACTION_NAMES = ["motor1", "motor2", "motor3"]
 REWARD_FUNCTIONS = ("hold", "climb")
 PAD_R = 0.006                                 # radius of the contact pads at the wheel contact points
+FAR_PENALTY_CAP = 2.0                         # per step (0.2 x (e^(d/0.25) - 1) reaches it at d = 0.6 m)
 FREE_WHEEL_DRAG = 2.0                         # N per m/s at the rim: a stepper with its driver off (bearings, detent)
 
 
@@ -479,7 +480,10 @@ class HeadBoardEnv(gym.Env):
         dist = self.target_dist()
         t_hold = {"close": hb.hold_weight * math.exp(-dist / max(hb.hold_scale_m, 1e-6)),
                   "progress": hb.progress_weight * (self.prev_dist - dist),
-                  "far": -hb.far_penalty * (math.exp(dist / max(hb.far_scale_m, 1e-6)) - 1)}
+                  # exponential with distance, capped (uncapped, one wild exploration episode 1.8 m out cost
+                  # -260 a step and swamped what PPO could learn from all the others)
+                  "far": -min(hb.far_penalty * (math.exp(min(dist / max(hb.far_scale_m, 1e-6), 50.0)) - 1),
+                              FAR_PENALTY_CAP)}
         if dist < hb.overshoot_radius_m:                 # moving away from the target while already there
             t_hold["still"] = -hb.still_weight * float(np.mean(np.abs(self.prev_cmd)))   # and no creeping
             Rb = _rot(*self.ang)
@@ -686,6 +690,35 @@ def evaluate(policy: Callable, cfg: AppConfig, episodes: int = 8, seed: int = 77
     env = HeadBoardEnv(c, seed=seed, training=False)
     env.set_difficulty(difficulty)
     return summarize([run_episode(policy, env, seed + ep) for ep in range(episodes)], c)
+
+
+def teacher_dataset(cfg: AppConfig, n_samples: int, noise: float = 0.25, seed: int = 0,
+                    difficulty: float = 0.0) -> Dict[str, np.ndarray]:
+    """Warm start: the hand-written controller drives (its commands + noise, so the data also shows how to recover)
+    and labels every state with its clean command. X = normalised inputs as the network sees them."""
+    env = HeadBoardEnv(cfg, seed=seed, training=True)
+    env.set_difficulty(difficulty)
+    teacher = baseline(cfg)
+    rng = np.random.default_rng(seed)
+    X, Y, R, E = [], [], [], []
+    ep = 0
+    while len(X) < n_samples:
+        o, info = env.reset(seed=seed * 7919 + ep)
+        teacher.reset()
+        obs = info["obs_full"]
+        for _k in range(env.max_steps):
+            a = np.asarray(teacher(obs), np.float64)
+            X.append(o)
+            Y.append(a)
+            o, r, term, trunc, info = env.step(np.clip(a + rng.normal(0, noise, 3), -1, 1))
+            obs = info["obs_full"]
+            R.append(r)
+            E.append(ep)
+            if term or trunc or len(X) >= n_samples:
+                break
+        ep += 1
+    return {"X": np.asarray(X, np.float32), "Y": np.asarray(Y, np.float32), "R": np.asarray(R, np.float32),
+            "E": np.asarray(E, np.int64)}
 
 
 def make_head_board_env(config_dict: dict, rank: int = 0, seed: int = 0, training: bool = True):

@@ -694,7 +694,8 @@ def head_board_odometry_matrix(cfg: dict) -> np.ndarray:
 def run_head_board(policy, cfg: dict, args, here: str) -> None:
     """Physical test 'head only': the head on its wheels on a board people tilt by hand. Inputs by name, as the
     network lists them: imu_gx_rads.. (gyro), imu_ax_ms2.. (accel), imu_roll_rad.. (angles), pos_dx_m/pos_dy_m
-    (position - start, start frame, from the wheel encoders; blind to wheels that slip)."""
+    (head - target, start frame, from the wheel encoders; blind to wheels that slip). The target is --target X Y
+    (metres from the start, start frame; default the start itself)."""
     if args.sil:
         raise SystemExit("--head-board has no software-in-the-loop mode: test the network in the desktop app "
                          "(model 'Head only on tilting board')")
@@ -703,6 +704,8 @@ def run_head_board(policy, cfg: dict, args, here: str) -> None:
     # the wheel speed at |action| = 1 the network was trained with (head task: its own, lower scale)
     max_w = float((getattr(policy, "meta", None) or {}).get("max_cmd_rads", cfg["max_wheel_speed_rads"]))
     max_acc = float(cfg.get("max_wheel_accel_rads2", 0.0) or 0.0)
+    deadband = float((getattr(policy, "meta", None) or {}).get("cmd_deadband", 0.0))   # as in training
+    target = np.asarray(args.target if args.target else (0.0, 0.0), float)
     cutoff = math.radians(max(40.0, float(cfg.get("tilt_cutoff_deg", 35.0))))    # the board itself tilts ~30 deg
     print(f"Head on tilting board. Policy inputs: {policy.obs_names}\nPolicy outputs: {policy.action_names}")
     hw = RealHardware(cfg, args.dry_run)
@@ -739,9 +742,10 @@ def run_head_board(policy, cfg: dict, args, here: str) -> None:
             val = {"imu_gx_rads": gyro[0], "imu_gy_rads": gyro[1], "imu_gz_rads": gyro[2],
                    "imu_ax_ms2": acc[0], "imu_ay_ms2": acc[1], "imu_az_ms2": acc[2],
                    "imu_roll_rad": rpy[0], "imu_pitch_rad": rpy[1], "imu_yaw_rad": rpy[2],
-                   "pos_dx_m": odo[0], "pos_dy_m": odo[1]}
+                   "pos_dx_m": odo[0] - target[0], "pos_dy_m": odo[1] - target[1]}
             x = np.array([val[n] for n in policy.obs_names], np.float32)
             act = np.clip(np.asarray(policy(x), float)[:3], -1.0, 1.0)
+            act = np.where(np.abs(act) < deadband, 0.0, act)
             if max_acc > 0:
                 act = prev_cmd + np.clip(act - prev_cmd, -max_acc * dt / max_w, max_acc * dt / max_w)
             wheel_cmd = act * max_w

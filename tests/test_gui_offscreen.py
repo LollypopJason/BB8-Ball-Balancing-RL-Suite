@@ -553,7 +553,7 @@ def main():
     win.toggle_sim()
     assert wait_until(app, lambda: len(win.recorder) > 30, 30)
     win.toggle_sim()
-    assert "from start" in win.viewport.overlay
+    assert "from the target" in win.viewport.overlay
     patch_dialogs([os.path.join(TMP, "rewards_head.csv")])
     win.export_rewards_csv()
     head = next(_csv.reader(open(os.path.join(TMP, "rewards_head.csv"))))
@@ -592,7 +592,8 @@ def main():
         win._head_step(win.sim)
     assert "motors off" not in win.lbl_policy_badge.text()
     hp.level.setValue(0.0)
-    assert abs(win.sim.difficulty) < 1e-9 and "±6°" in hp.level_lbl.text(), hp.level_lbl.text()
+    lvl0 = f"±{win.cfg.head_board.max_tilt_deg * win.cfg.head_board.curriculum_start_frac:.0f}°"
+    assert abs(win.sim.difficulty) < 1e-9 and lvl0 in hp.level_lbl.text(), hp.level_lbl.text()
     hp.level.setValue(1.0)
     hp.same.setChecked(True)
     a0 = win.sim.ang.copy()
@@ -615,7 +616,7 @@ def main():
     hp.compare_dialog.save_csv(os.path.join(TMP, "compare.csv"))
     assert open(os.path.join(TMP, "compare.csv")).readline().startswith("controller,mean_survival_s")
     hp.compare_dialog.close()
-    assert "6 %" not in hp.curr_lbl.text() and "±6°" in hp.curr_lbl.text(), hp.curr_lbl.text()
+    assert lvl0 in hp.curr_lbl.text(), hp.curr_lbl.text()
     win.project_path = old_proj
     win.head_panel.model_path = None
     win.model_combo.setCurrentIndex(1)

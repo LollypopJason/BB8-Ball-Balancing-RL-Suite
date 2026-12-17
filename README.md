@@ -680,30 +680,40 @@ that people tilt by hand (*Flat surface design plan*, "head only, test 1"). Mode
 in the model switcher, settings in the **Head test** tab, results in `workspace/head_board_rl/`
 (`head_board_env.py`, `head_board_panel.py`).
 
-* **Two tasks** (the plan's two requirement paragraphs): **Stay at the start position** (default) and **Drive
-  uphill**. Inputs: the head's angular speed (gyro x/y/z), acceleration (x/y/z) and angle (roll/pitch/yaw); for
-  *stay* also the X/Y offset from the start (`pos_dx_m`, `pos_dy_m`, start frame). Outputs: three wheel speed
-  commands, as the main model.
+* **Two tasks** (from the plan's two requirement paragraphs, made so that a controller can make a difference):
+  * **Go to the target and hold it** (default): the plan's "stay at the start position", with a target that
+    starts 10–50 cm from the head (random direction, an orange disc on the board) and moves once per episode.
+    With the target at the start (*Target distance* 0 / 0) braked wheels are already perfect and there is nothing
+    to learn (see below); with a target, braked wheels stay 20–30 cm away. Inputs: the head's angular speed
+    (gyro x/y/z), acceleration (x/y/z) and angle (roll/pitch/yaw) and the X/Y offset of the head from the target
+    (`pos_dx_m`, `pos_dy_m`, start frame, from the wheel encoders). On the Jetson: `--target X Y` (m from the
+    start; default the start).
+  * **Drive uphill**: inputs IMU only. The board moves to a slope and **holds it for 6 s** (*Drive uphill: hold
+    each slope*), so there is an uphill to find; when the head is far out, the next slope points back to the
+    centre (as people tilting a board keep the head on it).
+  * Outputs: three wheel speed commands, as the main model. Commands below the **deadband** (3 % of max) are 0, in
+    training and on the Jetson: a network never outputs exactly 0, and 1 % of 12 rad/s is a 0.4 cm/s creep.
 * **Is the position known?** Yes, from the wheel encoders. Each omniwheel spins about its axis *m*
   (see the C++ guide), so on a flat surface it drives **tangentially** at radius R·sin(zenith) ≈ 0.13 m from the
   head's axis: a standard three-wheel holonomic drive. (wheel speeds) · r = A · (vx, vy, ωz); the runner inverts A
   and integrates with the IMU yaw. In the simulator this odometry stays within 2 cm of the truth while the head
   drives. **Its blind spot:** when the wheels *slip* (the board too steep for their grip), the head slides while
   the encoders read zero - it does not know it moved. The 3D view shows both distances.
-* **Board motion** as in the plan, except the tilt: **±20°** roll and pitch by default (the plan says ±30°, see the
+* **Board motion** as in the plan, except the tilt: **±15°** roll and pitch by default (the plan says ±30°, see the
   limits below; adjustable), a 2 × 2 m board, per axis a tilt speed ~ N(0, σ = 15)
   clipped to ±25, a new one every second and whenever an axis reaches its limit (then pointing back). The plan
   says rad/s; 15–25 rad/s would swing the board from −30° to +30° in about 0.04 s, so these are **°/s**
   (adjustable). **Training** starts gentle: the curriculum's first level is 30 % of the max tilt and tilt speed
-  (±6° with the default ±20°; *Head test → Training → Start gentle*, adjustable or off) and grows to the full
+  (±4.5° with the default ±15°; *Head test → Training → Start gentle*, adjustable or off) and grows to the full
   tilt as the head survives most episodes. So during the first training minutes the agents' board only tilts
-  ±6°; the 3D view always uses the *Board level* of its own (default 1 = full tilt).
+  a few degrees; the 3D view always uses the *Board level* of its own (default 1 = full tilt).
 * **Physical limits of this head** (shown live in the tab): the wheels push only tangentially, so holding against
   a slope needs tan α ≤ μ/2 - about **24°** with grip μ = 0.9; the centre of mass (≈ 12 cm above the wheel
   contacts with the default values) leaves the support triangle at about **28°**. The plan's ±30° on both axes is
-  a slope of up to 39°: no controller can keep the head in place there, hence the default of ±20° (a slope of up
-  to 27° when both axes are at their limit at once - still past the grip limit in that corner, which the tab
-  flags; the curriculum stops where it fails). In the simulator
+  a slope of up to 39°: no controller can keep the head in place there. With ±20° both axes at their limit are a
+  27° slope, still past the grip limit: then 4–5 of 6 runs end in a slide whatever the controller (measured with
+  *Compare controllers*), which hides any difference between controllers. Hence the default **±15°** (21° at
+  most, under the grip limit); the tab flags settings past the limit. In the simulator
   held wheels keep the head within 1 cm on 15° (2 s), it starts sliding around 20–24°.
 * **Wheel model**: the steppers follow their command (with *Max wheel acceleration*); each wheel's traction is
   solved so it does not slip, capped at grip × its normal force; the rollers slide freely sideways.
@@ -711,15 +721,15 @@ in the model switcher, settings in the **Head test** tab, results in `workspace/
   robot's 45 rad/s: on the robot's scale PPO's exploration alone drove the head at ~0.5 m/s and off the board.
   The exported network carries the scale and the Jetson runner uses it.
 * **Rewards** (both computed every step, see the reward CSV):
-  * *stay*: `w·e^(−d/0.1 m)` (closeness first) + progress towards the start (per m) − a slight overshoot
-    penalty (moving away from the start while within 5 cm) − `0.2·(e^(d/0.25 m) − 1)` (exponential with distance).
+  * *target* (d = distance to the target): `w·e^(−d/0.1 m)` (closeness first) + progress towards the target (per
+    m) − a slight overshoot penalty (moving away from the target while within 5 cm) − within 5 cm `2 · mean
+    |command|` (hold still, no creep) − `0.2·(e^(d/0.25 m) − 1)` (exponential with distance).
   * *climb*: `20 · (height gained by driving, m/s)` - negative when going down; halved below 0.05 m/s;
     − `0.05·(e^(0.5·Δv/0.01 m/s) − 1)` above 0.15 m/s, **capped at the fall penalty per step** (uncapped it
     reached −10⁸ in one step when the head slid at 0.6 m/s).
   * both: −50 and the episode ends when the head tips over (> 45° to the board) or leaves the board.
-* **What to expect from training**: with the board gently tilting, standing still with the wheels braked already
-  scores well (the hand-written controller and an untrained network score ~98 at the easiest level); the network
-  has to learn to keep that while the board gets steeper. Watch it in the 3D view: **▶ Simulate it** on the model
+* **What to expect from training**: the network has to learn to drive to the target on a tilting board and stop
+  there (braked wheels: ~70, hand-written controller: ~92 at full tilt). Watch it in the 3D view: **▶ Simulate it** on the model
   card (or *Head test → 3D view driven by → Trained network*).
 * **3D view and verification** (Head test tab): *3D view driven by*: the trained network of this project, the
   **untrained network** (exactly what training starts from: same inputs, 0 steps), any network file (e.g. a
@@ -740,7 +750,7 @@ in the model switcher, settings in the **Head test** tab, results in `workspace/
 * **Contacts**: the wheel pads are stiff contacts on a 6 cm board (they stay within 0.5 mm of the surface) and the
   episode ends as soon as a wheel leaves the board, before the head can swing over the edge and under the board.
 * **Training plots** for this model: *Head tilt on the board* is how much the head rocks on its wheels (episode
-  mean), not the board angle; *Distance from the start position* at the episode end. The first point appears when
+  mean), not the board angle; *Distance from the target* at the episode end. The first point appears when
   the first 20 s episode ends.
 * **On the Jetson**: export the network (**Export…** on the model card, or *File → Export → Best policy (.onnx)*
   with this model selected - both take this project's trained head network), copy

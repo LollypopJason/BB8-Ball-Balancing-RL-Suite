@@ -1844,7 +1844,7 @@ class MainWindow(ProjectMixin, TrainingMixin, ExportMixin, SettingsHistoryMixin,
         o, r, term, trunc, info = s.step(a)
         self._head_obs = info["obs_full"]
         ob = info["obs_full"]
-        d = float(np.linalg.norm(np.array(info["pos_board"]) - s.start_board))
+        d = s.target_dist()
         vals = {"tilt_deg": math.degrees(s.head_tilt_on_board()), "roll_deg": info["board_deg"][0],
                 "pitch_deg": info["board_deg"][1], "gx": ob[0], "gy": ob[1], "gz": ob[2],
                 "cmd1": info["wheel_cmd"][0], "cmd2": info["wheel_cmd"][1], "cmd3": info["wheel_cmd"][2],
@@ -1854,8 +1854,8 @@ class MainWindow(ProjectMixin, TrainingMixin, ExportMixin, SettingsHistoryMixin,
         vals.update(step_values(r, info["reward_all"], info["reward_terms_all"]))
         self.recorder.add(info["time"], s.data.qpos, s.data.mocap_pos, vals)
         self.viewport.overlay = (f"board roll {info['board_deg'][0]:+5.1f}°  pitch {info['board_deg'][1]:+5.1f}° | "
-                                 f"{d * 100:5.1f} cm from start (odometry "
-                                 f"{np.linalg.norm(info['odometry']) * 100:5.1f} cm) | {info['speed']:.2f} m/s")
+                                 f"{d * 100:5.1f} cm from the target (odometry "
+                                 f"{np.linalg.norm(np.asarray(info['odometry']) - s.target) * 100:5.1f} cm) | {info['speed']:.2f} m/s")
         if term or trunc:
             st = info.get("episode_stats", {})
             self.log(f"Head episode end: {'FELL / off the board' if st.get('fallen') else 'time'} after "

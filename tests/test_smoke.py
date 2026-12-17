@@ -1244,7 +1244,28 @@ def test_head_board_verification_controllers():
     raw = H.evaluate(H.RawController(), c, episodes=2, difficulty=1.0, seed=5)
     held = H.evaluate(H.HeldController(), c, episodes=2, difficulty=1.0, seed=5)
     assert raw["mean_survival_s"] < held["mean_survival_s"] and raw["falls"] == 2, (raw, held)
-    assert held["board_max_deg"] > 15.0                                  # the 3D view / compare reach max tilt
+    assert held["board_max_deg"] > c.head_board.max_tilt_deg - 0.5      # the 3D view / compare reach max tilt
+    # the tasks leave room for a controller: go to the target (held wheels stay where they are) and climb
+    hand = H.evaluate(H.baseline(c), c, episodes=2, difficulty=1.0, seed=5)
+    assert held["mean_drift_m"] > 0.15 and hand["mean_drift_m"] < 0.6 * held["mean_drift_m"], (held, hand)
+    assert hand["score"] > held["score"] + 10
+    cc = c.copy()
+    cc.head_board.task = "climb"
+    up = H.evaluate(H.baseline(cc), cc, episodes=2, difficulty=1.0, seed=5)
+    still = H.evaluate(H.HeldController(), cc, episodes=2, difficulty=1.0, seed=5)
+    assert up["mean_climb_ms"] > 0.008 > abs(still["mean_climb_ms"]) and up["score"] > still["score"], (up, still)
+    # the target: observed as head - target; it moves once; the deadband zeroes tiny commands
+    e = H.HeadBoardEnv(c, seed=0, training=False)
+    _o, info = e.reset(seed=3)
+    r0 = np.linalg.norm(e.target)
+    assert c.head_board.target_min_m - 1e-9 <= r0 <= c.head_board.target_max_m + 1e-9
+    assert np.allclose(info["obs_full"][9:11], -e.target, atol=1e-9) and len(e.target_times) == 1
+    t0 = e.target.copy()
+    _o, _r, _te, _tr, info = e.step(np.full(3, 0.02))
+    assert np.allclose(info["wheel_cmd"], 0.0)                           # below the deadband
+    while e.target_times:
+        e.step(np.zeros(3))
+    assert not np.allclose(e.target, t0)
     env = H.HeadBoardEnv(c, seed=0, training=False)
     c.head_board.curriculum_start_frac = 0.5
     env.set_difficulty(0.0)

@@ -621,7 +621,7 @@ class TrainingPlots(QtWidgets.QWidget):
         if bench_task == "head_board":
             titles.update(survival_s="Survival time [s] (full episode = did not fall / slide off)",
                           mean_tilt_deg="Head tilt on the board, episode mean [deg] (not the board angle)",
-                          final_target_dist="Distance from the start position at episode end [m]")
+                          final_target_dist="Distance from the target at episode end [m]")
         elif bench_task:
             titles.update(survival_s="Time until stall [s] (full episode = no lost steps)",
                           mean_tilt_deg=f"Mean tracking error [{unit}]",

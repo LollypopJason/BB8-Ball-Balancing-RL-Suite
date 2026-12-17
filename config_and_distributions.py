@@ -578,12 +578,21 @@ class HeadBoardConfig:
     design plan (Olivier)."""
     task: str = "hold"                      # "hold" = stay at the start position (encoder odometry) | "climb" = uphill
     board_size_m: float = 2.0               # square board
-    max_tilt_deg: float = 20.0              # roll and pitch range +- (the plan: 30; this head holds ~24 deg, tips
-                                            # at ~28 deg - see the Head test tab; 20 per axis is up to 27 combined)
+    max_tilt_deg: float = 15.0              # roll and pitch range +- (the plan: 30; this head holds ~24 deg, tips
+                                            # at ~28 deg; 15 per axis is up to 21 combined: under the grip limit)
     rate_sigma_degs: float = 15.0           # tilt rate ~ N(0, sigma), per axis   (the plan says rad/s: that would
     rate_clip_degs: float = 25.0            # clipped to +-this                    swing +-30 deg in 0.04 s -> deg/s)
     rate_change_s: float = 1.0              # new rates every this long, and whenever an axis reaches its limit
     episode_s: float = 20.0
+    # 'hold' = go to a target and hold it there: the target starts this far from the head (random direction) and
+    # moves target_moves times per episode (0 / 0 = the plan's "stay at the start position")
+    target_min_m: float = 0.10
+    target_max_m: float = 0.50
+    target_moves: int = 1
+    cmd_deadband: float = 0.03              # |action| below this -> 0 (a network never outputs exactly 0: no creep)
+    still_weight: float = 2.0               # within overshoot_radius of the target: - this x mean |wheel command|
+    climb_slope_hold_s: float = 6.0         # 'climb': the board moves to a slope and holds it this long (uphill is
+                                            # findable), pointing back to the centre when the head is far out
     curriculum_start_frac: float = 0.3      # training starts with this share of max tilt / tilt speed and grows to
                                             # all of it as the head succeeds (curriculum off: all of it at once)
     wheel_grip: float = 0.9                 # omniwheel roller grip on the board (friction coefficient)

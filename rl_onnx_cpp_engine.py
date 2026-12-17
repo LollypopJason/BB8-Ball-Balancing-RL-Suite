@@ -169,8 +169,11 @@ def _task_meta(cfg: AppConfig) -> dict:
         return {"task": f"head_board_{cfg.head_board.task}", "control_hz": float(cfg.robot.control_hz),
                 "max_cmd_rads": float(cfg.head_board.max_wheel_speed_rads),
                 "max_wheel_accel_rads2": float(getattr(cfg.robot, "max_wheel_accel_rads2", 0.0) or 0.0),
-                "usage": "wheel_cmd_rads = action * max_cmd_rads; inputs: IMU gyro, accel, roll/pitch/yaw"
-                         + ("" if cfg.head_board.task == "climb" else ", position - start from encoder odometry")}
+                "cmd_deadband": float(cfg.head_board.cmd_deadband),
+                "usage": "action: |a| < cmd_deadband -> 0; wheel_cmd_rads = action * max_cmd_rads; inputs: IMU "
+                         "gyro, accel, roll/pitch/yaw"
+                         + ("" if cfg.head_board.task == "climb" else
+                            ", pos_dx_m/pos_dy_m = head - target (start frame, encoder odometry)")}
     if not is_bench_task(cfg):
         k = max(1, int(getattr(cfg.network, "obs_history", 1) or 1))
         return {

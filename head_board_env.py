@@ -138,6 +138,7 @@ def build_xml(cfg: AppConfig) -> str:
         <geom name="board" type="box" size="{half} {half} 0.03" pos="0 0 -0.03" material="wood"
               friction="1 0.005 0.0001"/>
         <site name="start" type="cylinder" size="0.03 0.0006" pos="0 0 0.0006" rgba="0.1 0.6 1 1"/>
+        <site name="target" type="cylinder" size="0.045 0.0008" pos="0 0 0.0008" rgba="1 0.45 0.1 0.9"/>
       </body>
     </body>
     <body name="head" pos="0 0 0.001">
@@ -208,6 +209,7 @@ class HeadBoardEnv(gym.Env):
         self.head_d = m.jnt_dofadr[jid("head_free")]
         self.head_bid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, "head")
         self.board_gid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_GEOM, "board")
+        self.target_sid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_SITE, "target")
         self.pad_gid = [mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_GEOM, f"pad{i}") for i in range(3)]
         sid = lambda n: m.sensor_adr[mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_SENSOR, n)]
         self.s_quat, self.s_gyro, self.s_acc = sid("imu_quat"), sid("imu_gyro"), sid("imu_accel")
@@ -242,6 +244,7 @@ class HeadBoardEnv(gym.Env):
         self.rate_sigma = math.radians(hb.rate_sigma_degs) * k
         self.rate_clip = math.radians(hb.rate_clip_degs)
         self.ang = np.zeros(2)                    # board roll, pitch [rad]
+        self.ang_goal = np.zeros(2)               # 'climb': the slope the board moves to
         self.rate = np.zeros(2)
         self.next_change = 0.0
         self.grip = hb.wheel_grip * float(rng.uniform(1.0 - 0.2 * dif, 1.0 + 0.1 * dif))
@@ -269,14 +272,47 @@ class HeadBoardEnv(gym.Env):
             self._substep(np.zeros(3))
         self.data.time, self.t, self.next_change = 0.0, 0.0, 0.0
         self.start_board = self.pos_board()
-        self.prev_dist = 0.0
+        self.target = np.zeros(2)                 # target - start, start frame (= board frame: the head starts yaw 0)
+        self.target_times = []
+        if hb.task != "climb" and hb.target_max_m > 0:
+            self._new_target()
+            n = max(0, int(hb.target_moves))
+            self.target_times = [hb.episode_s * (k + 1) / (n + 1) for k in range(n)]
+        self.prev_dist = self.target_dist()
         self.odo = np.zeros(2)
         self.yaw0: Optional[float] = None
         obs = self._observe()
         return self._norm(obs), {"obs_full": obs}
 
     # ------------------------------------------------------------------ physics
+    def _new_slope(self) -> None:
+        """'climb': a new slope to drive up - random, or (head far from the centre) one whose uphill points back
+        to the centre, as people tilting a board keep the head on it."""
+        rng, hb = self._rng, self.cfg.head_board
+        p = self.pos_board() if hasattr(self, "start_board") else np.zeros(2)
+        if np.linalg.norm(p) > 0.25 * hb.board_size_m:
+            ang = math.atan2(-p[1], -p[0]) + rng.uniform(-0.6, 0.6)
+        else:
+            ang = rng.uniform(-math.pi, math.pi)
+        s = self.tilt_max * rng.uniform(0.4, 1.0)
+        # board height z ~ y*roll - x*pitch: uphill (ux, uy) at slope s -> pitch = -s*ux, roll = s*uy
+        self.ang_goal = np.clip([s * math.sin(ang), -s * math.cos(ang)], -self.tilt_max, self.tilt_max)
+
     def _apply_board(self, dt: float) -> None:
+        if self.cfg.head_board.task == "climb":
+            if self.t >= self.next_change:
+                self._new_slope()
+                self.next_change = self.t + self.cfg.head_board.climb_slope_hold_s
+            if self.next_change > 1e8:                   # the head settles on its pads: the board stays level
+                self.rate = np.zeros(2)
+            elif dt > 0:                                 # towards the slope at the tilt speed, then hold it
+                err = self.ang_goal - self.ang
+                self.rate = np.clip(err / max(dt, 1e-9), -self.rate_sigma, self.rate_sigma)
+                self.ang += self.rate * dt
+            d = self.data
+            d.qpos[self.qx], d.qpos[self.qy] = self.ang
+            d.qvel[self.vx], d.qvel[self.vy] = self.rate
+            return
         if dt > 0:
             self.ang += self.rate * dt
             for i in range(2):
@@ -367,6 +403,26 @@ class HeadBoardEnv(gym.Env):
         Rb = _rot(*self.ang)
         return (Rb.T @ self.data.xpos[self.head_bid])[:2].copy()
 
+    def _new_target(self) -> None:
+        hb, rng = self.cfg.head_board, self._rng
+        lo, hi = sorted((max(0.0, hb.target_min_m), max(0.0, hb.target_max_m)))
+        lim = hb.board_size_m / 2 - 0.25                  # inside the board, away from its edges
+        for _ in range(20):
+            r, a = rng.uniform(lo, hi), rng.uniform(-math.pi, math.pi)
+            tgt = self.odo_true() + r * np.array([math.cos(a), math.sin(a)])
+            if np.all(np.abs(self.start_board + tgt) < lim):
+                break
+        self.target = np.clip(self.start_board + tgt, -lim, lim) - self.start_board
+        self.model.site_pos[self.target_sid, :2] = self.start_board + self.target
+
+    def odo_true(self) -> np.ndarray:
+        """True head position - start (board frame)."""
+        return self.pos_board() - self.start_board
+
+    def target_dist(self) -> float:
+        """True distance from the head to the target [m] (to the start position when there is no target)."""
+        return float(np.linalg.norm(self.odo_true() - getattr(self, "target", np.zeros(2))))
+
     def wheel_off_board(self) -> bool:
         """A wheel left the board surface (past an edge): the episode ends there, before the head can hang
         over the edge and swing under the board."""
@@ -399,8 +455,8 @@ class HeadBoardEnv(gym.Env):
             self.odo += self.dt_ctrl * np.array([math.cos(a) * v[0] - math.sin(a) * v[1],
                                                  math.sin(a) * v[0] + math.cos(a) * v[1]])
         obs = np.concatenate([gyro, acc, rpy])
-        if self.cfg.head_board.task != "climb":
-            obs = np.concatenate([obs, self.odo])
+        if self.cfg.head_board.task != "climb":                 # head - target, from the encoders (start frame)
+            obs = np.concatenate([obs, self.odo - getattr(self, "target", np.zeros(2))])
         return obs.astype(np.float64)
 
     def _norm(self, obs: np.ndarray) -> np.ndarray:
@@ -420,13 +476,14 @@ class HeadBoardEnv(gym.Env):
         if speed > hb.fast_speed_ms:                     # exponential per 0.01 m/s, capped at the fall penalty
             x = min(hb.fast_growth * (speed - hb.fast_speed_ms) / 0.01, 50.0)   # (e^22 at 0.6 m/s otherwise)
             t_climb["too_fast"] = -min(hb.fast_penalty * (math.exp(x) - 1), hb.fall_penalty)
-        dist = float(np.linalg.norm(self.pos_board() - self.start_board))
+        dist = self.target_dist()
         t_hold = {"close": hb.hold_weight * math.exp(-dist / max(hb.hold_scale_m, 1e-6)),
                   "progress": hb.progress_weight * (self.prev_dist - dist),
                   "far": -hb.far_penalty * (math.exp(dist / max(hb.far_scale_m, 1e-6)) - 1)}
-        if dist < hb.overshoot_radius_m:                 # moving away from the start while already there
+        if dist < hb.overshoot_radius_m:                 # moving away from the target while already there
+            t_hold["still"] = -hb.still_weight * float(np.mean(np.abs(self.prev_cmd)))   # and no creeping
             Rb = _rot(*self.ang)
-            away = Rb[:, :2] @ (self.pos_board() - self.start_board)
+            away = Rb[:, :2] @ (self.odo_true() - self.target)
             n = np.linalg.norm(away)
             if n > 1e-6:
                 t_hold["overshoot"] = -hb.overshoot_weight * max(0.0, float(v @ (away / n)))
@@ -440,6 +497,11 @@ class HeadBoardEnv(gym.Env):
     def step(self, action):
         rc = self.cfg.robot
         a = np.clip(np.asarray(action, dtype=np.float64).ravel()[:3], -1.0, 1.0)
+        a = np.where(np.abs(a) < self.cfg.head_board.cmd_deadband, 0.0, a)   # same on the Jetson runner
+        if self.target_times and self.t >= self.target_times[0]:              # the target moves
+            self.target_times.pop(0)
+            self._new_target()
+            self.prev_dist = self.target_dist()
         lim = float(getattr(rc, "max_wheel_accel_rads2", 0.0) or 0.0)
         if lim > 0:                                       # same acceleration limit as the robot / Jetson runner
             da = lim * self.dt_ctrl / max(max_cmd(self.cfg), 1e-6)
@@ -516,7 +578,8 @@ class HeadBoardEnv(gym.Env):
 
 # ============================================================================ hand-written baselines
 class HoldController:
-    """Back to the start: speed towards it proportional to the odometry offset (<= 0.12 m/s), no yaw."""
+    """To the target (the start when there is none): speed towards it proportional to the odometry offset
+    (<= 0.12 m/s), no yaw."""
 
     def __init__(self, cfg: AppConfig, gain: float = 2.0, vmax: float = 0.12):
         self.cfg, self.gain, self.vmax = cfg, gain, vmax
@@ -541,7 +604,7 @@ class HoldController:
 
 
 class ClimbController:
-    """Uphill at a fixed speed: the uphill direction in the head frame from the measured gravity (accelerometer)."""
+    """Uphill at a fixed speed: the uphill direction in the head frame from the IMU's roll and pitch."""
 
     def __init__(self, cfg: AppConfig, speed: float = 0.10):
         self.cfg, self.speed = cfg, speed
@@ -551,9 +614,10 @@ class ClimbController:
         pass
 
     def __call__(self, obs: np.ndarray) -> np.ndarray:
-        g = np.asarray(obs[3:5], float)                   # specific force: points "up the slope" in x/y
-        n = np.linalg.norm(g)
-        if n < 0.3:                                       # board (almost) flat: stand still
+        r, p = float(obs[6]), float(obs[7])               # IMU roll / pitch (clean; the accelerometer shakes with
+        g = np.array([-math.sin(p), math.sin(r) * math.cos(p)])   # the wheel contacts): world "up" in the head
+        n = np.linalg.norm(g)                             # frame, its x/y part points up the slope
+        if n < math.sin(math.radians(2.0)):               # board (almost) flat: stand still
             return np.zeros(3)
         v = self.speed * g / n
         rc = self.cfg.robot
@@ -603,7 +667,7 @@ def summarize(stats: List[Dict[str, float]], cfg: AppConfig) -> Dict[str, float]
     falls = sum(int(st["fallen"]) for st in stats)
     frac = mean("survival_s") / cfg.head_board.episode_s
     if cfg.head_board.task == "climb":
-        score = 100.0 * frac - 30.0 * falls / n + 400.0 * mean("mean_climb_ms")
+        score = 100.0 * frac - 30.0 * falls / n + 1000.0 * mean("mean_climb_ms")   # 1 cm/s up = +10
     else:
         score = 100.0 * frac - 30.0 * falls / n - 100.0 * mean("mean_dist_m")
     return {"mean_survival_s": mean("survival_s"), "max_episode_s": cfg.head_board.episode_s, "falls": falls,

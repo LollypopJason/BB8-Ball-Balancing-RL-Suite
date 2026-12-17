@@ -21,17 +21,24 @@ FIELDS = [
                ("rate_sigma_degs", "Tilt speed σ", 0.0, 90.0, 1.0, 1, "°/s"),
                ("rate_clip_degs", "Tilt speed limit", 0.0, 120.0, 1.0, 1, "°/s"),
                ("rate_change_s", "New tilt speed every", 0.1, 10.0, 0.1, 2, "s"),
+               ("climb_slope_hold_s", "Drive uphill: hold each slope", 0.5, 60.0, 0.5, 1, "s"),
                ("episode_s", "Episode length", 2.0, 120.0, 1.0, 1, "s"),
                ("wheel_grip", "Wheel grip μ", 0.1, 2.0, 0.05, 2, ""),
-               ("max_wheel_speed_rads", "Max wheel speed (action = 1)", 1.0, 60.0, 1.0, 1, "rad/s")]),
-    ("Hold reward (stay at the start)", [("hold_weight", "Closeness weight", 0.0, 100.0, 0.1, 3, ""),
+               ("max_wheel_speed_rads", "Max wheel speed (action = 1)", 1.0, 60.0, 1.0, 1, "rad/s"),
+               ("cmd_deadband", "Command deadband (|action| below → 0)", 0.0, 0.3, 0.01, 2, "")]),
+    ("Target (go to the target and hold it)", [("target_min_m", "Target distance from", 0.0, 0.9, 0.05, 2, "m"),
+                                               ("target_max_m", "Target distance to", 0.0, 0.9, 0.05, 2, "m"),
+                                               ("target_moves", "Target moves per episode", 0, 10, 1, 0, "")]),
+    ("Hold reward (go to the target and hold it)", [("hold_weight", "Closeness weight", 0.0, 100.0, 0.1, 3, ""),
                                          ("hold_scale_m", "Closeness scale", 0.01, 2.0, 0.01, 3, "m"),
                                          ("progress_weight", "Progress (per m)", 0.0, 1000.0, 1.0, 2, ""),
                                          ("overshoot_weight", "Overshoot penalty (per m/s)", 0.0, 100.0, 0.1, 3, ""),
                                          ("overshoot_radius_m", "Overshoot radius", 0.0, 1.0, 0.01, 3, "m"),
                                          ("far_penalty", "Distance penalty × (e^(d/scale) − 1)", 0.0, 100.0, 0.05, 3,
                                           ""),
-                                         ("far_scale_m", "Distance penalty scale", 0.01, 2.0, 0.01, 3, "m")]),
+                                         ("far_scale_m", "Distance penalty scale", 0.01, 2.0, 0.01, 3, "m"),
+                                         ("still_weight", "At the target: penalty per mean |command|", 0.0, 50.0,
+                                          0.1, 2, "")]),
     ("Climb reward (drive uphill)", [("climb_weight", "Climb weight (per m/s up)", 0.0, 1000.0, 1.0, 2, ""),
                                      ("slow_speed_ms", "Too slow below (reward halved)", 0.0, 1.0, 0.01, 3, "m/s"),
                                      ("fast_speed_ms", "Too fast above", 0.0, 2.0, 0.01, 3, "m/s"),
@@ -81,10 +88,12 @@ class HeadBoardPanel(QtWidgets.QWidget):
         g = QtWidgets.QGroupBox("Task")
         f = QtWidgets.QFormLayout(g)
         self.task = QtWidgets.QComboBox()
-        self.task.addItem("Stay at the start position (encoder odometry)", "hold")
+        self.task.addItem("Go to the target and hold it (encoder odometry)", "hold")
         self.task.addItem("Drive uphill (IMU only)", "climb")
         self.task.setCurrentIndex(max(0, self.task.findData(hb.task)))
-        self.task.setToolTip("Hold: inputs IMU + the X/Y offset from the start (from the wheel encoders).\n"
+        self.task.setToolTip("Hold: inputs IMU + the X/Y offset of the head from the target (wheel encoders). "
+                             "The target starts 10-50 cm away and moves once per episode (Target group; 0 / 0 = "
+                             "stay at the start position).\n"
                              "Climb: inputs IMU only. Both reward functions are computed every step (reward CSV).")
         self.task.currentIndexChanged.connect(self._task_changed)
         f.addRow("Task", self.task)
@@ -225,7 +234,8 @@ class HeadBoardPanel(QtWidgets.QWidget):
         return g
 
     def _set(self, attr, val):
-        setattr(self.mw.cfg.head_board, attr, float(val))
+        cur = getattr(self.mw.cfg.head_board, attr)
+        setattr(self.mw.cfg.head_board, attr, int(round(val)) if isinstance(cur, int) else float(val))
         self.mw.mark_dirty()
         self._update_limits()
         if hasattr(self, "level_lbl"):

@@ -583,6 +583,39 @@ def main():
     assert win.trained_model_path() == os.path.join(sd, "best_policy.onnx")
     if win.sim_running:
         win.toggle_sim()
+    # verification: every driver works in the 3D view; 'no controller' frees the wheels; same board motion
+    hp = win.head_panel
+    for key in ("raw", "zero", "initial", "baseline", "best"):
+        hp.driver.setCurrentIndex(hp.driver.findData(key))
+        hp._driver_changed()
+        assert win.sim.wheels_free == (key == "raw"), key
+        win._head_step(win.sim)
+    assert "motors off" not in win.lbl_policy_badge.text()
+    hp.level.setValue(0.0)
+    assert abs(win.sim.difficulty) < 1e-9 and "±6°" in hp.level_lbl.text(), hp.level_lbl.text()
+    hp.level.setValue(1.0)
+    hp.same.setChecked(True)
+    a0 = win.sim.ang.copy()
+    for _ in range(20):
+        win._head_step(win.sim)
+    first = win.sim.ang.copy()
+    win.rebuild_sim()
+    for _ in range(20):
+        win._head_step(win.sim)
+    assert np.allclose(first, win.sim.ang) and np.allclose(a0, 0.0), (first, win.sim.ang)
+    hp.same.setChecked(False)
+    labels = [lb for lb, _c in hp.compare_runs()]
+    assert labels[:4] == ["No controller (motors off, wheels free)", "Motors on, wheels held still",
+                          "Hand-written controller", "Untrained network (0 steps)"], labels
+    assert any(lb.startswith("Trained ") for lb in labels), labels
+    hp.episodes.setValue(1)
+    hp.compare()
+    rows = hp.last_compare
+    assert len(rows) == len(labels) and rows[0][1]["falls"] == 1, rows[0]
+    hp.compare_dialog.save_csv(os.path.join(TMP, "compare.csv"))
+    assert open(os.path.join(TMP, "compare.csv")).readline().startswith("controller,mean_survival_s")
+    hp.compare_dialog.close()
+    assert "6 %" not in hp.curr_lbl.text() and "±6°" in hp.curr_lbl.text(), hp.curr_lbl.text()
     win.project_path = old_proj
     win.head_panel.model_path = None
     win.model_combo.setCurrentIndex(1)

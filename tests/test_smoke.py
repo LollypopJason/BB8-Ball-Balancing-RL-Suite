@@ -1231,3 +1231,35 @@ def test_project_trained_model_status():
     c.training.total_timesteps *= 2                            # a longer run does not change the task
     assert changed_tabs(c, sd) == ["Head test"]
     assert project_models(tmp, proj, "bb8") == []              # another model type of the same project
+
+
+def test_head_board_verification_controllers():
+    """'No controller' (motors off) vs. held wheels on the same board motion: the head rolls away without its
+    motors; the curriculum's first level is a set share of the max tilt; the episode ends when a wheel leaves
+    the board (the head can not swing under it); pads do not sink into the board."""
+    import math
+    import head_board_env as H
+    c = default_config()
+    c.model_type = "head_board"
+    raw = H.evaluate(H.RawController(), c, episodes=2, difficulty=1.0, seed=5)
+    held = H.evaluate(H.HeldController(), c, episodes=2, difficulty=1.0, seed=5)
+    assert raw["mean_survival_s"] < held["mean_survival_s"] and raw["falls"] == 2, (raw, held)
+    assert held["board_max_deg"] > 15.0                                  # the 3D view / compare reach max tilt
+    env = H.HeadBoardEnv(c, seed=0, training=False)
+    c.head_board.curriculum_start_frac = 0.5
+    env.set_difficulty(0.0)
+    env.reset(seed=0)
+    assert abs(math.degrees(env.tilt_max) - 0.5 * c.head_board.max_tilt_deg) < 1e-6
+    env.set_difficulty(1.0)
+    env.reset(seed=0)
+    assert abs(math.degrees(env.tilt_max) - c.head_board.max_tilt_deg) < 1e-6
+    assert not env.wheel_off_board()
+    env.data.qpos[env.head_q:env.head_q + 2] = [c.head_board.board_size_m / 2 - 0.05, 0.0]   # a wheel past the edge
+    import mujoco
+    mujoco.mj_forward(env.model, env.data)
+    assert env.wheel_off_board()
+    env.reset(seed=0)
+    for _ in range(100):                                                 # standing: pads stay on the surface
+        env.step(np.zeros(3))
+    Rb = H._rot(*env.ang)
+    assert min((Rb.T @ env.data.geom_xpos[g])[2] for g in env.pad_gid) > H.PAD_R - 0.001

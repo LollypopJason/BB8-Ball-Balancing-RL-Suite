@@ -44,6 +44,7 @@ POS_SCALES = [2.0, 2.0]
 ACTION_NAMES = ["motor1", "motor2", "motor3"]
 REWARD_FUNCTIONS = ("hold", "climb")
 PAD_R = 0.006                                 # radius of the contact pads at the wheel contact points
+FREE_WHEEL_DRAG = 2.0                         # N per m/s at the rim: a stepper with its driver off (bearings, detent)
 
 
 def max_cmd(cfg: AppConfig) -> float:
@@ -99,7 +100,8 @@ def build_xml(cfg: AppConfig) -> str:
     pads, wheels = [], []
     for i, (pi, ti) in enumerate(zip(p, t)):
         pads.append(f'<geom name="pad{i}" type="sphere" size="{PAD_R}" pos="{pi[0]:.5f} {pi[1]:.5f} {PAD_R}" '
-                    f'friction="0.03 0.002 0.0001" priority="1" rgba="0.15 0.15 0.15 1"/>')   # rollers: free sideways
+                    f'friction="0.03 0.002 0.0001" priority="1" solref="0.004 1" solimp="0.95 0.99 0.001" '
+                    f'rgba="0.15 0.15 0.15 1"/>')       # stiff: a 6 mm pad must not sink into the board   # rollers: free sideways
         # visual wheel: a disc whose axle is the tangent's normal in the plane (spins about m), tilted like on the ball
         n = np.array([math.sin(th) * pi[0] / L, math.sin(th) * pi[1] / L, math.cos(th)])
         tt = np.array([ti[0], ti[1], 0.0])
@@ -133,7 +135,7 @@ def build_xml(cfg: AppConfig) -> str:
       <body name="board">
         <joint name="tilt_y" type="hinge" axis="0 1 0" limited="false"/>
         <inertial pos="0 0 -0.01" mass="50" diaginertia="17 17 33"/>
-        <geom name="board" type="box" size="{half} {half} 0.01" pos="0 0 -0.01" material="wood"
+        <geom name="board" type="box" size="{half} {half} 0.03" pos="0 0 -0.03" material="wood"
               friction="1 0.005 0.0001"/>
         <site name="start" type="cylinder" size="0.03 0.0006" pos="0 0 0.0006" rgba="0.1 0.6 1 1"/>
       </body>
@@ -188,6 +190,7 @@ class HeadBoardEnv(gym.Env):
         self.observation_space = gym.spaces.Box(-10.0, 10.0, (len(self.obs_names),), np.float32)
         self.action_space = gym.spaces.Box(-1.0, 1.0, (3,), np.float32)
         self.difficulty = 1.0
+        self.wheels_free = False                  # True: motors off, the wheels spin freely ("no controller")
         self.model_version = 0
         self._build()
         self.reset(seed=seed)
@@ -233,7 +236,8 @@ class HeadBoardEnv(gym.Env):
             self._rng = np.random.default_rng(seed)
         hb, rng, dif = self.cfg.head_board, self._rng, self.difficulty
         mujoco.mj_resetData(self.model, self.data)
-        k = 0.3 + 0.7 * dif                       # curriculum: smaller, slower tilts first
+        f0 = float(min(1.0, max(0.0, getattr(hb, "curriculum_start_frac", 0.3))))
+        k = f0 + (1.0 - f0) * dif                 # curriculum: smaller, slower tilts first
         self.tilt_max = math.radians(hb.max_tilt_deg) * k
         self.rate_sigma = math.radians(hb.rate_sigma_degs) * k
         self.rate_clip = math.radians(hb.rate_clip_degs)
@@ -257,6 +261,7 @@ class HeadBoardEnv(gym.Env):
         self.dists: List[float] = []
         self.climb_rates: List[float] = []
         self.head_tilts: List[float] = []         # head axis vs. board normal [rad], every step
+        self.board_max = 0.0                      # largest board angle this episode [rad]
         self._apply_board(0.0)
         mujoco.mj_forward(self.model, self.data)
         self.next_change = 1e9                    # the board stays level while the head settles on its pads
@@ -316,8 +321,12 @@ class HeadBoardEnv(gym.Env):
         K = self.A @ Minv @ self.A.T
         rhs = -(slip / dt + self.A @ np.array([g_b[0], g_b[1], 0.0]))
         cap = self.grip * self.normal
-        f = np.linalg.solve(K, rhs)
-        sat = np.abs(f) > cap
+        if self.wheels_free:                      # motors off: only the bearings' drag (no holding, no driving)
+            f = np.zeros(3) - FREE_WHEEL_DRAG * (self.A @ q)
+            sat = np.zeros(3, bool)
+        else:
+            f = np.linalg.solve(K, rhs)
+            sat = np.abs(f) > cap
         for _ in range(2):
             if not sat.any():
                 break
@@ -357,6 +366,13 @@ class HeadBoardEnv(gym.Env):
         """Head position in board coordinates (x, y on the board surface)."""
         Rb = _rot(*self.ang)
         return (Rb.T @ self.data.xpos[self.head_bid])[:2].copy()
+
+    def wheel_off_board(self) -> bool:
+        """A wheel left the board surface (past an edge): the episode ends there, before the head can hang
+        over the edge and swing under the board."""
+        Rb = _rot(*self.ang)
+        half = self.cfg.head_board.board_size_m / 2
+        return any(max(abs(p[0]), abs(p[1])) > half for p in (Rb.T @ self.data.geom_xpos[g] for g in self.pad_gid))
 
     def head_tilt_on_board(self) -> float:
         """Angle between the head's axis and the board normal [rad]."""
@@ -436,9 +452,10 @@ class HeadBoardEnv(gym.Env):
         obs = self._observe()
         rw = self._rewards()
         hb = self.cfg.head_board
-        off = bool(np.any(np.abs(self.pos_board()) > hb.board_size_m / 2 - 0.05))
+        off = self.wheel_off_board()
         tilt = self.head_tilt_on_board()
         self.head_tilts.append(tilt)
+        self.board_max = max(self.board_max, float(np.max(np.abs(self.ang))))
         tipped = tilt > math.radians(45.0)
         bad = not np.all(np.isfinite(self.data.qpos))
         fell = off or tipped or bad
@@ -474,6 +491,7 @@ class HeadBoardEnv(gym.Env):
         return {"return": float(self.episode_return), "survival_s": float(self.step_count * self.dt_ctrl),
                 "mean_tilt_deg": float(ht.mean()), "max_tilt_deg": float(ht.max()),
                 "board_limit_deg": float(math.degrees(self.tilt_max)),
+                "board_max_deg": float(math.degrees(self.board_max)),
                 "final_target_dist": float(dist[-1]), "fallen": bool(self.fallen), "missed_steps": 0.0,
                 "mean_dist_m": float(dist.mean()), "max_dist_m": float(dist.max()),
                 "mean_climb_ms": float(cr.mean()),
@@ -546,6 +564,55 @@ def baseline(cfg: AppConfig):
     return ClimbController(cfg) if cfg.head_board.task == "climb" else HoldController(cfg)
 
 
+class HeldController:
+    """Motors on, every wheel commanded to 0 rad/s: the steppers hold, the head only moves when a wheel slips."""
+    name = "Motors on, wheels held still"
+
+    def reset(self):
+        pass
+
+    def __call__(self, obs: np.ndarray) -> np.ndarray:
+        return np.zeros(3)
+
+
+class RawController(HeldController):
+    """No controller at all: motors off, the wheels spin freely (only bearing drag) - the head rolls downhill."""
+    name = "No controller (motors off, wheels free)"
+    wheels_free = True
+
+
+def run_episode(policy: Callable, env: "HeadBoardEnv", seed: int) -> Dict[str, float]:
+    """One episode with ``policy`` (same seed = same board motion for every controller)."""
+    env.wheels_free = bool(getattr(policy, "wheels_free", False))
+    _o, info = env.reset(seed=seed)
+    if hasattr(policy, "reset"):
+        policy.reset()
+    obs = info["obs_full"]
+    for _k in range(env.max_steps):
+        _o, _r, term, trunc, info = env.step(policy(obs))
+        obs = info["obs_full"]
+        if term or trunc:
+            break
+    return env.episode_stats()
+
+
+def summarize(stats: List[Dict[str, float]], cfg: AppConfig) -> Dict[str, float]:
+    """Averages of run_episode results + the task score used to pick the best network during training."""
+    n = max(1, len(stats))
+    mean = lambda k: float(np.mean([st[k] for st in stats])) if stats else 0.0
+    falls = sum(int(st["fallen"]) for st in stats)
+    frac = mean("survival_s") / cfg.head_board.episode_s
+    if cfg.head_board.task == "climb":
+        score = 100.0 * frac - 30.0 * falls / n + 400.0 * mean("mean_climb_ms")
+    else:
+        score = 100.0 * frac - 30.0 * falls / n - 100.0 * mean("mean_dist_m")
+    return {"mean_survival_s": mean("survival_s"), "max_episode_s": cfg.head_board.episode_s, "falls": falls,
+            "episodes": len(stats), "mean_max_tilt_deg": mean("max_tilt_deg"), "mean_head_tilt_deg":
+            mean("mean_tilt_deg"), "mean_drift_m": mean("mean_dist_m"), "final_dist_m": mean("final_target_dist"),
+            "mean_climb_ms": mean("mean_climb_ms"), "board_max_deg": mean("board_max_deg"),
+            "mean_return": mean("return"), "score": float(score)}
+
+
 def evaluate(policy: Callable, cfg: AppConfig, episodes: int = 8, seed: int = 777, difficulty: float = 1.0,
              max_seconds: Optional[float] = None) -> Dict[str, float]:
     """Same keys as rl_onnx_cpp_engine.evaluate_policy, plus a task score (hold: distance; climb: climb rate)."""
@@ -554,31 +621,7 @@ def evaluate(policy: Callable, cfg: AppConfig, episodes: int = 8, seed: int = 77
         c.head_board.episode_s = max_seconds
     env = HeadBoardEnv(c, seed=seed, training=False)
     env.set_difficulty(difficulty)
-    surv, falls, dist, climb, tilt = [], 0, [], [], []
-    for ep in range(episodes):
-        _o, info = env.reset(seed=seed + ep)
-        if hasattr(policy, "reset"):
-            policy.reset()
-        obs = info["obs_full"]
-        for _k in range(env.max_steps):
-            _o, _r, term, trunc, info = env.step(policy(obs))
-            obs = info["obs_full"]
-            if term or trunc:
-                break
-        st = env.episode_stats()
-        surv.append(st["survival_s"])
-        falls += int(st["fallen"])
-        dist.append(st["mean_dist_m"])
-        climb.append(st["mean_climb_ms"])
-        tilt.append(st["max_tilt_deg"])
-    frac = float(np.mean(surv)) / c.head_board.episode_s
-    if c.head_board.task == "climb":
-        score = 100.0 * frac - 30.0 * falls / episodes + 400.0 * float(np.mean(climb))
-    else:
-        score = 100.0 * frac - 30.0 * falls / episodes - 100.0 * float(np.mean(dist))
-    return {"mean_survival_s": float(np.mean(surv)), "max_episode_s": c.head_board.episode_s, "falls": falls,
-            "episodes": episodes, "mean_max_tilt_deg": float(np.mean(tilt)), "mean_drift_m": float(np.mean(dist)),
-            "mean_climb_ms": float(np.mean(climb)), "score": float(score)}
+    return summarize([run_episode(policy, env, seed + ep) for ep in range(episodes)], c)
 
 
 def make_head_board_env(config_dict: dict, rank: int = 0, seed: int = 0, training: bool = True):

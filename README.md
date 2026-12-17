@@ -174,6 +174,11 @@ short multi-process training run).
 
 ## 3. Using the desktop app
 
+**Small screens**: the window never opens larger than the screen's free area (taskbar excluded) and maximises on
+screens below 1400 × 860 (e.g. a 1366 × 768 laptop, or 1920 × 1080 at 125 % scaling); it can be made as small as
+about 880 × 650. Dialogs (setup wizard, hardware bring-up, start window...) are kept inside the free area too; the
+settings tabs scroll.
+
 ### Start window
 <img src="docs/img/app/start_window.png" alt="Start window with the session browser" width="760">
 
@@ -689,7 +694,10 @@ in the model switcher, settings in the **Head test** tab, results in `workspace/
   limits below; adjustable), a 2 × 2 m board, per axis a tilt speed ~ N(0, σ = 15)
   clipped to ±25, a new one every second and whenever an axis reaches its limit (then pointing back). The plan
   says rad/s; 15–25 rad/s would swing the board from −30° to +30° in about 0.04 s, so these are **°/s**
-  (adjustable). The curriculum starts with 30 % of the tilt and speed.
+  (adjustable). **Training** starts gentle: the curriculum's first level is 30 % of the max tilt and tilt speed
+  (±6° with the default ±20°; *Head test → Training → Start gentle*, adjustable or off) and grows to the full
+  tilt as the head survives most episodes. So during the first training minutes the agents' board only tilts
+  ±6°; the 3D view always uses the *Board level* of its own (default 1 = full tilt).
 * **Physical limits of this head** (shown live in the tab): the wheels push only tangentially, so holding against
   a slope needs tan α ≤ μ/2 - about **24°** with grip μ = 0.9; the centre of mass (≈ 12 cm above the wheel
   contacts with the default values) leaves the support triangle at about **28°**. The plan's ±30° on both axes is
@@ -713,6 +721,24 @@ in the model switcher, settings in the **Head test** tab, results in `workspace/
   scores well (the hand-written controller and an untrained network score ~98 at the easiest level); the network
   has to learn to keep that while the board gets steeper. Watch it in the 3D view: **▶ Simulate it** on the model
   card (or *Head test → 3D view driven by → Trained network*).
+* **3D view and verification** (Head test tab): *3D view driven by*: the trained network of this project, the
+  **untrained network** (exactly what training starts from: same inputs, 0 steps), any network file (e.g. a
+  shorter training), the hand-written controller, **motors on, wheels held still**, or **no controller** (motors
+  off, wheels spin freely - the head rolls downhill). *Board level* 0–1 sets the tilt (0 = the curriculum's first
+  level); *Same board motion every episode* replays one board motion (seed) so controllers can be compared by eye.
+  **Compare controllers…** runs all of them (+ every trained network of this project, oldest training first) on
+  the same board motions and shows survival, falls, distance, climb speed, head tilt, the board angle reached and
+  the training score side by side (save as .csv).
+
+  <img src="docs/img/app/head_compare.png" alt="Compare controllers: no controller, held wheels, hand-written, untrained and trained networks on the same board motions" width="760">
+
+  What this shows today (*stay at the start*, the network trained earlier): at the first level (±6°) braking the
+  wheels is already perfect (0.2 cm) and the trained network is *worse* (13 cm); at full tilt (±20°) every
+  controller survives ~15 of 20 s and 4–5 of 6 runs end in a slide or tip-over: the board passes this head's grip
+  limit (24°) when both axes are high, so nothing a controller does helps there. Without motors the head is off the
+  board within 3 s.
+* **Contacts**: the wheel pads are stiff contacts on a 6 cm board (they stay within 0.5 mm of the surface) and the
+  episode ends as soon as a wheel leaves the board, before the head can swing over the edge and under the board.
 * **Training plots** for this model: *Head tilt on the board* is how much the head rocks on its wheels (episode
   mean), not the board angle; *Distance from the start position* at the episode end. The first point appears when
   the first 20 s episode ends.

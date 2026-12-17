@@ -138,6 +138,7 @@ class MainWindow(ProjectMixin, TrainingMixin, ExportMixin, SettingsHistoryMixin,
         if self.settings.value("geometry"):
             self.restoreGeometry(self.settings.value("geometry"))
             self.restoreState(self.settings.value("state") or self._default_state)
+        self._fitted = False
 
         self.timer = QTimer(self, interval=16, timeout=self._tick, timerType=Qt.PreciseTimer)
         self.timer.start()
@@ -199,7 +200,7 @@ class MainWindow(ProjectMixin, TrainingMixin, ExportMixin, SettingsHistoryMixin,
         self.left_dock = QtWidgets.QDockWidget("Configuration", self)
         self.left_dock.setObjectName("ConfigDock")
         self.left_dock.setFeatures(QtWidgets.QDockWidget.DockWidgetMovable | QtWidgets.QDockWidget.DockWidgetFloatable)
-        self.left_dock.setMinimumWidth(430)
+        self.left_dock.setMinimumWidth(330)
         self.addDockWidget(Qt.LeftDockWidgetArea, self.left_dock)
         from training_queue import TrainingQueue
         self.train_queue = TrainingQueue(self.cfg.workspace_dir)
@@ -207,6 +208,9 @@ class MainWindow(ProjectMixin, TrainingMixin, ExportMixin, SettingsHistoryMixin,
         from gui_widgets import NoWheelFilter
         self._no_wheel = NoWheelFilter(self)               # values change by typing / arrows only, never the wheel
         QtWidgets.QApplication.instance().installEventFilter(self._no_wheel)
+        from gui_widgets import FitToScreenFilter
+        self._fit_filter = FitToScreenFilter(self)          # dialogs never open behind the taskbar
+        QtWidgets.QApplication.instance().installEventFilter(self._fit_filter)
         self._undo_stack, self._redo_stack, self._undo_timer, self._undo_base = [], [], None, None
         self._build_config_tabs()
         self._reset_undo()
@@ -215,7 +219,7 @@ class MainWindow(ProjectMixin, TrainingMixin, ExportMixin, SettingsHistoryMixin,
         self.right_dock = QtWidgets.QDockWidget("Telemetry && Training", self)
         self.right_dock.setObjectName("TelemetryDock")
         self.right_dock.setFeatures(QtWidgets.QDockWidget.DockWidgetMovable | QtWidgets.QDockWidget.DockWidgetFloatable)
-        self.right_dock.setMinimumWidth(430)
+        self.right_dock.setMinimumWidth(300)
         tabs = QtWidgets.QTabWidget()
         self.telemetry = TelemetryPanel()
         self.train_plots = TrainingPlots()
@@ -495,7 +499,7 @@ class MainWindow(ProjectMixin, TrainingMixin, ExportMixin, SettingsHistoryMixin,
         gl.setSpacing(6)
         self.res_label = QtWidgets.QLabel("RAM -- | CPU --")
         self.res_label.setObjectName("muted")
-        self.res_label.setMinimumWidth(265)
+        self.res_label.setMinimumWidth(120)
         gl.addWidget(self.res_label)
         lbl = QtWidgets.QLabel("CPU limit")
         lbl.setObjectName("muted")
@@ -568,6 +572,8 @@ class MainWindow(ProjectMixin, TrainingMixin, ExportMixin, SettingsHistoryMixin,
         for bd in (self.lbl_com_badge, self.lbl_policy_badge):   # full text when there is room; may be cut on a
             bd.setMinimumWidth(60)                                 # narrow window instead of widening it
         self.update_viewport_badges()
+        bar.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Fixed)   # squeezes on a small
+        bar.setMinimumWidth(240)                                                          # screen
         return bar
 
     def has_trained_model(self) -> bool:
@@ -614,7 +620,9 @@ class MainWindow(ProjectMixin, TrainingMixin, ExportMixin, SettingsHistoryMixin,
             mt = self.cfg.model_type
             if mt == "head_board" and hasattr(self, "head_panel"):
                 key = self.head_panel.driver.currentData()
-                text = {"best": "TRAINED MODEL", "zero": "nothing (wheels held)"}.get(key, "hand-written controller")
+                text = {"best": "TRAINED MODEL", "initial": "UNTRAINED network", "file": "network from file",
+                        "zero": "nothing (wheels held)", "raw": "nothing (motors off)"}.get(key,
+                                                                                         "hand-written controller")
             elif mt == "stepper_bench":
                 text = "Bench tab"
             self.lbl_policy_badge.setText("Driving: " + text)
@@ -636,7 +644,7 @@ class MainWindow(ProjectMixin, TrainingMixin, ExportMixin, SettingsHistoryMixin,
         self.slider.valueChanged.connect(self._scrub)
         lay.addWidget(self.slider, 1)
         self.tl_label = QtWidgets.QLabel("t = 0.00 s")
-        self.tl_label.setMinimumWidth(170)
+        self.tl_label.setMinimumWidth(110)
         lay.addWidget(self.tl_label)
         live = QtWidgets.QPushButton("● Live")
         live.clicked.connect(self._go_live)
@@ -647,6 +655,8 @@ class MainWindow(ProjectMixin, TrainingMixin, ExportMixin, SettingsHistoryMixin,
         self.speed_combo.setCurrentText("1x")
         self.speed_combo.currentTextChanged.connect(lambda s: setattr(self, "speed", float(s[:-1])))
         lay.addWidget(self.speed_combo)
+        w.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Fixed)
+        w.setMinimumWidth(240)
         return w
 
     # ---------------------------------------------------- configuration tabs
@@ -687,7 +697,11 @@ class MainWindow(ProjectMixin, TrainingMixin, ExportMixin, SettingsHistoryMixin,
         self.head_panel = HeadBoardPanel(self)
         self._head_tab = self._resettable(self.head_panel, ["head_board"])
         self.cfg_tabs.addTab(self._head_tab, "Head test")
-        self.cfg_tabs.addTab(self._tab_inspector(), "Inspector")
+        insp = QtWidgets.QScrollArea()                 # scrolls on a small screen instead of making the window tall
+        insp.setWidgetResizable(True)
+        insp.setFrameShape(QtWidgets.QFrame.NoFrame)
+        insp.setWidget(self._tab_inspector())
+        self.cfg_tabs.addTab(insp, "Inspector")
         for i, tip in enumerate(("Robot geometry, head and motors", "Domain randomisation of every physical value",
                                  "Terrain, slopes and external pushes", "Episode control, waypoint target and rewards",
                                  "Network, training, curriculum, parameter uncertainty and exports",
@@ -1591,9 +1605,13 @@ class MainWindow(ProjectMixin, TrainingMixin, ExportMixin, SettingsHistoryMixin,
                 self.sim = StepperBenchSim(self.cfg)
             elif mt == "head_board":
                 from head_board_env import HeadBoardEnv
+                hp = self.head_panel
                 self.sim = HeadBoardEnv(self.cfg, seed=int(time.time()) % 100000, training=False)
-                self._head_obs = self.sim._observe()
-                self._head_ctrl = self.head_panel.controller()
+                self._head_ctrl = hp.controller()
+                self.sim.wheels_free = bool(getattr(self._head_ctrl, "wheels_free", False))
+                self.sim.set_difficulty(hp.level.value())
+                _o, info = self.sim.reset(seed=hp.view_seed())
+                self._head_obs = info["obs_full"]
             elif mt == "custom" and self.cfg.custom.path:
                 xml = import_custom_model(self.cfg)
                 if self._is_bb8_xml(xml):
@@ -1843,7 +1861,7 @@ class MainWindow(ProjectMixin, TrainingMixin, ExportMixin, SettingsHistoryMixin,
             self.log(f"Head episode end: {'FELL / off the board' if st.get('fallen') else 'time'} after "
                      f"{st.get('survival_s', 0):.1f} s, mean distance {st.get('mean_dist_m', 0) * 100:.1f} cm, "
                      f"return hold {st.get('return_hold', 0):.0f} / climb {st.get('return_climb', 0):.0f}")
-            _o, info = s.reset()
+            _o, info = s.reset(seed=self.head_panel.view_seed())
             self._head_obs = info["obs_full"]
             if hasattr(self._head_ctrl, "reset"):
                 self._head_ctrl.reset()
@@ -2557,6 +2575,36 @@ class MainWindow(ProjectMixin, TrainingMixin, ExportMixin, SettingsHistoryMixin,
         if hasattr(self, "log_box"):
             self.log_box.appendPlainText(line)
         print(line, flush=True)
+
+    def showEvent(self, ev):
+        super().showEvent(ev)
+        if not getattr(self, "_fitted", True):
+            self._fitted = True
+            QTimer.singleShot(0, self.fit_to_screen)
+
+    def fit_to_screen(self) -> None:
+        """Never larger than the screen's free area (taskbar excluded): shrink and move it inside, or maximise
+        when the screen is small. The docks' widths follow the window."""
+        scr = self.screen() or QtGui.QGuiApplication.primaryScreen()
+        if scr is None or self.isMaximized() or self.isFullScreen() or \
+                QtGui.QGuiApplication.platformName() == "offscreen":       # tests / screenshots: a fixed size
+            return
+        avail = scr.availableGeometry()
+        frame = self.frameGeometry()
+        extra_w, extra_h = frame.width() - self.width(), frame.height() - self.height()   # title bar, borders
+        if frame.width() <= avail.width() and frame.height() <= avail.height() and avail.contains(frame):
+            return
+        small = avail.width() < 1400 or avail.height() < 860
+        w = min(self.width(), avail.width() - extra_w)
+        h = min(self.height(), avail.height() - extra_h)
+        self.resize(max(w, self.minimumSizeHint().width()), max(h, self.minimumSizeHint().height()))
+        self.move(avail.left() + max(0, (avail.width() - self.frameGeometry().width()) // 2),
+                  avail.top() + max(0, (avail.height() - self.frameGeometry().height()) // 2))
+        left = max(400, min(480, int(self.width() * 0.31)))     # the settings need their room more than the plots
+        right = max(300, min(430, int(self.width() * 0.24)))
+        self.resizeDocks([self.left_dock, self.right_dock], [left, right], Qt.Horizontal)
+        if small:                                     # a laptop screen: use all of it
+            self.showMaximized()
 
     def closeEvent(self, ev):
         if not self.maybe_save_changes("close the app"):

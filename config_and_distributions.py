@@ -584,6 +584,8 @@ class HeadBoardConfig:
     rate_clip_degs: float = 25.0            # clipped to +-this                    swing +-30 deg in 0.04 s -> deg/s)
     rate_change_s: float = 1.0              # new rates every this long, and whenever an axis reaches its limit
     episode_s: float = 20.0
+    curriculum_start_frac: float = 0.3      # training starts with this share of max tilt / tilt speed and grows to
+                                            # all of it as the head succeeds (curriculum off: all of it at once)
     wheel_grip: float = 0.9                 # omniwheel roller grip on the board (friction coefficient)
     max_wheel_speed_rads: float = 12.0      # |action| = 1 -> this wheel speed (12 rad/s ~ 0.35 m/s at the rim; the
                                             # plan's speeds are 0.05-0.15 m/s; the robot's 45 rad/s made PPO's

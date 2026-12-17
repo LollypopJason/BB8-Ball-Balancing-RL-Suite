@@ -1009,6 +1009,40 @@ class NoWheelFilter(QtCore.QObject):
         return True                              # consumed: the value does not change
 
 
+def fit_window_to_screen(w: QtWidgets.QWidget) -> None:
+    """Shrink a window that is larger than its screen's free area (taskbar excluded) and move it inside."""
+    scr = w.screen() or QtGui.QGuiApplication.primaryScreen()
+    if scr is None or w.isMaximized() or w.isFullScreen():
+        return
+    avail = scr.availableGeometry()
+    fr = w.frameGeometry()
+    if avail.contains(fr):
+        return
+    dw, dh = fr.width() - w.width(), fr.height() - w.height()            # title bar and borders
+    mn = w.minimumSizeHint().expandedTo(w.minimumSize())
+    nw = max(min(w.width(), avail.width() - dw), min(mn.width(), avail.width() - dw))
+    nh = max(min(w.height(), avail.height() - dh), min(mn.height(), avail.height() - dh))
+    if (nw, nh) != (w.width(), w.height()):
+        w.resize(nw, nh)
+    fr = w.frameGeometry()
+    x = min(max(fr.left(), avail.left()), avail.right() - fr.width() + 1)
+    y = min(max(fr.top(), avail.top()), avail.bottom() - fr.height() + 1)
+    w.move(max(x, avail.left()), max(y, avail.top()))
+
+
+class FitToScreenFilter(QtCore.QObject):
+    """App-wide: every dialog / window that opens is kept inside the screen's free area (not behind the
+    taskbar). Windows on a small screen shrink; their content scrolls or squeezes."""
+
+    def eventFilter(self, obj, ev):
+        if ev.type() == QtCore.QEvent.Show and isinstance(obj, QtWidgets.QWidget) and obj.isWindow() \
+                and obj.windowType() in (QtCore.Qt.Dialog, QtCore.Qt.Window, QtCore.Qt.Sheet) \
+                and not isinstance(obj, QtWidgets.QMainWindow) \
+                and QtGui.QGuiApplication.platformName() != "offscreen":     # popups / menus: Qt places them
+            QtCore.QTimer.singleShot(0, lambda o=obj: _alive(o) and fit_window_to_screen(o))
+        return False
+
+
 ENCODER_CHOICES = (("i2c", 12, "AS5600 over I²C (one bus per encoder)"),
                    ("analog", 12, "AS5600 analog OUT → MCP3208 (12 bit, SPI)"),
                    ("analog", 10, "AS5600 analog OUT → MCP3008 (10 bit, SPI)"))
